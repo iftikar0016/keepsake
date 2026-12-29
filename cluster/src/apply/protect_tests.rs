@@ -746,3 +746,32 @@ fn a_machine_is_not_protected_where_its_copies_do_not_fit() {
     );
     assert!(refusal.reason.contains("room for all of its memory"));
 }
+
+#[test]
+fn a_worker_that_keeps_a_protected_machine_does_not_leave_dead_or_alive() {
+    let mut state = protected_now();
+    let left = keeping(&state).keepers[1].clone();
+    done(
+        &mut state,
+        Change::Drain(proto::DrainNode { node: left.clone() }),
+    );
+    let leave = || Change::Leave(proto::LeaveNode { node: left.clone() });
+    refused_as(&state, leave(), "virtax.cluster.MachineProtected");
+    done(
+        &mut state,
+        Change::Health(proto::FoundHealth {
+            node: left.clone(),
+            found: proto::Found::Dead as i32,
+        }),
+    );
+    let refusal = refused_as(&state, leave(), "virtax.cluster.MachineProtected");
+    assert!(refusal.reason.contains("m1"), "{}", refusal.reason);
+    done(&mut state, unprotect());
+    done(
+        &mut state,
+        says("w1", 4, Reported::Unprotected(String::from("m1"))),
+    );
+    done(&mut state, leave());
+    done(&mut state, protect());
+    assert!(!keeping(&state).keepers.contains(&left));
+}

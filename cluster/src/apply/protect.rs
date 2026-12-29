@@ -40,6 +40,24 @@ pub(super) fn refused(state: &State, machine: &str) -> Result<(), Refusal> {
     }
 }
 
+/// Why `worker` cannot leave the cluster while it keeps a protected machine.
+/// Unprotected and protected again, that machine gets three keepers that are
+/// there.
+pub(super) fn kept_by(state: &State, worker: &str) -> Option<Refusal> {
+    let machine = state.table::<Machines>().in_order().find(|machine| {
+        machine
+            .protected
+            .as_ref()
+            .is_some_and(|kept| kept.keepers.iter().any(|keeper| keeper == worker))
+    })?;
+    let mut refusal = protected(machine);
+    refusal.reason = format!(
+        "worker {worker} is one of the three that keep the protected machine {}: unprotect the machine first, and protect it again once the worker has left",
+        machine.id
+    );
+    Some(refusal)
+}
+
 /// [`refused`] for the machine that has `disk`.
 pub(super) fn disk_refused(state: &State, disk: &str) -> Result<(), Refusal> {
     using(state, disk).map_or(Ok(()), |machine| refused(state, &machine))

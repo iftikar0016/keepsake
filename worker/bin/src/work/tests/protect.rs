@@ -1566,3 +1566,151 @@ async fn the_connections_of_a_machine_are_told_only_from_where_it_runs() {
         .await;
     three.end().await;
 }
+
+/// A worker that ends after the cluster took the machine as protected, and before it wrote that down, still knows that the
+/// machine's volumes stand still: what was kept is written to them in the order every stop has.
+#[tokio::test]
+async fn a_machine_the_cluster_was_told_of_is_stopped_as_one_though_that_was_not_written_down() {
+    let mut three = Three::protected().await;
+    three.sides[0].stop().await;
+    let held = three.sides[0].directory.join("held.json");
+    let was = std::fs::read_to_string(&held).unwrap();
+    std::fs::write(&held, was.replace("\"kept\": true", "\"kept\": false")).unwrap();
+    // Its storage server goes on, and tells the new worker what it let go.
+    let released = String::from("m.root");
+    three.sides[0].here.lock().unwrap().released_on_connect = vec![released];
+    stop(&three);
+    three.sides[0].start().await;
+    stopped(&three).await;
+    three.end().await;
+}
+
+/// The machine was stopped where it went on before the server it ran on came back, with a storage server that knows nothing.
+#[tokio::test]
+async fn a_worker_that_comes_back_lets_no_disk_go_of_a_machine_that_went_on_and_stopped_elsewhere()
+{
+    let mut three = Three::standing_by().await;
+    three.goes_to(1).await;
+    stop(&three);
+    three
+        .until("it is stopped there", |three| {
+            three.m().phase == Phase::Stopped
+        })
+        .await;
+    {
+        let mut here = three.sides[0].here.lock().unwrap();
+        here.held.clear();
+        here.released.clear();
+        here.disks.clear();
+        here.dropped.clear();
+    }
+    three.sides[0].start().await;
+    three
+        .until("its disk is given up", |three| {
+            three.sides[0]
+                .disk_orders()
+                .contains(&("give up", String::from("m.root")))
+        })
+        .await;
+    three.nothing_left(0).await;
+    assert_eq!(three.sides[0].drops(), 0);
+    three.end().await;
+}
+
+/// The keeper says a claim again to a worker that listens anew. The answer to it is not what the machine goes on from the next
+/// time.
+#[tokio::test]
+async fn a_claim_that_is_told_twice_is_gone_on_from_once() {
+    let mut three = Three::standing_by().await;
+    three.goes_to(1).await;
+    three
+        .until("it is in its new term", |three| three.term() == 2)
+        .await;
+    // Its vmm has not spoken to the keeper yet: until then a claim is answered with what the first one got.
+    let not_heard = |yet: bool| {
+        let mut has = three.keepers.has.lock().unwrap();
+        has.machines.get_mut("m").unwrap().claimed = yet;
+    };
+    not_heard(true);
+    for worker in &three.keepers.gone.lock().unwrap()["worker-1"] {
+        let _ = worker.send(Answer::Gone {
+            machine: String::from("m"),
+            was: String::from("worker-0"),
+            term: 2,
+            at: At::default(),
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    not_heard(false);
+    three.sides[1].vmm_dies("m");
+    three
+        .until("it goes on in a term of its own", |three| {
+            three.never_booted();
+            three.term() == 3
+        })
+        .await;
+    three.end().await;
+}
+
+/// The cluster agreed to a takeover, and the machine is not here any more when this worker comes to it.
+#[tokio::test]
+async fn disks_opened_for_a_machine_that_went_on_to_another_worker_are_given_up() {
+    let three = Three::standing_by().await;
+    let shared = three.sides[1].shared.as_ref().unwrap();
+    shared.make_ready(&"m".into(), 2);
+    three
+        .until("its disk is open", |three| {
+            three.sides[1]
+                .disk_orders()
+                .contains(&("take over", String::from("m.root")))
+        })
+        .await;
+    shared.agreed_to(&"m".into(), 2);
+    shared.look_at_once(&"m".into());
+    three
+        .until("its disk is given up", |three| {
+            three.sides[1]
+                .disk_orders()
+                .contains(&("give up", String::from("m.root")))
+        })
+        .await;
+    assert!(shared.volumes_coming_over().is_empty());
+    three.end().await;
+}
+
+/// Each look at a machine that waits asks for the next one. Those that other changes bring do not add up.
+#[tokio::test]
+async fn a_machine_that_waits_for_its_keepers_asks_them_no_more_often_the_longer_it_waits() {
+    let three = Three::protected().await;
+    three.keepers.has.lock().unwrap().no = Some(String::from("only one of three is there"));
+    three.sides[0].vmm_dies("m");
+    let shared = three.sides[0].shared.as_ref().unwrap();
+    for _ in 0..30 {
+        shared.look_at_once(&"m".into());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = three.keepers.claims_of("worker-0");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let asked = three.keepers.claims_of("worker-0") - before;
+    assert!((1..=8).contains(&asked), "{asked} times in 1.5 s");
+    three.end().await;
+}
+
+/// Else the machine's disks are read from the pool when it goes on here, however long ago the storage server started again.
+#[tokio::test]
+async fn a_storage_server_that_started_again_follows_the_disks_of_kept_machines_again() {
+    let three = Three::standing_by().await;
+    let follows = |three: &Three| {
+        let orders = three.sides[1].disk_orders();
+        orders.iter().filter(|(what, _)| *what == "follow").count()
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = follows(&three);
+    restart_storage(&three.sides[1].here);
+    three
+        .until("they are followed again", |three| follows(three) > before)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(follows(&three), before + 1, "and once");
+    three.end().await;
+}

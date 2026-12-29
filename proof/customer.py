@@ -51,8 +51,8 @@ async def customer(number):
         if line.startswith(b"NOT"):
             return wrong("forgotten", f"connection {number}: {line.decode().strip()}")
         step, chain = step + 1, hashlib.sha256(chain + text).digest()
-        at, told, who = line.split()
-        if int(at) != step or told != chain.hex().encode():
+        at, told, who = (line.split() + [b""] * 3)[:3]
+        if at != b"%d" % step or told != chain.hex().encode():
             return wrong("wrong", f"connection {number}, step {step}: {line[:60]!r}")
         if born is None:
             born = who
@@ -79,8 +79,8 @@ async def listener(number):
             if not line:
                 return wrong("broken", f"listener {number} was closed after word {at}")
             at, chain = at + 1, hashlib.sha256(chain + b"%d" % (at + 1)).digest()
-            told, sum, who = line.split()
-            if int(told) != at or sum != chain.hex().encode():
+            told, sum, who = (line.split() + [b""] * 3)[:3]
+            if told != b"%d" % at or sum != chain.hex().encode():
                 return wrong("wrong", f"listener {number}, word {at}: {line[:60]!r}")
             if born is None:
                 born = who
@@ -116,7 +116,7 @@ async def main():
     waits.sort()
     at = lambda share: round(waits[min(len(waits) - 1, int(len(waits) * share))] * 1000, 2) if waits else None
     print(json.dumps({"answers": answers, "a_second": round(answers / (time.monotonic() - begun)), "connections": connections, **wrongs,
-                      "longest_silence_s": round(longest[0], 3), "it_began_s": round(longest[1], 3), "words_heard": heard, "longest_deaf_s": round(deaf, 3), "wait_ms": {"p50": at(.5), "p99": at(.99), "p999": at(.999)}, "marks": marks}), flush=True)
+                      "longest_silence_s": round(longest[0], 3), "longest_wait_s": round(waits[-1], 3) if waits else None, "it_began_s": round(longest[1], 3), "words_heard": heard, "longest_deaf_s": round(deaf, 3), "wait_ms": {"p50": at(.5), "p99": at(.99), "p999": at(.999)}, "marks": marks}), flush=True)
 
 
 asyncio.run(main())

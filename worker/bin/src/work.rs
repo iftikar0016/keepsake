@@ -1385,6 +1385,8 @@ struct Shared<C, P: Processes> {
     /// Machines looked at again at the next pass though nothing the cluster
     /// says of them changed.
     look_now: Mutex<BTreeSet<MachineId>>,
+    /// Those that are looked at again after a wait that has begun.
+    looking_again: Mutex<BTreeSet<MachineId>>,
     /// The socket of this server's keeper, for protected machines.
     keeper: Option<PathBuf>,
     /// The cluster's node key, which the vmm of a protected machine proves to
@@ -1395,6 +1397,8 @@ struct Shared<C, P: Processes> {
     /// The machines kept here that run elsewhere and whose disks are
     /// followed, and the open connections their workers last told.
     followed_kept: Mutex<BTreeSet<MachineId>>,
+    /// The conversation with the storage server on which they were.
+    followed_on: Mutex<u64>,
     kept_flows: Mutex<BTreeMap<MachineId, crate::proto::CarryRequest>>,
     /// Held while they are written down.
     noting_flows: Mutex<()>,
@@ -4079,10 +4083,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 wake,
                 try_now: Mutex::default(),
                 look_now: Mutex::default(),
+                looking_again: Mutex::default(),
                 keeper: None,
                 node_key: None,
                 watched: Mutex::default(),
                 followed_kept: Mutex::default(),
+                followed_on: Mutex::default(),
                 kept_flows: Mutex::default(),
                 noting_flows: Mutex::default(),
                 standbys: Mutex::default(),
@@ -5503,7 +5509,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .filter(|(id, phase)| {
                 !here.contains(*id)
                     && runs_elsewhere_by_mistake(&state, id, *phase)
-                    && !protect::superseded(&state, id, &node)
+                    && !protect::superseded(&state, id, &node, self.shared.is_kept_here(id))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -9165,7 +9171,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .answer
                     .send(answer.map_err(|error| format!("{error:#}")));
             }
-            Job::Leave if protect::superseded(&self.parts.cluster.state(), id, &self.node()) => {
+            Job::Leave
+                if protect::superseded(
+                    &self.parts.cluster.state(),
+                    id,
+                    &self.node(),
+                    self.shared.is_kept_here(id),
+                ) =>
+            {
                 if let Err(error) = self.leave_to_its_keeper(id).await {
                     tracing::error!(%id, "{error:#}");
                 }
@@ -10232,7 +10245,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
-                    self.unkeep_unfinished(id).await?;
+                    self.unkeep_unfinished(id, wanted).await?;
                     // A stop that is not forced lets the guest shut down. A
                     // paused machine, one a caller paused or one held still
                     // for its own hibernation, a move or a capture that the
