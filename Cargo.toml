@@ -26,6 +26,7 @@ members = [
     "program",
     "worker/bin",
     "worker/images",
+    "worker/keeper",
     "worker/kernel",
     "worker/network",
     "worker/network/forward",
@@ -64,6 +65,7 @@ virtax-cluster-proto = { path = "cluster/protocol" }
 virtax-control-api = { path = "control/api" }
 virtax-guest-program = { path = "guest/program" }
 virtax-host-module = { path = "worker/kernel" }
+virtax-keeper = { path = "worker/keeper" }
 virtax-images = { path = "worker/images" }
 virtax-license = { path = "control/license" }
 virtax-init-proto = { path = "guest/init/proto" }
@@ -162,7 +164,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vhost = { version = "0.18", features = ["vhost-net", "vhost-kern", "vhost-user-frontend"] }
 virtio-bindings = "0.2"
 virtio-queue = "0.18"
-vm-memory = { version = "0.18", features = ["backend-mmap"] }
+vm-memory = { version = "0.18", features = ["backend-bitmap", "backend-mmap"] }
 vm-superio = "0.8"
 vmm-sys-util = "0.15"
 windows-sys = "0.61"
@@ -196,3 +198,10 @@ opt-level = 2
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# For trying a change on a server within a minute: no link-time optimisation.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 32
+incremental = true

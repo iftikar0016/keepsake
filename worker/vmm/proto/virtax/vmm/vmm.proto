@@ -25,6 +25,13 @@ service Vmm {
   rpc Call(stream CallRequest) returns (stream Characters);
   rpc Gain(GainRequest) returns (Busy);
   rpc Seen(SeenRequest) returns (Seen);
+  // Protects the machine from now on: it is saved again and again to its
+  // keepers, and what it says to the outside waits until two of them have
+  // it. Answers once the first save is confirmed. It goes on running.
+  rpc Protect(ProtectRequest) returns (Busy);
+  // Ends that: what its disks were told to write since is written to them
+  // first.
+  rpc Unprotect(UnprotectRequest) returns (Busy);
   rpc Telemetry(TelemetryRequest) returns (stream TelemetryBatch);
 }
 
@@ -79,6 +86,8 @@ message Busy {
   // Whether that end was a fault, which why_ended says; false for a machine
   // that switched itself off, and from a vmm of an older build.
   bool faulted = 9;
+  // Set while the machine is protected.
+  optional KeptNow kept = 10;
 }
 
 // What a vmm builds a machine as; a saved state only fits a machine built
@@ -177,6 +186,8 @@ message Fittings {
   // arm64: the machine's interrupt controller; unset is gic-v3, as every
   // arm64 machine had before. A vmm refuses one its host's KVM does not give.
   virtax.vmm.saved.InterruptController interrupt_controller = 9;
+  // A protected machine's: how, and where it goes on from.
+  optional Kept kept = 10;
 }
 
 message TakeRequest {
@@ -302,4 +313,64 @@ message BadPlace {
 
 message AssetsFull {
   string at = 1;
+}
+
+message ProtectRequest {
+  Kept kept = 1;
+}
+
+message UnprotectRequest {}
+
+// How a machine is protected.
+message Kept {
+  // The term in which this vmm alone may run the machine.
+  uint64 term = 1;
+  // This server's name.
+  string on = 2;
+  // The machine's three keepers, this server's own among them.
+  repeated Keeper keepers = 3;
+  string token = 4;
+  // A directory of this vmm's own for what the machine's disks are told to
+  // write.
+  string scratch = 5;
+  // Where the machine goes on from. None: it runs here already.
+  optional GoesOn goes_on = 6;
+  optional Pace pace = 7;
+}
+
+message Keeper {
+  string name = 1;
+  string at = 2;
+}
+
+message GoesOn {
+  uint64 term = 1;
+  uint64 save = 2;
+  // The directory the keeper answered the worker's claim with.
+  string from = 3;
+}
+
+message Pace {
+  // The least and the most time between two saves, in microseconds.
+  uint32 least_us = 1;
+  uint32 most_us = 2;
+  // At most how many thousandths of the time the machine may stand still.
+  uint32 still = 3;
+}
+
+// How a protected machine is doing.
+message KeptNow {
+  uint64 term = 1;
+  // The newest save taken, and the newest two keepers have.
+  uint64 taken = 2;
+  uint64 confirmed = 3;
+  // Which keepers have the newest confirmed save.
+  repeated string whole = 4;
+  // Over the last thousand saves, in microseconds: how long the machine
+  // stood still, and how long until two keepers had it.
+  uint32 still_p50_us = 5;
+  uint32 still_p99_us = 6;
+  uint32 safe_p50_us = 7;
+  uint32 safe_p99_us = 8;
+  uint64 bytes = 9;
 }

@@ -280,6 +280,7 @@ async fn powers_off(never: bool) {
             assets: None,
             files: Vec::new(),
             state: None,
+            kept: None,
         }),
     })
     .await

@@ -164,6 +164,10 @@ message Queue {
   uint64 avail = 5;
   uint64 used = 6;
   optional Position position = 7;
+  // The first descriptors of the requests that were taken from the queue and
+  // not answered yet, in the order they were taken: done again before any
+  // other. Only a protected machine's state has any.
+  repeated uint32 under_way = 8;
 }
 
 message Position {

@@ -10,13 +10,13 @@ mod state;
 
 use std::sync::{Arc, Mutex};
 
+use crate::vm::memory::GuestMemoryMmap;
 use kvm_bindings::{
     KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_IRQCHIP_IOAPIC, kvm_irq_routing_entry,
     kvm_msi,
 };
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 use tokio::sync::mpsc::UnboundedSender;
-use vm_memory::GuestMemoryMmap;
 
 pub use layout::{COMEBACK, GENERATION, Stretch, ram};
 pub use legacy::{AcpiTimer as Timer, Clock};

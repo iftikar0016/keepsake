@@ -50,6 +50,7 @@ fn its_fittings() -> Fittings {
             file: "/nowhere/root".into(),
         }],
         state: None,
+        kept: None,
     }
 }
 

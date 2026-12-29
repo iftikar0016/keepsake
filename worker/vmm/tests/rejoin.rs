@@ -442,6 +442,7 @@ impl Try {
             files: Default::default(),
             state: None,
             assets: None,
+            kept: None,
         };
         Self {
             _directory: directory,

@@ -140,6 +140,7 @@ async fn a_vmm_built_ahead_writes_nothing_into_the_machine_s_memory() {
         seen: None,
         assets: None,
         interrupt_controller: fitting::InterruptController::GicV3,
+        kept: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),

@@ -8095,6 +8095,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 }),
                 seen: None,
                 assets: crate::services::guest::with_parts(assets(&wanted.boot), &services),
+                kept: None,
             }),
         };
         (request, services)

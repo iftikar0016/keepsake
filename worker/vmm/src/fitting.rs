@@ -73,7 +73,7 @@ impl Boot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Fittings {
     pub boot: Boot,
     pub taps: BTreeMap<NetName, Tap>,
@@ -84,6 +84,8 @@ pub struct Fittings {
     pub assets: Option<Assets>,
     /// arm64: the machine's interrupt controller, gic-v3 unless said.
     pub interrupt_controller: InterruptController,
+    /// A protected machine's: how, and where it goes on from.
+    pub kept: Option<proto::Kept>,
 }
 
 pub use crate::proto::saved::InterruptController;
@@ -176,6 +178,7 @@ impl TryFrom<proto::Fittings> for Fittings {
                 })
                 .transpose()?,
             interrupt_controller,
+            kept: fittings.kept,
         })
     }
 }

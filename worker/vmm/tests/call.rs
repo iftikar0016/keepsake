@@ -132,6 +132,7 @@ async fn a_call_goes_to_the_machine_and_back() {
                 file: root,
             }],
             state: None,
+            kept: None,
         }),
     })
     .await

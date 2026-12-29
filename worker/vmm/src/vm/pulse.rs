@@ -15,10 +15,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::vm::memory::GuestMemoryMmap;
 use anyhow::Context;
 use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_enable_cap, kvm_userspace_memory_region};
 use kvm_ioctls::VmFd;
-use vm_memory::{Address, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{Address, GuestMemoryBackend, GuestMemoryRegion};
 
 use super::vcpu::Stopper;
 
@@ -89,7 +90,11 @@ unsafe fn renew(new: *const u64, old: *mut u64) -> u64 {
         }
         at += 8;
     }
-    if changed == 0 { 0 } else { (changed * 8 + 72).min(PAGE as u64 + 8) }
+    if changed == 0 {
+        0
+    } else {
+        (changed * 8 + 72).min(PAGE as u64 + 8)
+    }
 }
 
 fn compare(shared: &Shared) {
@@ -108,7 +113,10 @@ fn compare(shared: &Shared) {
                 let (slot, page) = *item;
                 let (memory, before) = shared.views[slot as usize];
                 let offset = page as usize * PAGE;
-                let sent = renew((memory + offset) as *const u64, (before + offset) as *mut u64);
+                let sent = renew(
+                    (memory + offset) as *const u64,
+                    (before + offset) as *mut u64,
+                );
                 if sent == 0 {
                     same += 1;
                     // Marked for the one who gives the turns: this page did not change.
@@ -168,7 +176,10 @@ fn say(out: &mut String, name: &str, all: &mut [f64]) {
     let _ = write!(
         out,
         ",\"{name}\":{{\"mean\":{mean:.1},\"p50\":{:.1},\"p90\":{:.1},\"p99\":{:.1},\"max\":{:.1}}}",
-        at(50), at(90), at(99), at(100)
+        at(50),
+        at(90),
+        at(99),
+        at(100)
     );
 }
 
@@ -186,12 +197,21 @@ fn log(vm: &VmFd, slots: &[Slot], on: bool) -> anyhow::Result<()> {
             userspace_addr: slot.memory as u64,
         };
         // SAFETY: the same slot at the same place, with only its flag changed; its mapping lives as long as the machine.
-        unsafe { vm.set_user_memory_region(region) }.context("cannot turn KVM's log of written pages")?;
+        unsafe { vm.set_user_memory_region(region) }
+            .context("cannot turn KVM's log of written pages")?;
     }
     Ok(())
 }
 
-fn pulse(vm: &VmFd, stopper: &Stopper, slots: &mut [Slot], every: Duration, quiet: u8, threads: usize, told: &dyn Fn() -> bool) -> anyhow::Result<String> {
+fn pulse(
+    vm: &VmFd,
+    stopper: &Stopper,
+    slots: &mut [Slot],
+    every: Duration,
+    quiet: u8,
+    threads: usize,
+    told: &dyn Fn() -> bool,
+) -> anyhow::Result<String> {
     log(vm, slots, true)?;
     let shared = Arc::new(Shared {
         items: AtomicU64::new(0),
@@ -201,7 +221,10 @@ fn pulse(vm: &VmFd, stopper: &Stopper, slots: &mut [Slot], every: Duration, quie
         left: AtomicUsize::new(0),
         awake: AtomicBool::new(false),
         ended: AtomicBool::new(false),
-        views: slots.iter_mut().map(|slot| (slot.memory as usize, slot.before.as_mut_ptr() as usize)).collect(),
+        views: slots
+            .iter_mut()
+            .map(|slot| (slot.memory as usize, slot.before.as_mut_ptr() as usize))
+            .collect(),
         same: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
     });
@@ -214,7 +237,9 @@ fn pulse(vm: &VmFd, stopper: &Stopper, slots: &mut [Slot], every: Duration, quie
     // What the memory holds now is what the first save is compared with.
     for slot in slots.iter_mut() {
         // SAFETY: both are the slot's whole length; the machine may write meanwhile, and what it writes is in KVM's log.
-        unsafe { std::ptr::copy_nonoverlapping(slot.memory, slot.before.as_mut_ptr(), slot.pages * PAGE) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(slot.memory, slot.before.as_mut_ptr(), slot.pages * PAGE)
+        };
     }
     let ahead = Duration::from_micros(120);
     let mut figures = Figures::default();
@@ -237,7 +262,9 @@ fn pulse(vm: &VmFd, stopper: &Stopper, slots: &mut [Slot], every: Duration, quie
         let t1 = Instant::now();
         items.clear();
         for (index, slot) in slots.iter().enumerate() {
-            let written = vm.get_dirty_log(slot.number, slot.pages * PAGE).context("cannot ask KVM what was written")?;
+            let written = vm
+                .get_dirty_log(slot.number, slot.pages * PAGE)
+                .context("cannot ask KVM what was written")?;
             for (word, mut bits) in written.into_iter().enumerate() {
                 while bits != 0 {
                     items.push((index as u32, (word * 64) as u32 + bits.trailing_zeros()));
@@ -250,10 +277,20 @@ fn pulse(vm: &VmFd, stopper: &Stopper, slots: &mut [Slot], every: Duration, quie
         let mut rested = 0;
         for slot in slots.iter_mut().filter(|slot| slot.rests > 0) {
             rested += slot.rests;
-            let clear = ClearDirtyLog { slot: slot.number, pages: slot.pages as u32, first: 0, bitmap: slot.rest.as_ptr() };
+            let clear = ClearDirtyLog {
+                slot: slot.number,
+                pages: slot.pages as u32,
+                first: 0,
+                bitmap: slot.rest.as_ptr(),
+            };
             // SAFETY: the bitmap has a bit for each page of the slot.
-            let done = unsafe { libc::ioctl(vm.as_raw_fd(), KVM_CLEAR_DIRTY_LOG, &raw const clear) };
-            anyhow::ensure!(done == 0, "cannot have pages watched again: {}", std::io::Error::last_os_error());
+            let done =
+                unsafe { libc::ioctl(vm.as_raw_fd(), KVM_CLEAR_DIRTY_LOG, &raw const clear) };
+            anyhow::ensure!(
+                done == 0,
+                "cannot have pages watched again: {}",
+                std::io::Error::last_os_error()
+            );
             slot.rest.fill(0);
             slot.rests = 0;
         }
@@ -261,7 +298,9 @@ fn pulse(vm: &VmFd, stopper: &Stopper, slots: &mut [Slot], every: Duration, quie
         let t3 = Instant::now();
         shared.same.store(0, Ordering::Relaxed);
         shared.bytes.store(0, Ordering::Relaxed);
-        shared.items.store(items.as_mut_ptr() as u64, Ordering::Release);
+        shared
+            .items
+            .store(items.as_mut_ptr() as u64, Ordering::Release);
         shared.count.store(items.len(), Ordering::Release);
         shared.next.store(0, Ordering::Release);
         shared.left.store(helpers.len(), Ordering::Release);
@@ -291,9 +330,13 @@ fn pulse(vm: &VmFd, stopper: &Stopper, slots: &mut [Slot], every: Duration, quie
         figures.rest.push(rest);
         figures.compare.push(compared);
         figures.pages.push(items.len() as f64);
-        figures.same.push(shared.same.load(Ordering::Relaxed) as f64);
+        figures
+            .same
+            .push(shared.same.load(Ordering::Relaxed) as f64);
         figures.rested.push(rested as f64);
-        figures.bytes.push(shared.bytes.load(Ordering::Relaxed) as f64);
+        figures
+            .bytes
+            .push(shared.bytes.load(Ordering::Relaxed) as f64);
         next += every;
         if next < Instant::now() + ahead {
             figures.late += 1;
@@ -315,7 +358,8 @@ fn pulse(vm: &VmFd, stopper: &Stopper, slots: &mut [Slot], every: Duration, quie
     let saves = figures.held.len();
     let mut out = format!(
         "{{\"saves\":{saves},\"per_second\":{:.1},\"late\":{},\"threads\":{threads},\"quiet\":{quiet}",
-        saves as f64 / took, figures.late
+        saves as f64 / took,
+        figures.late
     );
     say(&mut out, "held_us", &mut figures.held);
     say(&mut out, "stop_us", &mut figures.stop);
@@ -336,53 +380,75 @@ pub fn listen(vm: &Arc<VmFd>, memory: &GuestMemoryMmap, stopper: Stopper) {
         return;
     };
     let (vm, memory) = (vm.clone(), memory.clone());
-    let spawned = std::thread::Builder::new().name("virtax-pulse".into()).spawn(move || {
-        let manual = kvm_enable_cap { cap: CAP_MANUAL_DIRTY_LOG_PROTECT2, args: [1, 0, 0, 0], ..Default::default() };
-        if let Err(error) = vm.enable_cap(&manual) {
-            tracing::error!(%error, "this KVM cannot watch chosen pages again");
-            return;
-        }
-        let mut slots: Vec<Slot> = memory
-            .iter()
-            .enumerate()
-            .map(|(number, region)| {
-                let pages = region.len() as usize / PAGE;
-                Slot {
-                    number: number as u32,
-                    at: region.start_addr().raw_value(),
-                    pages,
-                    memory: region.as_ptr(),
-                    before: Vec::new(),
-                    quiet: vec![0; pages],
-                    rest: vec![0; pages.div_ceil(64)],
-                    rests: 0,
-                }
-            })
-            .collect();
-        let read = || std::fs::read_to_string(&orders).unwrap_or_default().trim().to_owned();
-        loop {
-            let order = read();
-            let words: Vec<u64> = order.split_whitespace().filter_map(|word| word.parse().ok()).collect();
-            let [every, quiet, threads] = words[..] else {
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
+    let spawned = std::thread::Builder::new()
+        .name("virtax-pulse".into())
+        .spawn(move || {
+            let manual = kvm_enable_cap {
+                cap: CAP_MANUAL_DIRTY_LOG_PROTECT2,
+                args: [1, 0, 0, 0],
+                ..Default::default()
             };
-            for slot in &mut slots {
-                slot.before.resize(slot.pages * PAGE, 0);
+            if let Err(error) = vm.enable_cap(&manual) {
+                tracing::error!(%error, "this KVM cannot watch chosen pages again");
+                return;
             }
-            let looked = std::cell::Cell::new(Instant::now());
-            let told = || {
-                if looked.get().elapsed() < Duration::from_millis(100) {
-                    return true;
-                }
-                looked.set(Instant::now());
-                read() == order
+            let mut slots: Vec<Slot> = memory
+                .iter()
+                .enumerate()
+                .map(|(number, region)| {
+                    let pages = region.len() as usize / PAGE;
+                    Slot {
+                        number: number as u32,
+                        at: region.start_addr().raw_value(),
+                        pages,
+                        memory: region.as_ptr(),
+                        before: Vec::new(),
+                        quiet: vec![0; pages],
+                        rest: vec![0; pages.div_ceil(64)],
+                        rests: 0,
+                    }
+                })
+                .collect();
+            let read = || {
+                std::fs::read_to_string(&orders)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
             };
-            let answer = pulse(&vm, &stopper, &mut slots, Duration::from_micros(every.max(500)), quiet.clamp(1, 255) as u8, threads.clamp(1, 16) as usize, &told)
+            loop {
+                let order = read();
+                let words: Vec<u64> = order
+                    .split_whitespace()
+                    .filter_map(|word| word.parse().ok())
+                    .collect();
+                let [every, quiet, threads] = words[..] else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                for slot in &mut slots {
+                    slot.before.resize(slot.pages * PAGE, 0);
+                }
+                let looked = std::cell::Cell::new(Instant::now());
+                let told = || {
+                    if looked.get().elapsed() < Duration::from_millis(100) {
+                        return true;
+                    }
+                    looked.set(Instant::now());
+                    read() == order
+                };
+                let answer = pulse(
+                    &vm,
+                    &stopper,
+                    &mut slots,
+                    Duration::from_micros(every.max(500)),
+                    quiet.clamp(1, 255) as u8,
+                    threads.clamp(1, 16) as usize,
+                    &told,
+                )
                 .unwrap_or_else(|error| format!("{{\"error\":{:?}}}", format!("{error:#}")));
-            let _ = std::fs::write(orders.with_extension("json"), answer);
-        }
-    });
+                let _ = std::fs::write(orders.with_extension("json"), answer);
+            }
+        });
     if let Err(error) = spawned {
         tracing::error!(%error, "no thread for the pulse");
     }

@@ -312,6 +312,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
                 },
             ],
             state: None,
+            kept: None,
         }),
     })
     .await

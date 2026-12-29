@@ -8,9 +8,10 @@
 use std::os::fd::AsRawFd;
 use std::thread::JoinHandle;
 
+use crate::vm::memory::GuestMemoryMmap;
 use anyhow::Context;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Address, Bytes, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{Address, Bytes, GuestMemoryBackend};
 
 use super::ring::{self, Stop};
 use super::{Activation, Active, Backend, Ending, Interrupt, Position, Positions, VERSION_1};
@@ -402,7 +403,7 @@ mod tests {
     /// What the stand-in answers, as `role`, the one request whose parts
     /// are `parts` (where, how long, writable), and the guest's memory then.
     fn answered(role: Role, parts: &[(u64, u32, bool)]) -> (u32, GuestMemoryMmap) {
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
         for (index, (at, len, writable)) in parts.iter().enumerate() {
             let last = index + 1 == parts.len();
             let flags = if *writable { WRITE } else { 0 } | if last { 0 } else { NEXT };
@@ -473,7 +474,7 @@ mod tests {
     #[test]
     fn a_stand_in_answers_only_in_a_part_wholly_in_the_guest_s_memory() {
         use vm_memory::GuestAddress;
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
         memory.write_slice(&[0xff; 0x20], GuestAddress(0)).unwrap();
         let writes = virtio_bindings::virtio_ring::VRING_DESC_F_WRITE as u16;
         let part =

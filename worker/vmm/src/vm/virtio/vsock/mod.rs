@@ -9,10 +9,11 @@ use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::vm::memory::GuestMemoryMmap;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
-use vm_memory::{Address, Bytes, GuestMemory, GuestMemoryMmap};
+use vm_memory::{Address, Bytes, GuestMemory};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::ring::{self, Stop};
@@ -1110,8 +1111,9 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
 
+        use crate::vm::memory::GuestMemoryMmap;
         use virtio_queue::{Queue, QueueT};
-        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        use vm_memory::{Bytes, GuestAddress};
         use vmm_sys_util::eventfd::EventFd;
 
         use super::super::packet::{GUEST_CID, HOST_CID, Header, Op, STREAM};
@@ -1145,8 +1147,7 @@ mod tests {
                     .expect("routes"),
             );
             let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 3, 0).expect("MSI-X"));
-            let memory =
-                GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+            let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
             for index in 0..u64::from(SIZE) {
                 let place = GuestAddress(TABLE + index * 16);
                 memory.write_obj(BUFFERS + index * 0x1000, place).unwrap();
@@ -1174,6 +1175,7 @@ mod tests {
                                 msix: msix.clone(),
                                 vector: 0,
                             },
+                            under_way: Vec::new(),
                         }),
                         None,
                         None,
@@ -1264,6 +1266,7 @@ mod tests {
                                     msix: msix.clone(),
                                     vector: 0,
                                 },
+                                under_way: Vec::new(),
                             }),
                             None,
                             None,
@@ -1323,8 +1326,7 @@ mod tests {
                     .expect("routes"),
             );
             let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 3, 0).expect("MSI-X"));
-            let memory =
-                GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+            let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
             let mut queue = Queue::new(SIZE).unwrap();
             queue.set_desc_table_address(Some(TABLE as u32), Some(0));
             queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
@@ -1340,6 +1342,7 @@ mod tests {
                         msix: msix.clone(),
                         vector: 0,
                     },
+                    under_way: Vec::new(),
                 }),
                 tx: None,
                 event: None,
@@ -1379,11 +1382,12 @@ mod tests {
     }
 
     mod queues {
+        use crate::vm::memory::GuestMemoryMmap;
         use virtio_queue::QueueT;
         use virtio_queue::desc::RawDescriptor;
         use virtio_queue::desc::split::Descriptor as Split;
         use virtio_queue::mock::MockSplitQueue;
-        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        use vm_memory::{Bytes, GuestAddress};
 
         use super::super::packet::{GUEST_CID, HEADER, HOST_CID, Header, Op, STREAM};
         use super::super::{Connections, Mutex, Taking, announced, received, transmitted};

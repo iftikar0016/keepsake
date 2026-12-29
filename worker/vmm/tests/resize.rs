@@ -281,6 +281,7 @@ async fn a_running_machine_grows_and_shrinks_and_carries_on_at_its_size() {
         files: [(boot, disk.display().to_string().into())].into(),
         state: None,
         assets: None,
+        kept: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),
@@ -443,6 +444,7 @@ async fn a_shrink_its_guest_cannot_follow_takes_nothing_after_the_answer_nor_onc
         files: [(boot, disk.display().to_string().into())].into(),
         state: None,
         assets: None,
+        kept: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),
@@ -608,6 +610,7 @@ async fn a_machine_carried_on_with_a_plugged_disk_still_grows() {
         state: None,
         assets: None,
         interrupt_controller: fitting::InterruptController::GicV3,
+        kept: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),
@@ -730,6 +733,7 @@ async fn a_machine_with_no_memory_it_can_give_back_keeps_all_of_a_shrink() {
         files: [(boot, disk.display().to_string().into())].into(),
         state: None,
         assets: None,
+        kept: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),

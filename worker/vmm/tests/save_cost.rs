@@ -354,6 +354,7 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
         files: Default::default(),
         state: None,
         assets: None,
+        kept: None,
     };
     let backing = Backing::File(Arc::new(memory::plain(size).expect("memory is made")));
     let (console, out) = Console::open();

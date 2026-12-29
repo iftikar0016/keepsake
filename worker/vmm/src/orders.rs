@@ -197,6 +197,7 @@ fn busy(held: &Held) -> proto::Busy {
         reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
         why_ended: held.why_ended.clone(),
         faulted: held.faulted,
+        kept: None,
     }
 }
 
@@ -2064,6 +2065,20 @@ impl vmm_server::Vmm for Orders {
             Ok(Response::new(reply))
         })
         .await
+    }
+
+    async fn protect(
+        &self,
+        _request: Request<proto::ProtectRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        Err(Status::unimplemented("a machine cannot be protected yet"))
+    }
+
+    async fn unprotect(
+        &self,
+        _request: Request<proto::UnprotectRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        Err(Status::unimplemented("a machine cannot be protected yet"))
     }
 }
 

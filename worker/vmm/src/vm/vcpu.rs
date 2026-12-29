@@ -368,7 +368,10 @@ impl Stopper {
             for thread in &self.threads {
                 kick_thread(*thread);
             }
-            if self.gate.all_parked(self.threads.len(), Duration::from_millis(5)) {
+            if self
+                .gate
+                .all_parked(self.threads.len(), Duration::from_millis(5))
+            {
                 return;
             }
         }
@@ -383,7 +386,11 @@ impl Processors {
     pub fn stopper(&self) -> Stopper {
         Stopper {
             gate: self.gate.clone(),
-            threads: self.running.iter().map(|processor| processor.thread.as_pthread_t()).collect(),
+            threads: self
+                .running
+                .iter()
+                .map(|processor| processor.thread.as_pthread_t())
+                .collect(),
         }
     }
 }

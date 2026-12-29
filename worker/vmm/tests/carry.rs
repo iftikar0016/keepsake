@@ -326,6 +326,7 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
         files: Default::default(),
         state: None,
         assets: None,
+        kept: None,
     };
     let module = optional("VIRTAX_TRY_MODULE").map(|_| {
         let control = virtax_host_module::Control::open().expect("the host module is loaded");
@@ -518,6 +519,7 @@ async fn what_is_typed_in_while_the_state_is_read_goes_in_only_after() {
         files: Default::default(),
         state: None,
         assets: None,
+        kept: None,
     };
     let backing = Backing::File(Arc::new(memory::plain(size).unwrap()));
     let (mut console, out) = Console::open();
@@ -628,6 +630,7 @@ async fn an_edge_raised_while_the_state_is_read_is_in_the_state_taken() {
         files: Default::default(),
         state: None,
         assets: None,
+        kept: None,
     };
     let backing = Backing::File(Arc::new(memory::plain(size).unwrap()));
     let (mut console, out) = Console::open();

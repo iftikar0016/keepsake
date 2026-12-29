@@ -1,11 +1,12 @@
 use std::fs::File;
 
+use crate::vm::memory::GuestMemoryMmap;
 use anyhow::Context;
 use linux_loader::loader::KernelLoader;
 use linux_loader::loader::elf::start_info::{hvm_memmap_table_entry, hvm_start_info};
 use linux_loader::loader::elf::{Elf, PvhBootCapability};
 use virtax_machine::HostFile;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 use super::layout;
 
@@ -200,7 +201,7 @@ mod tests {
     #[test]
     fn the_firmware_starts_at_its_pvh_entry_with_its_start_info() {
         let size = 16 << 20;
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), size)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size)]).unwrap();
         let mut file = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut file, &elf_with_pvh_entry(0x10_01f0)).unwrap();
         let entry = load(
@@ -235,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_file_with_no_pvh_entry_is_refused() {
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 16 << 20)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 16 << 20)]).unwrap();
         let mut file = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut file, b"not an elf at all").unwrap();
         let error = load(

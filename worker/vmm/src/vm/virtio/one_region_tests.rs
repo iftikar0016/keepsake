@@ -1,5 +1,6 @@
+use crate::vm::memory::GuestMemoryMmap;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vm_memory::GuestAddress;
 
 use super::usable;
 use crate::vm::arch;

@@ -331,6 +331,7 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
         files: Default::default(),
         state: None,
         assets: None,
+        kept: None,
     };
     let module = optional("VIRTAX_TRY_MODULE").map(|_| {
         let control = virtax_host_module::Control::open().expect("the host module is loaded");

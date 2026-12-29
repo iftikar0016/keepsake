@@ -1315,10 +1315,12 @@ mod tests {
 
     /// Runs each of `vcpus` once, to an `out`: what KVM asks of a processor
     /// (a masterclock update among it) is done as it enters the guest.
-    fn entered(vm: &VmFd, vcpus: &mut [VcpuFd]) -> vm_memory::GuestMemoryMmap {
-        let memory =
-            vm_memory::GuestMemoryMmap::<()>::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)])
-                .expect("memory");
+    fn entered(vm: &VmFd, vcpus: &mut [VcpuFd]) -> crate::vm::memory::GuestMemoryMmap {
+        let memory = crate::vm::memory::GuestMemoryMmap::from_ranges(&[(
+            vm_memory::GuestAddress(0),
+            0x10000,
+        )])
+        .expect("memory");
         crate::vm::memory::register(vm, &memory).expect("its slots");
         // mov al, 0x5a; out 0x80, al
         vm_memory::Bytes::write_slice(

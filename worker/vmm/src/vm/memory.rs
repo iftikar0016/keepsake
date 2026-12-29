@@ -7,15 +7,18 @@ use kvm_bindings::kvm_userspace_memory_region;
 use kvm_ioctls::VmFd;
 use vhost::VhostUserMemoryRegionInfo;
 use virtax_host_module::{Memory, MemoryName};
+use vm_memory::bitmap::AtomicBitmap;
 use vm_memory::mmap::MmapRegion;
-use vm_memory::{
-    FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
-    GuestRegionMmap,
-};
+use vm_memory::{FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryRegion, GuestRegionMmap};
 
 use super::arch::{self, Stretch};
 use super::virtio::mem::{BLOCK, Region};
 use crate::assets::Mapping;
+
+/// A machine's memory as its monitor maps it. Each page the monitor itself writes is marked in its region's bitmap: KVM's
+/// log of written pages has only what the processors write, and a save of a protected machine needs both. Whoever writes
+/// through a plain pointer marks what it wrote (`VolatileSlice::bitmap`).
+pub type GuestMemoryMmap = vm_memory::GuestMemoryMmap<AtomicBitmap>;
 
 #[derive(Debug, Clone)]
 pub enum Backing {

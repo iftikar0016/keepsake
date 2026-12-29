@@ -191,6 +191,7 @@ async fn a_machine_booted_by_kernel_keeps_its_net_when_carried_on_and_nets_plug_
         files: [(boot, disk.display().to_string().into())].into(),
         state: None,
         assets: None,
+        kept: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),

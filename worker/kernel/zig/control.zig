@@ -245,16 +245,6 @@ fn whole(from: u64, size: u64) bool {
 /// fault takes the module's lock when pages are put away. One call at a
 /// time tells a region's pages; another waits for it.
 fn writtenPages(argument: *abi.Written) c_int {
-    return tellPages(argument, written.list);
-}
-
-/// As `writtenPages`, of the pages that are not watched; they stay so.
-fn unwatchedPages(argument: *abi.Written) c_int {
-    return tellPages(argument, written.unwatched);
-}
-
-fn watchPages(argument: *abi.Watch) c_int {
-    if (argument.count > argument.runs.len) return -E.INVAL;
     kernel.lock.hold();
     const region = Region.find(&argument.region) orelse {
         kernel.lock.release();
@@ -265,23 +255,7 @@ fn watchPages(argument: *abi.Watch) c_int {
     defer region.unpin();
     region.beginListing();
     defer region.endListing();
-    const answer = written.watch(region, argument.runs[0..argument.count]);
-    if (answer != 0) return answer;
-    return done(argument);
-}
-
-fn tellPages(argument: *abi.Written, comptime tell: fn (*Region, u64, u64, u64, *u64, *u64) c_int) c_int {
-    kernel.lock.hold();
-    const region = Region.find(&argument.region) orelse {
-        kernel.lock.release();
-        return failed(argument, .no_such_region);
-    };
-    region.pin();
-    kernel.lock.release();
-    defer region.unpin();
-    region.beginListing();
-    defer region.endListing();
-    const answer = tell(region, argument.from, argument.runs, argument.capacity, &argument.count, &argument.next);
+    const answer = written.list(region, argument.from, argument.runs, argument.capacity, &argument.count, &argument.next);
     if (answer != 0) return answer;
     return done(argument);
 }
@@ -426,8 +400,6 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
     if (command == abi.control.@"export") return exportLayer(@ptrCast(@alignCast(argument)));
     if (command == abi.control.write) return writePages(@ptrCast(@alignCast(argument)));
     if (command == abi.control.written) return writtenPages(@ptrCast(@alignCast(argument)));
-    if (command == abi.control.unwatched) return unwatchedPages(@ptrCast(@alignCast(argument)));
-    if (command == abi.control.watch) return watchPages(@ptrCast(@alignCast(argument)));
     if (command == abi.control.holds) return holdsLayer(@ptrCast(@alignCast(argument)));
     if (command == abi.control.regions) return listRegions(@ptrCast(@alignCast(argument)));
     if (command == abi.control.merge) return @call(.never_inline, mergeApart, .{argument});

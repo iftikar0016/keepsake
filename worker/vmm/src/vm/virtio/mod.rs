@@ -17,10 +17,11 @@ pub mod vsock;
 
 use std::sync::Arc;
 
+use crate::vm::memory::GuestMemoryMmap;
 use anyhow::Context;
 use kvm_ioctls::{IoEventAddress, NoDatamatch};
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::bus::{read_le, write_le};
@@ -67,6 +68,9 @@ pub struct Active {
     pub queue: Queue,
     pub kick: EventFd,
     pub interrupt: Interrupt,
+    /// The first descriptors of the requests that were taken from the queue and not answered when the state was saved, in the
+    /// order they were taken: done again before any other. Only a protected machine's state has any.
+    pub under_way: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +223,11 @@ pub trait Backend: Send {
     fn restore_more(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
         Ok(())
     }
+    /// The device as a protected machine's saver sees it: `None` for one that cannot be saved while it goes on. The same one
+    /// for as long as the device is there, whether or not its driver started it.
+    fn kept(&self) -> Option<Arc<dyn super::kept::gate::Kept>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +256,7 @@ impl Label {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Setting {
     size: u16,
     vector: u16,
@@ -255,6 +264,8 @@ struct Setting {
     desc: u64,
     avail: u64,
     used: u64,
+    /// From a saved state, for the start from it alone (`Active::under_way`).
+    under_way: Vec<u16>,
 }
 
 impl Setting {
@@ -472,6 +483,7 @@ impl Transport {
                     desc: 0,
                     avail: 0,
                     used: 0,
+                    under_way: Vec::new(),
                 };
                 usize::from(queues)
             ],
@@ -536,7 +548,7 @@ impl Transport {
         let features = self.backend.features();
         let queues = self.settings.len() as u64;
         let select = self.queue_select;
-        let setting = self.selected().copied();
+        let setting = self.selected().cloned();
         match offset {
             0x00 => u64::from(self.device_feature_select),
             0x04 => match self.device_feature_select {
@@ -756,6 +768,10 @@ impl Transport {
                     msix: self.msix.clone(),
                     vector: setting.vector,
                 },
+                under_way: match activated {
+                    Activated::FromState => setting.under_way.clone(),
+                    Activated::ByDriver | Activated::AfterPause => Vec::new(),
+                },
             }));
         }
         Ok(queues)
@@ -799,6 +815,7 @@ impl Transport {
             desc: 0,
             avail: 0,
             used: 0,
+            under_way: Vec::new(),
         });
     }
 }
@@ -980,6 +997,7 @@ impl Transport {
                         next_avail: u32::from(position.next_avail),
                         next_used: u32::from(position.next_used),
                     }),
+                under_way: Vec::new(),
             })
             .collect();
         let mut device = saved::Device {
@@ -1085,6 +1103,11 @@ impl Transport {
                 desc: queue.desc,
                 avail: queue.avail,
                 used: queue.used,
+                under_way: queue
+                    .under_way
+                    .iter()
+                    .map(|head| narrow(*head))
+                    .collect::<Result<_, _>>()?,
             };
             positions.push(
                 queue

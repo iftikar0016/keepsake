@@ -3,13 +3,12 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use crate::vm::memory::GuestMemoryMmap;
 use vhost::net::VhostNet;
 use vhost::vhost_kern::net::Net as Vhost;
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{
-    Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
-};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
 
 use super::ring::{self, Stop};
 use super::tap::{self, Queues};
@@ -809,6 +808,7 @@ mod tests {
                             msix: msix.clone(),
                             vector: 0,
                         },
+                        under_way: Vec::new(),
                     })
                 })
                 .collect(),
@@ -891,7 +891,7 @@ mod tests {
             crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
         );
         let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 4, 0).expect("MSI-X"));
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
         let kick = vmm_sys_util::eventfd::EventFd::new(0).unwrap();
         let mut queue = control_queue(&memory);
         queue.set_event_idx(true);
@@ -902,6 +902,7 @@ mod tests {
                 msix: msix.clone(),
                 vector: 0,
             },
+            under_way: Vec::new(),
         };
         let commands = Commands {
             used: Arc::new(Mutex::new(Used::new(Arc::new(
@@ -945,7 +946,7 @@ mod tests {
             crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
         );
         let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 4, 0).expect("MSI-X"));
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
         let kick = vmm_sys_util::eventfd::EventFd::new(0).unwrap();
         let mut net =
             Net::new(mac(Ipv4Addr::new(10, 0, 0, 2)), 1500, &tap.0, 4, &memory).expect("the net");
@@ -1081,7 +1082,7 @@ mod tests {
             crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
         );
         let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 4, 0).expect("MSI-X"));
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
         let kick = vmm_sys_util::eventfd::EventFd::new(0).unwrap();
         let mut state = saved::Device::default();
         {
@@ -1139,7 +1140,7 @@ mod tests {
     /// laid them; a command of a feature the net does not offer is ERR.
     #[test]
     fn a_command_is_read_from_the_parts_the_device_reads_and_answered_in_its_last_byte() {
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
         let part = |at: u64, len: u32, write: bool| {
             let flags = if write { WRITE } else { 0 };
             virtio_queue::desc::split::Descriptor::new(at, len, flags, 0)
@@ -1199,7 +1200,7 @@ mod tests {
 
     #[test]
     fn a_command_is_answered_only_in_a_part_wholly_in_the_guest_s_memory() {
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
         let part = |at: u64, len: u32, write: bool| {
             let flags = if write { WRITE } else { 0 };
             virtio_queue::desc::split::Descriptor::new(at, len, flags, 0)

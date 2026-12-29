@@ -166,6 +166,7 @@ async fn perf_vmm() {
         .into(),
         state: None,
         assets: None,
+        kept: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),

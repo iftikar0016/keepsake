@@ -95,6 +95,7 @@ fn fittings(disk: &Path, taps: &[(&str, &str)]) -> Fittings {
         assets: Some(Assets {
             from: vec![wanted("VIRTAX_TRY_ASSETS").into()],
         }),
+        kept: None,
     }
 }
 

@@ -404,6 +404,7 @@ async fn moves_bytes_between_the_vmm_and_init() {
                 file: boot,
             }],
             state: None,
+            kept: None,
         }),
     })
     .await

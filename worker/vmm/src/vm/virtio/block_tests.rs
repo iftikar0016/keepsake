@@ -4,9 +4,10 @@
 
 use std::io::Write as _;
 
+use crate::vm::memory::GuestMemoryMmap;
 use virtio_bindings::bindings::virtio_ring::VRING_DESC_F_WRITE;
 use virtio_queue::desc::split::Descriptor;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 use super::*;
 

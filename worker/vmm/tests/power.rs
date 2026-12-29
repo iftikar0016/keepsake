@@ -104,6 +104,7 @@ async fn a_machine_by_firmware_stopped_gently_powers_itself_off_and_its_vmm_then
                 file: wanted("VIRTAX_TRY_DISK"),
             }],
             state: None,
+            kept: None,
         }),
     })
     .await

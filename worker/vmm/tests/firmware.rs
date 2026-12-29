@@ -220,6 +220,7 @@ async fn a_machine_boots_by_firmware_and_carries_on_from_its_state() {
         files,
         state: None,
         assets: None,
+        kept: None,
     };
     let first = machine(cpus, size, seed.is_some(), address.as_deref());
     let backing = Backing::File(Arc::new(memory::plain(size).unwrap()));
@@ -360,6 +361,7 @@ async fn an_efi_machine_s_clocks_run_on_through_a_pause() {
         files,
         state: None,
         assets: None,
+        kept: None,
     };
     let first = machine(2, size, seed.is_some(), None);
     let backing = Backing::File(Arc::new(memory::plain(size).unwrap()));

@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::vm::memory::GuestMemoryMmap;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::{Activated, Activation, Active, Backend, Interrupt, VERSION_1};
@@ -108,6 +109,7 @@ fn measure(
                     msix: msix.clone(),
                     vector: 0,
                 },
+                under_way: Vec::new(),
             })],
         })
         .expect("activated");
@@ -191,7 +193,7 @@ fn measure(
 #[test]
 #[ignore = "a measurement: needs /dev/kvm, run as root by hand"]
 fn how_fast_the_vmm_s_block_serves_a_full_ring() {
-    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
     let file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
     file.set_len(64 << 20).unwrap();
     let chains = 64;
@@ -215,7 +217,7 @@ fn how_fast_the_vmm_s_block_serves_a_full_ring() {
 #[test]
 #[ignore = "a measurement: needs /dev/kvm, run as root by hand"]
 fn how_fast_the_vmm_s_pmem_serves_a_full_ring() {
-    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
     let chains = 128;
     let queue = ring(&memory, chains, &[4, 4], &|request| {
         memory.write_obj(0u32, GuestAddress(request)).unwrap();

@@ -160,6 +160,7 @@ async fn a_machine_gives_back_the_memory_it_frees() {
         files: [(boot, disk.display().to_string().into())].into(),
         state: None,
         assets: None,
+        kept: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),

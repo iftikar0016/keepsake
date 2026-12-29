@@ -166,6 +166,7 @@ fn fittings(command_line: &str, disk: &Path, from: &Path) -> Fittings {
         assets: Some(Assets {
             from: vec![from.to_path_buf()],
         }),
+        kept: None,
     }
 }
 

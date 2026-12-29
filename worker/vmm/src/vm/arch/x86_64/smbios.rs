@@ -1,5 +1,6 @@
+use crate::vm::memory::GuestMemoryMmap;
 use sha2::{Digest, Sha256};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 use super::layout;
 

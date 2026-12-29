@@ -256,6 +256,7 @@ async fn boots_a_machine_and_follows_what_it_does() {
                     file: root,
                 }],
                 state: None,
+                kept: None,
             }),
         })
         .await

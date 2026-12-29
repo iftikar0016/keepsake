@@ -4,8 +4,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::vm::memory::GuestMemoryMmap;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 use super::ring::{self, Stop};
 use super::{
@@ -738,7 +739,7 @@ mod tests {
     fn asked(
         chain: &[virtio_queue::desc::split::Descriptor],
     ) -> (u32, [u8; RESPONSE as usize + 2], u64) {
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let mut request = [0u8; REQUEST];
         request[8..16].copy_from_slice(&(4u64 << 30).to_le_bytes());
         request[16..18].copy_from_slice(&1u16.to_le_bytes());

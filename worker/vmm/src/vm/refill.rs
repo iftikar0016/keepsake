@@ -21,8 +21,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::vm::memory::GuestMemoryMmap;
 use kvm_ioctls::{VcpuFd, VmFd};
-use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 
 const KVMIO: libc::c_ulong = 0xAE;
 /// KVM_CHECK_EXTENSION, _IO(KVMIO, 0x03), asked of the VM.
@@ -473,7 +474,7 @@ mod tests {
             eprintln!("this host's KVM cannot refill: nothing to test");
             return None;
         }
-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(
+        let memory = GuestMemoryMmap::from_ranges(&[(
             GuestAddress(0),
             usize::try_from(DATA + size).expect("a size of this host"),
         )])

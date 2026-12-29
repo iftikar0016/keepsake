@@ -1,6 +1,7 @@
+use crate::vm::memory::GuestMemoryMmap;
 use anyhow::Context;
 use virtax_machine::HostFile;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 use super::image::{HEADER, Header};
 use super::{layout, tree};

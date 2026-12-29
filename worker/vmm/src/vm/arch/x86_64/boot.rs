@@ -1,13 +1,14 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
+use crate::vm::memory::GuestMemoryMmap;
 use anyhow::Context;
 use linux_loader::loader::KernelLoader;
 use linux_loader::loader::bootparam::{boot_e820_entry, boot_params};
 use linux_loader::loader::bzimage::BzImage;
 use linux_loader::loader::elf::Elf;
 use virtax_machine::HostFile;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 use super::layout;
 

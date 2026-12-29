@@ -151,7 +151,7 @@ fn rig() -> Rig {
         joins: Arc::default(),
         routes: Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes")),
         windows: Arc::new(Windows(Vec::new())),
-        guest: vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)])
+        guest: crate::vm::memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)])
             .expect("memory"),
         root: Arc::new(Mutex::new(pci::Root::new())),
         cpus: 1,

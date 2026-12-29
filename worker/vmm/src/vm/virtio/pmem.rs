@@ -1,8 +1,9 @@
 use std::os::fd::AsRawFd;
 use std::thread::JoinHandle;
 
+use crate::vm::memory::GuestMemoryMmap;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestMemoryMmap};
+use vm_memory::Bytes;
 
 use super::ring::{self, Stop};
 use super::{
@@ -232,8 +233,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    use crate::vm::memory::GuestMemoryMmap;
     use virtio_queue::Queue;
-    use vm_memory::{Address, GuestAddress, GuestMemoryMmap};
+    use vm_memory::{Address, GuestAddress};
     use vmm_sys_util::eventfd::EventFd;
 
     use super::super::{Activated, Activation, Active, Backend, Interrupt, VERSION_1};
@@ -247,8 +249,7 @@ mod tests {
     /// filled with 0xff first: what the device left there, and how many
     /// bytes it said it wrote.
     fn answered(chain: &[Descriptor]) -> (u32, [u8; 8]) {
-        let memory =
-            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).expect("memory");
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).expect("memory");
         memory
             .write_obj(FLUSH.to_le(), GuestAddress(0x100))
             .unwrap();
@@ -334,8 +335,7 @@ mod tests {
             crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
         );
         let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 2, 0).expect("MSI-X"));
-        let memory =
-            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)]).expect("memory");
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).expect("memory");
         for chain in 0..CHAINS {
             let (first, second) = (u64::from(chain) * 2, u64::from(chain) * 2 + 1);
             let request = REQUEST + u64::from(chain) * 8;
@@ -372,6 +372,7 @@ mod tests {
                     msix: msix.clone(),
                     vector: 0,
                 },
+                under_way: Vec::new(),
             })],
         })
         .expect("activated");

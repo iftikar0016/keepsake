@@ -267,6 +267,7 @@ async fn machine() -> (Running, VmmClient<Channel>) {
                     file: wanted("VIRTAX_TRY_BOOT"),
                 }],
                 state: None,
+                kept: None,
             }),
         })
         .await

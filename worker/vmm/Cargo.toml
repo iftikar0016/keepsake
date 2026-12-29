@@ -24,6 +24,7 @@ tonic-prost.workspace = true
 tower.workspace = true
 tracing.workspace = true
 virtax-host-module.workspace = true
+virtax-keeper.workspace = true
 virtax-machine.workspace = true
 opentelemetry.workspace = true
 tracing-opentelemetry.workspace = true

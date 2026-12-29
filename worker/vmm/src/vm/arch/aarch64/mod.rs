@@ -32,13 +32,13 @@ pub use machine::*;
 mod machine {
     use std::sync::{Arc, Mutex};
 
+    use crate::vm::memory::GuestMemoryMmap;
     use kvm_bindings::{
         KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI,
         KVM_MSI_VALID_DEVID, kvm_irq_routing_entry,
     };
     use kvm_ioctls::{Kvm, VcpuFd, VmFd};
     use tokio::sync::mpsc::UnboundedSender;
-    use vm_memory::GuestMemoryMmap;
 
     pub use super::abort::{Abort, judge};
     pub use super::layout::{COMEBACK, GENERATION, Stretch, ram};

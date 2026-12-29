@@ -3,10 +3,11 @@ pub mod bus;
 pub mod comeback;
 pub mod hotplug;
 pub mod interrupts;
+pub mod kept;
 pub mod memory;
 pub mod pci;
-mod pulse;
 pub mod processors;
+mod pulse;
 pub mod refill;
 pub mod serial;
 pub mod vcpu;
@@ -246,7 +247,7 @@ pub struct Maker {
     leaving: Arc<virtio::vhost_user::Leaving>,
     routes: Arc<Routes>,
     windows: Arc<Windows>,
-    guest: vm_memory::GuestMemoryMmap,
+    guest: crate::vm::memory::GuestMemoryMmap,
     root: Arc<Mutex<pci::Root>>,
     cpus: u8,
 }
@@ -1029,7 +1030,7 @@ struct Built {
     host: arch::Host,
     shown: arch::Shown,
     vm: Arc<VmFd>,
-    guest: vm_memory::GuestMemoryMmap,
+    guest: crate::vm::memory::GuestMemoryMmap,
     routes: Arc<Routes>,
     assets: Option<memory::Shown>,
     serial: Arc<Mutex<serial::Port>>,
@@ -2277,9 +2278,11 @@ mod helper_tests {
             helper(&vm, u64::from(u32::MAX)).is_none(),
             "no helper, and no error"
         );
-        let memory =
-            vm_memory::GuestMemoryMmap::<()>::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)])
-                .expect("memory");
+        let memory = crate::vm::memory::GuestMemoryMmap::from_ranges(&[(
+            vm_memory::GuestAddress(0),
+            0x10000,
+        )])
+        .expect("memory");
         memory::register(&vm, &memory).expect("its slots");
         vm_memory::Bytes::write_slice(&memory, &[0xf4], vm_memory::GuestAddress(0x1000))
             .expect("a hlt");

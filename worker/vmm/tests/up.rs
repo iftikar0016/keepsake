@@ -95,6 +95,7 @@ async fn brings_a_machine_up_and_follows_its_console() {
                 file: wanted("VIRTAX_TRY_ROOT"),
             }],
             state: None,
+            kept: None,
         }),
     })
     .await

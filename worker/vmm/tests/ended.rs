@@ -118,6 +118,7 @@ async fn a_command_that_exits_3_is_told_and_its_machine_goes_off_once_the_end_is
                 file: wanted("VIRTAX_TRY_BOOT"),
             }],
             state: None,
+            kept: None,
         }),
     })
     .await

@@ -133,6 +133,7 @@ async fn the_first_connection_after_carrying_on_is_answered_at_once() {
         files: [(boot, disk.display().to_string().into())].into(),
         state: None,
         assets: None,
+        kept: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),

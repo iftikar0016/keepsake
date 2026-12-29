@@ -150,6 +150,7 @@ fn fittings(work: &Path, assets: &str, library: &str) -> Fittings {
         assets: Some(Assets {
             from: vec![PathBuf::from(assets)],
         }),
+        kept: None,
     }
 }
 

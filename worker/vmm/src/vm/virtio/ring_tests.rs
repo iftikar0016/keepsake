@@ -1,12 +1,13 @@
+use crate::vm::memory::GuestMemoryMmap;
 use virtio_queue::QueueT;
 use virtio_queue::mock::MockSplitQueue;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 use super::reachable;
 
 #[test]
 fn a_ring_that_says_more_requests_wait_than_it_holds_is_broken_until_set_up_again() {
-    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
     let mock = MockSplitQueue::new(&memory, 16);
     let mut queue = mock.create_queue::<virtio_queue::Queue>().unwrap();
     assert!(reachable(&mut queue, &memory), "an empty ring is followed");
@@ -116,7 +117,7 @@ fn read(memory: &GuestMemoryMmap, mut queue: virtio_queue::Queue) -> (usize, boo
 
 #[test]
 fn a_request_of_as_many_parts_as_its_queue_has_places_is_read_whole() {
-    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x200000)]).unwrap();
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x200000)]).unwrap();
     assert_eq!(
         read(&memory, indirect(&memory, u32::from(SIZE))),
         (usize::from(SIZE), false)
@@ -125,7 +126,7 @@ fn a_request_of_as_many_parts_as_its_queue_has_places_is_read_whole() {
 
 #[test]
 fn a_request_of_one_part_more_than_its_queue_has_places_stops_the_queue() {
-    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x200000)]).unwrap();
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x200000)]).unwrap();
     assert_eq!(
         read(&memory, indirect(&memory, u32::from(SIZE) + 1)),
         (usize::from(SIZE), true)
@@ -134,7 +135,7 @@ fn a_request_of_one_part_more_than_its_queue_has_places_stops_the_queue() {
 
 #[test]
 fn a_request_whose_table_says_65535_parts_stops_the_queue_after_reading_one_past_its_places() {
-    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x200000)]).unwrap();
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x200000)]).unwrap();
     assert_eq!(
         read(&memory, indirect(&memory, 65_535)),
         (usize::from(SIZE), true)
@@ -145,7 +146,7 @@ fn a_request_whose_table_says_65535_parts_stops_the_queue_after_reading_one_past
 /// the ring holds, and says its budget is spent; told to stop, it takes none.
 #[test]
 fn a_pass_takes_at_most_its_queue_s_places_and_none_once_told_to_stop() {
-    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x200000)]).unwrap();
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x200000)]).unwrap();
     for index in 0..u64::from(SIZE) {
         descriptor(&memory, TABLE, index, 0x8000, 16, 0, 0);
     }

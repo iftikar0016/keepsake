@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::vm::memory::GuestMemoryMmap;
 use anyhow::Context;
 use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserInflight};
 use vhost::vhost_user::{
@@ -15,7 +16,7 @@ use vhost::vhost_user::{
 use vhost::{VhostBackend, VringConfigData};
 use virtax_machine::VolumeName;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
 
 use super::{
     Activation, Backend, Changes, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC,
@@ -2005,6 +2006,7 @@ mod tests {
                         msix: msix.clone(),
                         vector: 0,
                     },
+                    under_way: Vec::new(),
                 })],
             })
             .expect("the block starts on our server");
@@ -2377,6 +2379,7 @@ mod tests {
                         msix: msix.clone(),
                         vector: 0,
                     },
+                    under_way: Vec::new(),
                 })],
             }
         };

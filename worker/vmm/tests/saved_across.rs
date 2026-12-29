@@ -143,6 +143,7 @@ fn request(memory: &str, root: &std::path::Path, state: Option<Vec<u8>>) -> Take
                 file: root.display().to_string(),
             }],
             state: state.map(|bytes| Saved { bytes }),
+            kept: None,
         }),
     }
 }

@@ -246,6 +246,7 @@ fn take(
                 file: disk.to_str().expect("a path in UTF-8").to_owned(),
             }],
             state,
+            kept: None,
         }),
     }
 }

@@ -191,6 +191,7 @@ impl Try {
             state: None,
             seen: None,
             assets: None,
+            kept: None,
         };
         let storage = Storage::new(
             &directory.path().join("no-storage.sock"),

@@ -6,8 +6,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::vm::memory::GuestMemoryMmap;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::{Activated, Activation, Active, Backend, Interrupt, Position, VERSION_1};
@@ -138,7 +139,7 @@ fn exactly_once(
         crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default()).expect("routes"),
     );
     let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 4, 0).expect("MSI-X"));
-    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x80_0000)]).unwrap();
     let mut device = make();
     let ring = Ring::lay(&memory, device.queue_size(), lens, &|at| first(&memory, at));
     let kicks: Vec<EventFd> = (0..queues).map(|_| EventFd::new(0).unwrap()).collect();
@@ -157,6 +158,7 @@ fn exactly_once(
                             msix: msix.clone(),
                             vector: 0,
                         },
+                        under_way: Vec::new(),
                     })
                 })
                 .collect(),

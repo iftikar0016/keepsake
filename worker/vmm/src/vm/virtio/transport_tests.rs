@@ -23,6 +23,7 @@ fn setting(desc: u64) -> Setting {
         desc,
         avail: 0x2000,
         used: 0x3000,
+        under_way: Vec::new(),
     }
 }
 
