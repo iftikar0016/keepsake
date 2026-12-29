@@ -384,7 +384,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<super::Running> {
         let started = Instant::now();
         let went_on = async {
-            let kept = Some(self.goes_on(id, wanted, from)?);
+            let kept = Some(self.goes_on(id, wanted, from, true)?);
             let going = stood.orders.go_on(vmm::GoOnRequest { kept });
             let busy = tokio::time::timeout(GOING_ON, going)
                 .await

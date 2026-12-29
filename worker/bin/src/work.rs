@@ -11983,7 +11983,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .unwrap_or_default();
         let (mut request, services) = self.shared.handed(id, wanted, taps, state);
         if let (Some(kept), Some(fittings)) = (kept, request.fittings.as_mut()) {
-            fittings.kept = Some(self.goes_on(id, wanted, kept)?);
+            fittings.kept = Some(self.goes_on(id, wanted, kept, false)?);
         }
         let machine_kind = match (&wanted.boot, &wanted.begin) {
             (_, Some(_)) => crate::metered::MachineKind::Oci,

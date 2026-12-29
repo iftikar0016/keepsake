@@ -59,6 +59,8 @@ pub(super) struct GoesOn<P: Processes> {
     keepers: Vec<Keeper>,
     /// The copy that stood by here for the machine, when it is ready.
     pub(super) standing: Option<StandsBy<P>>,
+    /// What is sent to the machine comes to that copy's taps already, and its open connections are known.
+    pointed: bool,
 }
 
 /// A machine this worker's keeper claimed: what of a takeover nobody outside sees is done while the cluster decides.
@@ -1191,6 +1193,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }) if at.save > 0 => {
                 let dir = PathBuf::from(dir);
                 let standing = self.standing_for(id, wanted, &token).await;
+                // Its taps are there: what is sent to it waits on them from now on, while its disks are still being opened.
+                let pointed = standing.is_some()
+                    && self
+                        .shared
+                        .point_here(id, wanted)
+                        .inspect_err(|error| {
+                            tracing::info!(%id, "what is sent to the machine does not come here yet: {error:#}");
+                        })
+                        .is_ok();
                 if standing.is_none() {
                     // What an earlier run left here of it is not this run's.
                     self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Kept)
@@ -1206,6 +1217,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     token,
                     keepers,
                     standing,
+                    pointed,
                 })));
             }
             Ok(Answer::Dropped) => {
@@ -1244,14 +1256,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     /// What the vmm of a machine that goes on is told: it reads the machine's state and memory there itself. From here on what
-    /// is sent to the machine comes here.
+    /// is sent to the machine comes to the taps it has here. `stood_by`: those a copy had before, and has still.
     pub(super) fn goes_on(
         &self,
         id: &MachineId,
         wanted: &Machine,
         from: &GoesOn<P>,
+        stood_by: bool,
     ) -> anyhow::Result<vmm::Kept> {
-        self.shared.point_here(id, wanted)?;
+        if !(stood_by && from.pointed) {
+            self.shared.point_here(id, wanted)?;
+        }
         Ok(vmm::Kept {
             term: from.term,
             on: self.node().0,
