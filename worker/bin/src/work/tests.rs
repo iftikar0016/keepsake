@@ -531,6 +531,7 @@ struct Module {
     regions: BTreeMap<RegionName, (Vec<MemoryLayerName>, MemoryLayerName)>,
     layers: BTreeSet<MemoryLayerName>,
     counter: u64,
+    life: Option<String>,
     written: Vec<u64>,
     pages: BTreeMap<(String, u64), Vec<u8>>,
     /// The memory each region is mapped into; removing the region takes the
@@ -738,6 +739,10 @@ impl FakeMemory {
 }
 
 impl Memory for FakeMemory {
+    fn life(&self) -> Option<String> {
+        self.0.lock().unwrap().life.clone()
+    }
+
     fn create(
         &self,
         _: u64,

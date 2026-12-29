@@ -2786,6 +2786,47 @@ fn said_drops(drops: &[(&str, u64)]) -> String {
         .join(" ")
 }
 
+/// Forgets the memory that is written down here once the host module started
+/// anew, with its server or by itself. None of it is there any more, and the
+/// module gives the same names again: by an old one this worker would take
+/// away, or wait for, what another machine has now.
+fn forget_another_life(
+    memory: &dyn Memory,
+    held_at: &std::path::Path,
+    held: &mut Held,
+    left: &mut left_over::LeftOvers,
+) -> anyhow::Result<()> {
+    let Some(life) = memory.life() else {
+        return Ok(());
+    };
+    let noted_at = held_at.with_file_name("memory-life");
+    let noted = durable::read_kept(&noted_at)?;
+    if noted.as_deref() == Some(life.as_bytes()) {
+        return Ok(());
+    }
+    let keep = |path: &std::path::Path, bytes: &[u8]| {
+        durable::replace(&durable::Disk, path, bytes, durable::Keeping::Synced)
+            .map_err(|error| anyhow!("{}: {error}", path.display()))
+    };
+    // Without a note a build before this one wrote it, maybe in this very
+    // life: then it is taken up as it is.
+    if noted.is_some() {
+        for machine in held.0.values_mut() {
+            machine.regions.clear();
+        }
+        left.clear();
+        keep(held_at, &serde_json::to_vec_pretty(&held)?)?;
+        keep(
+            &left_over::path(held_at),
+            &serde_json::to_vec_pretty(&left)?,
+        )?;
+        tracing::info!(
+            "the host module started anew: the memory this worker had written down is gone"
+        );
+    }
+    keep(&noted_at, life.as_bytes())
+}
+
 fn arriving_path(held: &std::path::Path) -> PathBuf {
     held.with_file_name("arriving.json")
 }
@@ -3910,6 +3951,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let held_path = parts.paths.held.clone();
         let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held))?;
         let mut held = Held::load(&parts.paths.held)?;
+        let mut left = left_over::load(&left_over::path(&parts.paths.held))?;
+        forget_another_life(
+            parts.memory.as_ref(),
+            &parts.paths.held,
+            &mut held,
+            &mut left,
+        )?;
         parts
             .paths
             .taps
@@ -3927,7 +3975,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let took_up = held.take_up(parts.memory.as_ref());
         parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
-        let left = left_over::load(&left_over::path(&parts.paths.held))?;
         let arriving = kept_arriving(&arriving_path(&parts.paths.held))?;
         let untaken = kept_untaken(&untaken_path(&parts.paths.held))?;
         let held_captures = kept_held_captures(&held_captures_path(&parts.paths.held));

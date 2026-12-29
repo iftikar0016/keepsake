@@ -101,6 +101,13 @@ pub trait Memory: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Which life of the host module this is, in words that no other life has:
+    /// in each it has none of the memory it had before, and names regions from
+    /// the beginning. None where that is not known.
+    fn life(&self) -> Option<String> {
+        None
+    }
+
     /// Every region the host module has, each with its own layer: None from
     /// a module that cannot list them.
     fn regions(&self) -> anyhow::Result<Option<Vec<(RegionName, MemoryLayerName)>>> {
@@ -887,6 +894,14 @@ impl From<module::Region> for Made {
 }
 
 impl Memory for Module {
+    fn life(&self) -> Option<String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let server = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        // Another one each time the module is loaded.
+        let loaded = std::fs::metadata("/sys/module/virtax_host").ok()?.ino();
+        Some(format!("{} {loaded}", server.trim()))
+    }
+
     fn available(&self) -> Option<u64> {
         match self.put_away {
             true => None,

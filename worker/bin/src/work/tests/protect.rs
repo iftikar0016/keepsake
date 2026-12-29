@@ -1307,6 +1307,65 @@ async fn a_copy_that_dies_or_whose_worker_starts_again_is_made_anew_and_once() {
     three.end().await;
 }
 
+/// A server that started again has none of the memory its worker had written down, and names regions from the beginning: what
+/// a machine had here before is by name another one's now, and nobody takes it away for that or waits for it.
+#[tokio::test]
+async fn memory_from_before_its_server_started_again_is_not_taken_for_anothers() {
+    for (starts_again, regions) in [(true, 0), (false, 1)] {
+        let mut three = Three::standing_by().await;
+        let side = &mut three.sides[1];
+        side.stop().await;
+        side.memory.0.lock().unwrap().life = Some("one".into());
+        side.start().await;
+        three
+            .until("a copy stands by again", |three| {
+                three.sides[1].standbys("m") == (1, false)
+            })
+            .await;
+        let side = &mut three.sides[1];
+        side.stop().await;
+        side.vmm_dies("m");
+        // A machine that ran here before, and runs nowhere now, had memory of the name the next copy's will get.
+        let next = match starts_again {
+            true => 1,
+            false => side.memory.0.lock().unwrap().counter,
+        };
+        let held_at = side.directory.join("held.json");
+        let mut held: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&held_at).unwrap()).unwrap();
+        let mut before = held["m"].clone();
+        before["standby"] = false.into();
+        before["taps"] = serde_json::Value::Array(Vec::new());
+        before["regions"][0]["name"] = format!("region-{next}").into();
+        held["before"] = before;
+        std::fs::write(&held_at, held.to_string()).unwrap();
+        if starts_again {
+            *side.memory.0.lock().unwrap() = Module {
+                life: Some("two".into()),
+                ..Default::default()
+            };
+        }
+        let mut held = crate::work::Held::load(&held_at).unwrap();
+        let mut left = super::super::left_over::LeftOvers::default();
+        super::super::forget_another_life(&side.memory, &held_at, &mut held, &mut left).unwrap();
+        assert!(held.0.values().all(|held| held.regions.len() == regions));
+        if starts_again {
+            side.start().await;
+            three
+                .until("a copy stands by, and what was before is gone", |three| {
+                    three.sides[1].standbys("m") == (1, false)
+                        && !std::fs::read_to_string(&held_at)
+                            .unwrap()
+                            .contains("\"before\"")
+                })
+                .await;
+            let module = three.sides[1].memory.0.lock().unwrap();
+            assert_eq!((module.regions.len(), module.removed), (1, 0));
+        }
+        three.end().await;
+    }
+}
+
 /// While the cluster decides, which takes long when its leader died too, everything nobody outside sees is done.
 #[tokio::test]
 async fn the_disks_are_open_and_the_claim_answered_before_the_cluster_agrees_and_given_up_when_it_refuses()
