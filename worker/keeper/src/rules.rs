@@ -75,6 +75,13 @@ pub fn is_over(promised: &[(Option<At>, Option<At>)]) -> bool {
     forgotten.is_some() && forgotten >= newest
 }
 
+/// What a keeper answers a claim with. Nobody goes on from an open save: the machine wrote to its volumes after it, and said
+/// things that it does not know of.
+#[must_use]
+pub fn has_to_go_on_from(newest: Option<At>, open: bool) -> Option<At> {
+    newest.filter(|_| !open)
+}
+
 /// What a claim goes on from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum From {

@@ -220,6 +220,8 @@ pub struct Files {
     pub shape: Shape,
     /// The save that these files are as of.
     pub at: At,
+    /// That one is open: nobody goes on from it.
+    pub open: bool,
     memory: Arc<dyn File>,
     dirty: Dirty,
     disks: Vec<Sectors>,
@@ -297,6 +299,7 @@ impl Files {
             turn,
             shape,
             at: At::default(),
+            open: false,
             dirty: Dirty::default(),
             disks,
             state: Vec::new(),
@@ -376,6 +379,7 @@ impl Files {
     /// Takes over what a save says besides memory and disks.
     pub fn say(&mut self, at: At, save: &Save<'_>) {
         self.at = at;
+        self.open = save.head.open;
         self.state.clear();
         self.state.extend_from_slice(save.state);
         self.confirmed = save.head.confirmed;
@@ -407,6 +411,7 @@ impl Files {
             &SaveHead {
                 term: self.at.term,
                 confirmed: self.confirmed,
+                open: self.open,
                 ..SaveHead::default()
             },
             &self.state,

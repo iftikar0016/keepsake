@@ -124,9 +124,14 @@ fn at(save: u64) -> At {
 }
 
 fn a_save(number: u64) -> Vec<u8> {
+    a_save_that(false, number)
+}
+
+fn a_save_that(open: bool, number: u64) -> Vec<u8> {
     let head = SaveHead {
         term: 1,
         after: at(number - 1),
+        open,
         ..SaveHead::default()
     };
     let page = [PageHead { page: 0, chunks: 1 }];
@@ -222,4 +227,58 @@ fn a_copy_that_is_whole_too_late_is_removed() {
     assert!(take(&mut intake, &frame(Kind::Whole, 1, &[])).is_err());
     drop(intake);
     assert!(!dir.path().join("memory.1").exists());
+}
+
+/// Nobody goes on from an open save, nor claims the machine for its server's silence, not even after this keeper started
+/// again. The next one that is not open changes that.
+#[test]
+fn an_open_save_is_nothing_to_go_on_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let never = Arc::default();
+    let says = |machine: &Machine| {
+        let state = machine.state();
+        assert_eq!(state.whole, machine.follow().is_ok());
+        (state.newest, state.whole)
+    };
+    let machine = a_machine(dir.path(), &never);
+    let mut intake = Intake::new(&machine, open(&machine), 1, shape());
+    let piece = Piece {
+        disk: 0,
+        first: 0,
+        count: 4,
+        data: None,
+    };
+    take(&mut intake, &piece.frame(Kind::Pages)).unwrap();
+    take(&mut intake, &a_save_that(true, 1)).unwrap();
+    let have = take(&mut intake, &frame(Kind::Whole, 1, &[])).unwrap();
+    assert_eq!(have, Some(Kind::Have), "it counts for its monitor");
+    assert_eq!(says(&machine), (Some(at(1)), false));
+    drop(intake);
+    drop(machine);
+
+    // The files are as of it.
+    let machine = a_machine(dir.path(), &never);
+    assert_eq!(says(&machine), (Some(at(1)), false));
+    let mut intake = Intake::new(&machine, open(&machine), 1, shape());
+    take(&mut intake, &a_save_that(true, 2)).unwrap();
+    drop(intake);
+    drop(machine);
+
+    // It is in the journal.
+    let machine = a_machine(dir.path(), &never);
+    let given = machine.promise(2, "b", For::Itself).ok().unwrap();
+    assert_eq!((given.newest, machine.newest()), (None, Some(at(2))));
+    drop(machine);
+
+    let dir = tempfile::tempdir().unwrap();
+    let machine = a_machine(dir.path(), &never);
+    let mut intake = Intake::new(&machine, open(&machine), 1, shape());
+    take(&mut intake, &piece.frame(Kind::Pages)).unwrap();
+    take(&mut intake, &a_save_that(true, 1)).unwrap();
+    take(&mut intake, &frame(Kind::Whole, 1, &[])).unwrap();
+    take(&mut intake, &a_save(2)).unwrap();
+    drop(intake);
+    assert_eq!(says(&machine), (Some(at(2)), true));
+    let given = machine.promise(2, "b", For::Itself).ok().unwrap();
+    assert_eq!(given.newest, Some(at(2)));
 }

@@ -984,12 +984,12 @@ impl Keeper {
                 Some(at)
             }
         };
-        if machine.newest() != base {
+        if base.is_some() && machine.newest() != base {
             return Err(NotClaimed::No(anyhow!("what was fetched is not {base:?}")));
         }
         if base.is_none() && !begin {
             return Err(NotClaimed::No(anyhow!(
-                "neither this keeper nor {} has a whole copy; {}",
+                "neither this keeper nor {} has a save to go on from; {}",
                 others[promised[0].0].name,
                 whys.join("; ")
             )));
