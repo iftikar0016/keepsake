@@ -822,7 +822,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let told = lock(&self.kept_flows).get(id).cloned();
         told.or_else(|| {
             let bytes = durable::read_kept(&self.flows_of(id)).ok()??;
-            prost::Message::decode(&bytes[..]).ok()
+            <crate::proto::CarryRequest as prost::Message>::decode(&bytes[..]).ok()
         })
     }
 
