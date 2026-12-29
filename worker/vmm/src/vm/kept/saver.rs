@@ -101,6 +101,8 @@ pub struct Saver {
     /// No more saves are to be taken.
     over: Arc<AtomicBool>,
     taking: Option<JoinHandle<Taker>>,
+    /// What that thread had, once it is stopped (`Saver::rests`).
+    rests: Option<Taker>,
     sending: Vec<JoinHandle<()>>,
 }
 
@@ -167,6 +169,7 @@ impl Saver {
             pace: Pace::of(kept.pace),
             over: Arc::default(),
             taking: None,
+            rests: None,
             sending: Vec::new(),
         };
         saver.sending = saver.links.start()?;
@@ -223,10 +226,18 @@ impl Saver {
 
     /// No more saves are taken once this returns.
     fn no_more(&mut self) -> Option<Taker> {
+        if self.rests.is_some() {
+            return self.rests.take();
+        }
         self.over.store(true, Ordering::Release);
         self.bell.ring();
         self.links.wake();
         self.taking.take()?.join().ok()
+    }
+
+    /// Takes no save until the machine's next run (`Saver::rebooted`) or its `end`: its processors are about to go.
+    pub fn rests(&mut self) {
+        self.rests = self.no_more();
     }
 
     /// Gives up a machine that no keeper has whole yet, and that nobody can go on with: only this vmm has what its disks were

@@ -573,7 +573,7 @@ fn the_keepers_have_what_the_machine_has_whatever_happens_to_them() {
     let (mut running, subject) = Running::new(None, None, &outside, 1);
     running.goes();
     std::thread::sleep(Duration::from_millis(50));
-    let saver = Saver::start(subject, &kept(1, None, keepers)).expect("it starts");
+    let mut saver = Saver::start(subject, &kept(1, None, keepers)).expect("it starts");
     saver.protected(SOON).expect("protected");
     trouble(&outside, time, &mut dice);
     nothing_wrong(&outside);
@@ -583,7 +583,10 @@ fn the_keepers_have_what_the_machine_has_whatever_happens_to_them() {
 
     // The guest reboots.
     running.stops();
+    saver.rests();
     let before = saver.now().taken;
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(saver.now().taken, before, "a save while it rests");
     let (next, subject) = Running::new(None, Some(&running), &outside, 11);
     let saver = saver.rebooted(subject).expect("it goes on");
     running = next;

@@ -587,7 +587,9 @@ impl Vm {
 
     /// Takes a protected machine apart whose guest starts again: its saver, and the disks and nets that go on in the next run.
     pub fn take_apart(&self) -> Option<(Saver, Kit)> {
-        let saver = lock(&self.saver).take()?;
+        let mut saver = lock(&self.saver).take()?;
+        // Its thread stops the processors by their threads, which are gone once this run is.
+        saver.rests();
         let _ = self.processors.pause();
         {
             // No save is under way then, and none after finds the machine whole.
