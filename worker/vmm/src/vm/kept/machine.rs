@@ -158,7 +158,7 @@ impl Built {
             }
         }
         // On from the start: turning it on later takes the longer, the more memory is in sight.
-        pages::log(&built.vm, &built.guest, true)?;
+        pages::log(&built.vm, &built.guest, pages::Log::On)?;
         built.steps.log("standing by");
         Ok(built)
     }

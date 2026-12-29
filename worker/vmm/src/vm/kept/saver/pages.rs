@@ -9,7 +9,7 @@ use std::cell::UnsafeCell;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_enable_cap, kvm_userspace_memory_region};
@@ -465,13 +465,28 @@ pub struct Finder {
     pub faulted: usize,
 }
 
-/// Turns KVM's log of written pages on or off, for all of the machine's memory. On, a page stays in the log until it is watched
-/// again by hand.
-pub fn log(vm: &VmFd, guest: &GuestMemoryMmap, on: bool) -> anyhow::Result<()> {
-    if on {
+/// How KVM's log of written pages is to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Log {
+    Off,
+    /// A page stays in it until it is watched again by hand.
+    On,
+    /// The same, for a machine that runs: KVM watches all of its memory in one go otherwise, and the machine stands still for
+    /// that, for some 100 ms with each GiB. So every page is in the log at first, and they are watched some at a time.
+    OnWhileItRuns,
+}
+
+/// How many pages are watched at a time then.
+const AT_A_TIME: usize = 1024;
+
+/// Turns KVM's log of written pages on or off, for all of the machine's memory.
+pub fn log(vm: &VmFd, guest: &GuestMemoryMmap, how: Log) -> anyhow::Result<()> {
+    if how != Log::Off {
+        // Watched again by hand, and all of them logged from the start.
+        let options = 1 | u64::from(how == Log::OnWhileItRuns) << 1;
         let manual = kvm_enable_cap {
             cap: CAP_MANUAL_DIRTY_LOG_PROTECT2,
-            args: [1, 0, 0, 0],
+            args: [options, 0, 0, 0],
             ..Default::default()
         };
         vm.enable_cap(&manual)
@@ -480,7 +495,10 @@ pub fn log(vm: &VmFd, guest: &GuestMemoryMmap, on: bool) -> anyhow::Result<()> {
     for (number, region) in guest.iter().enumerate() {
         let region = kvm_userspace_memory_region {
             slot: u32::try_from(number)?,
-            flags: if on { KVM_MEM_LOG_DIRTY_PAGES } else { 0 },
+            flags: match how {
+                Log::Off => 0,
+                _ => KVM_MEM_LOG_DIRTY_PAGES,
+            },
             guest_phys_addr: region.start_addr().0,
             memory_size: region.len(),
             userspace_addr: region.as_ptr() as u64,
@@ -488,6 +506,18 @@ pub fn log(vm: &VmFd, guest: &GuestMemoryMmap, on: bool) -> anyhow::Result<()> {
         // SAFETY: the same slot at the same place, with only its flag changed; its mapping lives as long as the machine.
         unsafe { vm.set_user_memory_region(region) }
             .context("cannot turn KVM's log of written pages")?;
+    }
+    if how == Log::OnWhileItRuns {
+        let all = [u64::MAX; AT_A_TIME / 64];
+        for (number, region) in guest.iter().enumerate() {
+            let (slot, pages) = (u32::try_from(number)?, region.len() as usize / PAGE);
+            for first in (0..pages).step_by(AT_A_TIME) {
+                let began = Instant::now();
+                clear_log(vm, slot, first, AT_A_TIME.min(pages - first), &all)?;
+                // The machine faults for what is watched, and KVM does one or the other.
+                std::thread::sleep(began.elapsed());
+            }
+        }
     }
     Ok(())
 }
@@ -504,26 +534,42 @@ pub fn empty_log(vm: &VmFd, guest: &GuestMemoryMmap) -> anyhow::Result<()> {
         if logged.iter().all(|word| *word == 0) {
             continue;
         }
-        let clear = ClearDirtyLog {
-            slot,
-            pages: u32::try_from(pages)?,
-            first: 0,
-            bitmap: logged.as_ptr(),
-        };
-        // SAFETY: the bitmap has a bit for each page of the slot.
-        let done = unsafe { libc::ioctl(vm.as_raw_fd(), KVM_CLEAR_DIRTY_LOG, &raw const clear) };
-        anyhow::ensure!(
-            done == 0,
-            "cannot have pages watched: {}",
-            std::io::Error::last_os_error()
-        );
+        clear_log(vm, slot, 0, pages, &logged)?;
     }
     Ok(())
 }
 
+/// Takes the pages that `which` marks out of the log, of the `pages` from `first` on, and has them watched.
+fn clear_log(
+    vm: &VmFd,
+    slot: u32,
+    first: usize,
+    pages: usize,
+    which: &[u64],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(which.len() * 64 >= pages, "too few marks");
+    let clear = ClearDirtyLog {
+        slot,
+        pages: u32::try_from(pages)?,
+        first: first as u64,
+        bitmap: which.as_ptr(),
+    };
+    // SAFETY: the bitmap has a bit for each page named.
+    let done = unsafe { libc::ioctl(vm.as_raw_fd(), KVM_CLEAR_DIRTY_LOG, &raw const clear) };
+    let error = std::io::Error::last_os_error();
+    anyhow::ensure!(done == 0, "cannot have pages watched: {error}");
+    Ok(())
+}
+
 impl Finder {
-    /// Turns KVM's log on. From then on whatever is written is found, so a full copy may begin.
-    pub fn start(vm: Arc<VmFd>, memory: Arc<Memory>, threads: usize) -> anyhow::Result<Self> {
+    /// Turns KVM's log on. From then on whatever is written is found, so a full copy may begin. Whether the machine `runs`: what
+    /// it wrote before this returns may be in no log.
+    pub fn start(
+        vm: Arc<VmFd>,
+        memory: Arc<Memory>,
+        threads: usize,
+        runs: bool,
+    ) -> anyhow::Result<Self> {
         let watches = memory
             .slots
             .iter()
@@ -548,7 +594,11 @@ impl Finder {
             // The last one is for whoever helps with the copying alone.
             found: (0..=threads.max(1)).map(|_| Mutex::default()).collect(),
         });
-        log(&vm, &work.memory.guest, true)?;
+        log(
+            &vm,
+            &work.memory.guest,
+            if runs { Log::OnWhileItRuns } else { Log::On },
+        )?;
         let mut finder = Self {
             vm,
             work,
@@ -736,23 +786,16 @@ impl Finder {
             let Some((first, last)) = words else {
                 continue;
             };
-            let clear = ClearDirtyLog {
-                slot: slot.number,
-                pages: ((last + 1) * 64).min(slot.pages) as u32 - first as u32 * 64,
-                first: first as u64 * 64,
-                bitmap: watch.rest[first..].as_ptr(),
-            };
-            // SAFETY: the bitmap has a bit for each page named.
-            let done =
-                unsafe { libc::ioctl(self.vm.as_raw_fd(), KVM_CLEAR_DIRTY_LOG, &raw const clear) };
-            let error = std::io::Error::last_os_error();
+            let pages = ((last + 1) * 64).min(slot.pages) - first * 64;
+            let which = &watch.rest[first..=last];
+            let done = clear_log(&self.vm, slot.number, first * 64, pages, which);
             for (rest, again) in watch.rest[first..=last]
                 .iter_mut()
                 .zip(&mut watch.again[first..=last])
             {
                 *again |= std::mem::take(rest);
             }
-            anyhow::ensure!(done == 0, "cannot have pages watched again: {error}");
+            done?;
         }
         Ok(())
     }
@@ -765,7 +808,7 @@ impl Drop for Finder {
             helper.thread().unpark();
             let _ = helper.join();
         }
-        if let Err(error) = log(&self.vm, &self.work.memory.guest, false) {
+        if let Err(error) = log(&self.vm, &self.work.memory.guest, Log::Off) {
             tracing::warn!("KVM goes on logging what the machine writes: {error:#}");
         }
     }

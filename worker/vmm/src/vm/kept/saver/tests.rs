@@ -960,7 +960,7 @@ fn what_is_written_as_a_page_is_watched_again_is_found() {
     const LOOKED_AT: usize = 5 << 20;
     let machine = machine(&SELDOM, None);
     let memory = Arc::new(Memory::new(&machine.guest, 0).expect("room"));
-    let mut finder = Finder::start(machine.vm.clone(), memory.clone(), 2).expect("it starts");
+    let mut finder = Finder::start(machine.vm.clone(), memory.clone(), 2, true).expect("it starts");
     let stopper = machine.processors.stopper();
     let mut copy = memory_of(&machine.guest).concat();
     machine.gate.set(Wanted::Run);

@@ -633,7 +633,6 @@ async fn protection_ends_though_a_save_is_under_way() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "as the others"]
 async fn nobody_waits_as_a_machine_begins_to_be_protected() {
-    let mut most = Vec::new();
     for (memory, fill) in [(256, 0), (2048, 1600)] {
         let mut trial = Try::new(memory << 20);
         trial.fill = fill;
@@ -659,15 +658,12 @@ async fn nobody_waits_as_a_machine_begins_to_be_protected() {
             "virtax-try: {memory} MiB, {fill} of them filled, protected in {took:?}; the longest wait before {before:?}, meanwhile {during:?}, after {:?}",
             waited()
         );
-        most.push(during);
+        // Held back until all of it was copied, somebody would wait for about as long as that takes.
+        assert!(fill == 0 || during < took / 5, "{during:?} of {took:?}");
         trial.goes_on("it was protected").await;
         connection.close();
         drop(monitor.program);
     }
-    assert!(
-        most.iter().all(|most| *most < Duration::from_millis(250)),
-        "{most:?}"
-    );
 }
 
 /// Killed at any moment as it begins to be protected: either nobody goes on with it, and it starts from its volume, or it

@@ -129,7 +129,7 @@ impl Saver {
                 save: from.save,
             })
             .unwrap_or_default();
-        let (taker, place) = Taker::new(subject, from.save, false)?;
+        let (taker, place) = Taker::new(subject, from.save, false, kept.goes_on.is_none())?;
         if kept.goes_on.is_none() {
             taker.finder.forget_the_vmms();
         }
@@ -201,7 +201,7 @@ impl Saver {
     pub fn rebooted(mut self, subject: Subject) -> anyhow::Result<Self> {
         self.no_more()
             .context("the thread that saves the machine ended")?;
-        let (taker, place) = Taker::new(subject, self.links.taken().save, true)?;
+        let (taker, place) = Taker::new(subject, self.links.taken().save, true, false)?;
         self.bell = place.bell.clone();
         self.links.moves(place)?;
         self.over = Arc::default();
@@ -351,13 +351,13 @@ struct Taker {
 
 impl Taker {
     /// KVM's log is on when this returns.
-    fn new(subject: Subject, save: u64, wiped: bool) -> anyhow::Result<(Self, Place)> {
+    fn new(subject: Subject, save: u64, wiped: bool, runs: bool) -> anyhow::Result<(Self, Place)> {
         let memory = Arc::new(Memory::new(&subject.guest, save)?);
         let threads = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
             .div_ceil(2)
             .clamp(1, 4);
-        let finder = Finder::start(subject.vm, memory.clone(), threads)?;
+        let finder = Finder::start(subject.vm, memory.clone(), threads, runs)?;
         let devices = Arc::new(subject.devices);
         let place = Place {
             memory: memory.clone(),
