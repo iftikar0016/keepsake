@@ -1,16 +1,37 @@
 //! Takes the saves of a protected machine and sends them to its keepers.
+//!
+//! One thread takes the saves, one for each keeper sends them (`links`), and a few help to compare what was written with what
+//! it was before (`pages`). While the machine stands still only what must be is done; the frame is put together and sent
+//! while it runs again.
+
+pub mod by_file;
+mod links;
+mod pages;
+#[cfg(test)]
+mod stand_in;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Context;
 use kvm_ioctls::VmFd;
+use prost::Message;
+use virtax_keeper::wire::{self, At, Packet, PageHead, SaveHead, Write};
 
 use super::gate::Bell;
-use super::{Device, Shuts};
+use super::{Device, Part, Shuts};
 use crate::proto;
 use crate::proto::saved;
 use crate::vm::memory::GuestMemoryMmap;
 use crate::vm::vcpu::Stopper;
+use links::{Links, Place};
+use pages::{Finder, Memory};
+
+type State = Box<dyn FnMut(&Shuts<'_>) -> anyhow::Result<saved::State> + Send>;
 
 /// What the saver needs of a machine.
 pub struct Subject {
@@ -20,31 +41,443 @@ pub struct Subject {
     pub stopper: Stopper,
     pub devices: Vec<Device>,
     pub bell: Bell,
-    /// Reads what of the machine is not memory. Called with the processors stopped and every device shut.
-    pub state: Box<dyn FnMut(&Shuts<'_>) -> anyhow::Result<saved::State> + Send>,
+    /// Reads what of the machine is not memory. Called with the processors stopped and every device shut. It only reads: what
+    /// it wrote into the machine's memory would be missing in the save.
+    pub state: State,
 }
 
-pub struct Saver {}
+/// How often the machine is saved.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// The least and the most time between the starts of two saves.
+    least: Duration,
+    most: Duration,
+    /// At most how many thousandths of the time the machine may stand still.
+    still: u32,
+}
+
+impl Pace {
+    fn of(pace: Option<proto::Pace>) -> Self {
+        let pace = pace.unwrap_or_default();
+        let given = |value: u32, usual: u32| if value > 0 { value } else { usual };
+        let least = given(pace.least_us, 5_000);
+        Self {
+            least: Duration::from_micros(least.into()),
+            most: Duration::from_micros(given(pace.most_us, 100_000).max(least).into()),
+            still: given(pace.still, 50),
+        }
+    }
+
+    /// How long after the start of a save that held the machine for `held` the next one may start.
+    fn after(&self, held: Duration) -> Duration {
+        (held * 1000 / self.still).clamp(self.least, self.most)
+    }
+}
+
+/// The helpers are woken this long before a save that has much to compare.
+const AHEAD: Duration = Duration::from_micros(80);
+/// How many pages are much to compare.
+const MUCH: usize = 64;
+/// A machine that cannot be saved for this long is better off going on from its last save than held back for ever.
+const HOPELESS: Duration = Duration::from_secs(10);
+/// How long the end of a machine waits for two keepers.
+const LAST: Duration = Duration::from_secs(10);
+/// How long it waits for two of them to write down that they need it no more.
+const FORGET: Duration = Duration::from_secs(5);
+
+pub struct Saver {
+    links: Arc<Links>,
+    bell: Bell,
+    /// The save the machine goes on from.
+    from: u64,
+    pace: Pace,
+    /// No more saves are to be taken.
+    over: Arc<AtomicBool>,
+    taking: Option<JoinHandle<Taker>>,
+    sending: Vec<JoinHandle<()>>,
+}
 
 impl Saver {
     /// Begins to save the machine, which may be running. With `kept.goes_on` the keepers have what it goes on from; without,
     /// they get a full copy first, and until the first save is confirmed what the machine says goes out at once.
-    pub fn start(_subject: Subject, _kept: &proto::Kept) -> anyhow::Result<Self> {
-        anyhow::bail!("a machine cannot be saved yet")
+    ///
+    /// With `kept.goes_on` the processors must not have run yet: what they wrote before this is in no log. What the vmm wrote
+    /// is marked, and goes into the first save.
+    pub fn start(subject: Subject, kept: &proto::Kept) -> anyhow::Result<Self> {
+        // Rule 1 is about three keepers: the second highest of two would be the lowest.
+        anyhow::ensure!(
+            kept.keepers.len() == 3,
+            "a machine is kept by three keepers, not {}",
+            kept.keepers.len()
+        );
+        let from = kept
+            .goes_on
+            .as_ref()
+            .map(|from| At {
+                term: from.term,
+                save: from.save,
+            })
+            .unwrap_or_default();
+        let (taker, place) = Taker::new(subject, from.save, false)?;
+        if kept.goes_on.is_none() {
+            taker.finder.forget_the_vmms();
+        }
+        let mut disks: Vec<_> = place
+            .devices
+            .iter()
+            .filter_map(|device| match device.part {
+                Part::Disk { number, sectors } => Some((number, &device.label.name, sectors)),
+                _ => None,
+            })
+            .collect();
+        disks.sort_unstable();
+        let open = wire::Open {
+            machine: taker.machine.clone(),
+            token: kept.token.clone(),
+            term: kept.term,
+            on: kept.on.clone(),
+            keepers: kept
+                .keepers
+                .iter()
+                .map(|keeper| wire::Keeper {
+                    name: keeper.name.clone(),
+                    at: keeper.at.clone(),
+                })
+                .collect(),
+            memory: place.memory.runs(),
+            disks: disks
+                .into_iter()
+                .map(|(_, name, sectors)| wire::Disk {
+                    name: name.clone(),
+                    sectors,
+                })
+                .collect(),
+        };
+        let mut saver = Self {
+            bell: place.bell.clone(),
+            links: Links::new(open, from, place),
+            from: from.save,
+            pace: Pace::of(kept.pace),
+            over: Arc::default(),
+            taking: None,
+            sending: Vec::new(),
+        };
+        saver.sending = saver.links.start()?;
+        saver.takes(taker)?;
+        Ok(saver)
+    }
+
+    fn takes(&mut self, mut taker: Taker) -> anyhow::Result<()> {
+        let (links, pace, over) = (self.links.clone(), self.pace, self.over.clone());
+        self.taking = Some(
+            std::thread::Builder::new()
+                .name("virtax-saver".into())
+                .spawn(move || {
+                    taker.run(&links, pace, &over);
+                    taker
+                })?,
+        );
+        Ok(())
+    }
+
+    /// The guest began anew in another vm, whose memory was all zeros before the vmm wrote the first of it: everything goes
+    /// on as it was, and the next save says so. The processors of the old one are stopped for good, those of the new one did
+    /// not run yet.
+    ///
+    /// The disks and nets are the same as before, with all they were told and no save has yet: the next one gets it.
+    pub fn rebooted(mut self, subject: Subject) -> anyhow::Result<Self> {
+        self.no_more()
+            .context("the thread that saves the machine ended")?;
+        let (taker, place) = Taker::new(subject, self.links.taken().save, true)?;
+        self.bell = place.bell.clone();
+        self.links.moves(place)?;
+        self.over = Arc::default();
+        self.takes(taker)?;
+        Ok(self)
     }
 
     /// Waits until the first save is confirmed: from then on the machine is protected.
-    pub fn protected(&self, _within: Duration) -> anyhow::Result<()> {
-        anyhow::bail!("a machine cannot be saved yet")
+    pub fn protected(&self, within: Duration) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.links.sure(self.from + 1, within),
+            "two keepers did not have the machine within {within:?}"
+        );
+        Ok(())
     }
 
     pub fn now(&self) -> proto::KeptNow {
-        proto::KeptNow::default()
+        self.links.now()
+    }
+
+    /// How many full copies were begun, for all keepers together.
+    pub fn copies(&self) -> u64 {
+        self.links.copies()
+    }
+
+    /// No more saves are taken once this returns.
+    fn no_more(&mut self) -> Option<Taker> {
+        self.over.store(true, Ordering::Release);
+        self.bell.ring();
+        self.links.wake();
+        self.taking.take()?.join().ok()
     }
 
     /// The machine ended by itself or was stopped, and its processors stay stopped: takes a last save, waits until it is
-    /// confirmed, and tells every keeper that nobody is to take the machine over.
-    pub fn end(self) -> anyhow::Result<()> {
+    /// confirmed, and tells every keeper that nobody is to take the machine over. Fails after a while without two keepers that
+    /// wrote that down.
+    pub fn end(mut self) -> anyhow::Result<()> {
+        self.no_more()
+            .context("the thread that saves the machine ended")?
+            .take(&self.links, true)
+            .context("cannot take the machine's last save")?;
+        let last = self.links.taken().save;
+        anyhow::ensure!(
+            self.links.sure(last, LAST),
+            "two keepers did not have the machine's last save within {LAST:?}"
+        );
+        anyhow::ensure!(
+            self.links.end(last, FORGET),
+            "two keepers did not write down within {FORGET:?} that the machine ended"
+        );
         Ok(())
+    }
+
+    /// Takes a save and waits until it is confirmed: then the keepers have all of the machine as it is now, if its processors
+    /// are paused. It goes on being saved.
+    pub fn last(&self) -> anyhow::Result<()> {
+        let save = self.links.next();
+        self.bell.ring();
+        anyhow::ensure!(
+            self.links.sure(save, LAST),
+            "two keepers did not have the machine as it is within {LAST:?}"
+        );
+        Ok(())
+    }
+
+    /// The machine is protected no more, and all its disks were told is in its volumes: has the keepers forget it. `Ok` once
+    /// two did: then nobody goes on from what the third may still have, and no more saves are taken. Otherwise the machine
+    /// is still protected, and a keeper that did forget it gets a full copy.
+    pub fn forget(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.links.forget(FORGET),
+            "two keepers did not forget the machine within {FORGET:?}"
+        );
+        self.over.store(true, Ordering::Release);
+        self.bell.ring();
+        self.links.wake();
+        Ok(())
+    }
+}
+
+impl Drop for Saver {
+    /// Without an `end` before it no keeper is told anything: another server is to take the machine over.
+    fn drop(&mut self) {
+        self.no_more();
+        self.links.cut();
+        for link in self.sending.drain(..) {
+            let _ = link.join();
+        }
+    }
+}
+
+/// What the thread that takes the saves has.
+struct Taker {
+    machine: String,
+    memory: Arc<Memory>,
+    finder: Finder,
+    devices: Arc<Vec<Device>>,
+    stopper: Stopper,
+    bell: Bell,
+    state: State,
+    /// The guest began anew since the last save.
+    wiped: bool,
+}
+
+impl Taker {
+    /// KVM's log is on when this returns.
+    fn new(subject: Subject, save: u64, wiped: bool) -> anyhow::Result<(Self, Place)> {
+        let memory = Arc::new(Memory::new(&subject.guest, save)?);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .div_ceil(2)
+            .clamp(1, 4);
+        let finder = Finder::start(subject.vm, memory.clone(), threads)?;
+        let devices = Arc::new(subject.devices);
+        let place = Place {
+            memory: memory.clone(),
+            devices: devices.clone(),
+            bell: subject.bell.clone(),
+        };
+        let taker = Self {
+            machine: subject.machine,
+            memory,
+            finder,
+            devices,
+            stopper: subject.stopper,
+            bell: subject.bell,
+            state: subject.state,
+            wiped,
+        };
+        Ok((taker, place))
+    }
+
+    /// Takes saves until it is over.
+    fn run(&mut self, links: &Links, pace: Pace, over: &AtomicBool) {
+        let over = || over.load(Ordering::Acquire);
+        let mut last = Instant::now();
+        let mut pause = Duration::ZERO;
+        // Since when no save could be taken.
+        let mut failing: Option<Instant> = None;
+        loop {
+            links.room(last, over);
+            if self.finder.compared >= MUCH {
+                sleep_until(last + pause - AHEAD.min(pause));
+                if self.bell.rings(Instant::now()) {
+                    self.finder.wake(true);
+                }
+                while Instant::now() < last + pause {
+                    std::hint::spin_loop();
+                }
+            } else {
+                sleep_until(last + pause);
+            }
+            let _ = self.bell.rings(last + pace.most);
+            if over() {
+                self.finder.wake(false);
+                return;
+            }
+            self.finder.wake(true);
+            last = Instant::now();
+            let taken = self.take(links, false);
+            self.finder.wake(false);
+            pause = match taken {
+                Ok(held) => {
+                    failing = None;
+                    held.map_or(pace.most, |held| pace.after(held))
+                }
+                Err(error) => {
+                    // Usual for a moment, while a guest that reboots is given its new vm.
+                    let since = *failing.get_or_insert_with(|| {
+                        tracing::warn!(machine = %self.machine, "the machine cannot be saved now, and nobody hears from it until it can: {error:#}");
+                        last
+                    });
+                    if since.elapsed() > HOPELESS {
+                        tracing::error!(machine = %self.machine, "the machine could not be saved for {HOPELESS:?}, and goes on from its last save elsewhere: {error:#}");
+                        std::process::exit(1);
+                    }
+                    pace.most
+                }
+            };
+            if let Err(error) = self.finder.watch() {
+                tracing::warn!("{error:#}");
+            }
+        }
+    }
+
+    /// Takes a save and hands it to the links, and says how long the machine stood still. `None`: it is no time for one, since
+    /// the keepers are asked to forget the machine, or a processor ended, and only the machine's `last` save is left to take. That one is taken even if its state cannot be read:
+    /// nobody goes on from it, but its disks' writes count.
+    fn take(&mut self, links: &Links, last: bool) -> anyhow::Result<Option<Duration>> {
+        // Until it is handed over.
+        let Some((save, _taking)) = links.begins() else {
+            return Ok(None);
+        };
+        let memory = self.memory.clone();
+        // A full copy that is being read is waited for before the machine stands still, not while it does.
+        let mut turn = memory.take();
+        let taken = SystemTime::now();
+        let began = Instant::now();
+        let going = Going(&self.stopper);
+        if !self.stopper.stop() && !last {
+            return Ok(None);
+        }
+        let mut shuts = shut(&self.devices);
+        // Before the save, with every device shut: what rings after this is for the next one.
+        let _ = self.bell.answered();
+        self.finder.compare()?;
+        let state = (self.state)(&shuts);
+        let changes = self.finder.changes();
+        let state = match state {
+            Ok(state) => state,
+            Err(error) if last => {
+                tracing::warn!("the last save of the machine is without its state: {error:#}");
+                saved::State::default()
+            }
+            Err(error) => {
+                self.finder.unsent(&changes);
+                return Err(error.context("its state cannot be read"));
+            }
+        };
+        let (writes, packets) = seal(&mut shuts, save);
+        // Before a device goes on: what a full copy reads of a disk from now on may be in no save up to this one.
+        *turn = save;
+        drop(shuts);
+        drop(going);
+        let held = began.elapsed();
+        drop(turn);
+
+        let head = SaveHead {
+            term: links.term(),
+            after: links.taken(),
+            confirmed: links.confirmed(),
+            taken: taken
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos() as u64),
+            held_us: held.as_micros() as u32,
+            wiped: std::mem::take(&mut self.wiped),
+        };
+        let heads: Vec<&[PageHead]> = changes.iter().map(|found| &found.heads[..]).collect();
+        let chunks: Vec<&[u8]> = changes.iter().map(|found| &found.chunks[..]).collect();
+        let state = state.encode_to_vec();
+        let frame = wire::save(save, &head, &state, &heads, &chunks, &writes, &packets);
+        links.send(save, frame, began, held);
+        Ok(Some(held))
+    }
+}
+
+/// Lets the processors go on when it is dropped.
+struct Going<'a>(&'a Stopper);
+
+impl Drop for Going<'_> {
+    fn drop(&mut self) {
+        self.0.go();
+    }
+}
+
+fn shut(devices: &[Device]) -> Shuts<'_> {
+    devices
+        .iter()
+        .map(|device| (device, device.kept.shut()))
+        .collect()
+}
+
+/// The devices leave to the saver which of the machine's disks and nets they are.
+fn seal(shuts: &mut Shuts<'_>, save: u64) -> (Vec<Write>, Vec<Packet>) {
+    let (mut writes, mut packets) = (Vec::new(), Vec::new());
+    for (device, shut) in shuts {
+        let sealed = shut.seal(save);
+        match device.part {
+            Part::Disk { number, .. } => {
+                writes.extend(sealed.writes.into_iter().map(|write| Write {
+                    disk: number,
+                    ..write
+                }))
+            }
+            Part::Net { number } => {
+                packets.extend(sealed.packets.into_iter().map(|packet| Packet {
+                    net: number,
+                    ..packet
+                }))
+            }
+            Part::Other => {}
+        }
+    }
+    (writes, packets)
+}
+
+fn sleep_until(until: Instant) {
+    let left = until.saturating_duration_since(Instant::now());
+    if !left.is_zero() {
+        std::thread::sleep(left);
     }
 }

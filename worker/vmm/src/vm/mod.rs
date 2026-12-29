@@ -7,7 +7,6 @@ pub mod kept;
 pub mod memory;
 pub mod pci;
 pub mod processors;
-mod pulse;
 pub mod refill;
 pub mod serial;
 pub mod vcpu;
@@ -1574,7 +1573,7 @@ impl Built {
             false => refill::Refill::idle(helper),
         });
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
-        pulse::listen(&vm, &guest, processors.stopper());
+        kept::saver::by_file::listen(&vm, &guest, processors.stopper());
         #[cfg(feature = "testing")]
         if let Some(net) = machine.nets.first()
             && let Some(tap) = fittings.taps.get(&net.name)
