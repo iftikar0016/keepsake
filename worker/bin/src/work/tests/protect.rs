@@ -66,16 +66,18 @@ impl Keepers {
                             .entry(node)
                             .or_default()
                             .push(tell);
-                        while let Some(gone) = told.recv().await {
-                            if worker
-                                .write_all(&says(Kind::Answer, 0, &gone))
-                                .await
-                                .is_err()
-                            {
-                                return;
+                        let mut hung_up = [0; 1];
+                        loop {
+                            tokio::select! {
+                                Some(gone) = told.recv() => {
+                                    let gone = says(Kind::Answer, 0, &gone);
+                                    if worker.write_all(&gone).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                _ = worker.read(&mut hung_up) => return,
                             }
                         }
-                        return;
                     }
                     let answer = keepers.answer(&node, ask);
                     let _ = worker.write_all(&says(Kind::Answer, 0, &answer)).await;
@@ -1380,4 +1382,41 @@ async fn open_connections_told_before_a_takeover_are_known_before_the_machine_ru
         }
         three.end().await;
     }
+}
+
+/// A keeper claims for silence only while its worker listens: one that cannot go on with a machine must not, or the machine
+/// would wait for it though another could run it.
+#[tokio::test]
+async fn a_worker_listens_to_its_keeper_only_once_it_could_go_on_with_a_machine() {
+    let mut three = Three::protected().await;
+    let listening = |three: &Three| {
+        let gone = three.keepers.gone.lock().unwrap();
+        gone.get("worker-1")
+            .map_or(0, |workers| workers.iter().filter(|to| !to.is_closed()).count())
+    };
+    assert_eq!(listening(&three), 1);
+    three.sides[1].stop().await;
+    three
+        .until("it listens no more", |three| listening(three) == 0)
+        .await;
+    three.sides[1].here.lock().unwrap().never_sized = true;
+    three.sides[1].start().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(listening(&three), 0, "its storage server says nothing yet");
+    three.sides[1].stop().await;
+    three.sides[1].here.lock().unwrap().never_sized = false;
+    three.sides[1].start().await;
+    three
+        .until("it listens", |three| listening(three) == 1)
+        .await;
+    // Held up, it follows the cluster no more.
+    three.sides[1].local.hold(Some("its build is too old"));
+    three
+        .until("it listens no more", |three| listening(three) == 0)
+        .await;
+    three.sides[1].local.hold(None);
+    three
+        .until("it listens again", |three| listening(three) == 1)
+        .await;
+    three.end().await;
 }

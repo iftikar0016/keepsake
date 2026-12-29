@@ -34,6 +34,10 @@ const TAKING_OVER: Duration = Duration::from_secs(60);
 /// The longest the disks of a machine that goes on may take to be opened from what was followed, before they are read from the
 /// pool instead.
 const OPENING: Duration = Duration::from_secs(1);
+/// How often it is looked whether this worker could go on with a machine, and how long it may be unable to before its keeper
+/// is to claim none.
+const READY: Duration = Duration::from_millis(50);
+const UNREADY: Duration = Duration::from_secs(2);
 /// How often the other two keepers' workers are told of a machine's open connections. Those opened since are lost when its
 /// server dies.
 const FLOWS_EVERY: Duration = Duration::from_millis(100);
@@ -347,6 +351,37 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self.forget_kept(id).await.context(
             "its disks have everything, and are let go once its keepers forgot what they kept",
         )
+    }
+
+    /// Whether this worker could go on with a machine now: it follows the cluster, and the storage server said what it holds.
+    fn could_go_on(&self) -> bool {
+        self.parts.cluster.follows_now() && !self.parts.link.heard.read(crate::link::Heard::warms_wait)
+    }
+
+    /// Hears of the machines this worker's keeper claims, for as long as this worker could go on with them, and no longer: a
+    /// keeper that nobody listens to claims none for silence, and leaves them to one whose worker is ready.
+    async fn watch_the_keeper(self: &Arc<Self>, at: &std::path::Path) {
+        loop {
+            while !self.could_go_on() {
+                tokio::time::sleep(READY).await;
+            }
+            let no_more = async {
+                // A storage server that starts again is back in a moment.
+                let mut since = Instant::now();
+                while since.elapsed() < UNREADY {
+                    tokio::time::sleep(READY).await;
+                    if self.could_go_on() {
+                        since = Instant::now();
+                    }
+                }
+            };
+            tokio::select! {
+                () = crate::keeper::watch(at, |answer| self.gone(answer)) => {}
+                () = no_more => {
+                    tracing::warn!("this worker cannot go on with machines for now: its keeper claims none");
+                }
+            }
+        }
     }
 
     /// Goes on with a machine whose server fell silent, once the cluster agrees.
@@ -1318,7 +1353,7 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
         };
         tokio::spawn(async move {
             tokio::select! {
-                () = crate::keeper::watch(at, |answer| gone.gone(answer)) => {}
+                () = gone.watch_the_keeper(&at) => {}
                 () = flows.tell_flows() => {}
                 () = sweeping => {}
                 () = stop.cancelled() => {}
