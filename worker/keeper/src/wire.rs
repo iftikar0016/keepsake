@@ -341,7 +341,7 @@ pub enum Answer {
 }
 
 /// What a keeper has of one machine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
     pub machine: String,
     /// The server it runs on, as its monitor said.
@@ -357,6 +357,11 @@ pub struct Kept {
     /// The last thousand flushes, in microseconds: half took at most this, and 99 in 100.
     pub flush_p50_us: u64,
     pub flush_p99_us: u64,
+    /// Of the last thousand saves: how many came a second, how large they were, and how long the machine stood still.
+    pub saves_a_second: u64,
+    pub bytes_each: u64,
+    pub still_p50_us: u64,
+    pub still_p99_us: u64,
 }
 
 /// One changed page: its number, and which of its 64 chunks follow.

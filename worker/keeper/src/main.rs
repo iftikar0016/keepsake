@@ -76,7 +76,7 @@ fn main() -> Result<()> {
                     format!("save {} of term {}", at.save, at.term)
                 });
                 println!(
-                    "{}  on {}  term {}  {newest}  {}  heard {} ms ago  journal {} MB  flushes {} / {} us",
+                    "{}  on {}  term {}  {newest}  {}  heard {} ms ago  journal {} MB  {} saves/s of {} KB  still {} / {} us  flushes {} / {} us",
                     it.machine,
                     it.on,
                     it.promised,
@@ -87,6 +87,10 @@ fn main() -> Result<()> {
                     },
                     it.silent_ms,
                     it.journal_bytes >> 20,
+                    it.saves_a_second,
+                    it.bytes_each >> 10,
+                    it.still_p50_us,
+                    it.still_p99_us,
                     it.flush_p50_us,
                     it.flush_p99_us,
                 );

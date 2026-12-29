@@ -158,6 +158,8 @@ struct Held {
     /// The disk failed, or the machine is dropped: nothing more is said for it.
     broken: Option<String>,
     flushes: VecDeque<u32>,
+    /// Of the last thousand saves: when each was taken, how long the machine stood still for it, and its bytes.
+    saves: VecDeque<(u64, u32, usize)>,
 }
 
 /// Why a promise is wanted.
@@ -268,6 +270,7 @@ impl Machine {
                 damaged,
                 broken: None,
                 flushes: VecDeque::new(),
+                saves: VecDeque::new(),
             }),
             heard: AtomicU64::new(now()),
             working: AtomicBool::new(false),
@@ -576,6 +579,14 @@ impl Machine {
                 held.flushes.pop_front();
             }
             held.flushes.push_back(took);
+            if let Ok(save) = frame.save() {
+                if held.saves.len() == 1000 {
+                    held.saves.pop_front();
+                }
+                let bytes = frame.bytes().len();
+                held.saves
+                    .push_back((save.head.taken, save.head.held_us, bytes));
+            }
             let frame = Arc::new(frame);
             held.newest = Some(frame.at);
             held.recent_size += frame.bytes().len();
@@ -844,14 +855,16 @@ impl Machine {
     pub fn state(&self) -> Kept {
         let held = lock(&self.held);
         let about = self.known.now();
-        let mut flushes: Vec<u32> = held.flushes.iter().copied().collect();
-        flushes.sort_unstable();
-        let took = |percent: usize| {
-            flushes
-                .get(flushes.len() * percent / 100)
-                .copied()
-                .unwrap_or(0)
+        let share = |of: &mut dyn Iterator<Item = u32>, percent: usize| {
+            let mut of: Vec<u32> = of.collect();
+            of.sort_unstable();
+            u64::from(of.get(of.len() * percent / 100).copied().unwrap_or(0))
         };
+        let flushed = |percent| share(&mut held.flushes.iter().copied(), percent);
+        let still = |percent| share(&mut held.saves.iter().map(|save| save.1), percent);
+        let spans = held.saves.front().zip(held.saves.back());
+        let nanos = spans.map_or(0, |(first, last)| last.0.saturating_sub(first.0));
+        let bytes: usize = held.saves.iter().map(|save| save.2).sum();
         Kept {
             machine: self.name.clone(),
             on: about.to.clone(),
@@ -862,8 +875,14 @@ impl Machine {
             connected: held.connection.is_some(),
             silent_ms: now().saturating_sub(self.heard.load(Ordering::Acquire)),
             journal_bytes: held.journal.as_ref().map_or(0, Journal::used),
-            flush_p50_us: u64::from(took(50)),
-            flush_p99_us: u64::from(took(99)),
+            flush_p50_us: flushed(50),
+            flush_p99_us: flushed(99),
+            saves_a_second: (held.saves.len() as u64 * 1_000_000_000)
+                .checked_div(nanos)
+                .unwrap_or(0),
+            bytes_each: (bytes / held.saves.len().max(1)) as u64,
+            still_p50_us: still(50),
+            still_p99_us: still(99),
         }
     }
 }

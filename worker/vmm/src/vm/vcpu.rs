@@ -502,6 +502,32 @@ impl Stopper {
     pub fn go(&self) {
         self.gate.hold(false);
     }
+
+    /// How many processors there are.
+    pub fn processors(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// How long the processors have run so far, all together. One that waits for something to do does not run.
+    pub fn ran(&self) -> Duration {
+        let ran = |thread: &libc::pthread_t| {
+            let mut clock = 0;
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: the threads live as long as the machine, and both calls write only what they are given.
+            let said = unsafe {
+                libc::pthread_getcpuclockid(*thread, &raw mut clock) == 0
+                    && libc::clock_gettime(clock, &raw mut time) == 0
+            };
+            match said {
+                true => Duration::new(time.tv_sec as u64, time.tv_nsec as u32),
+                false => Duration::ZERO,
+            }
+        };
+        self.threads.iter().map(ran).sum()
+    }
 }
 
 impl Processors {

@@ -167,6 +167,7 @@ impl Keepers {
                         journal_bytes: 0,
                         flush_p50_us: 0,
                         flush_p99_us: 0,
+                        ..Default::default()
                     })
                     .collect(),
             },

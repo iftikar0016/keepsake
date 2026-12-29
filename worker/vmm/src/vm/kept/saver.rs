@@ -51,15 +51,21 @@ struct Pace {
     /// The least and the most time between the starts of two saves.
     least: Duration,
     most: Duration,
-    /// At most how many thousandths of the time the machine may stand still.
+    /// At most how many thousandths of the time a busy machine may stand still.
     still: u32,
 }
+
+/// What share of the time that a machine's processors have nothing to do may go into saves as well: standing still then costs
+/// it nothing, and what it said is let go the sooner. Not all of it, since a save costs its server something too.
+const IDLE_SHARE: f64 = 0.35;
+/// How much the last save counts in how busy the machine is taken to be.
+const NEWEST: f64 = 0.2;
 
 impl Pace {
     fn of(pace: Option<proto::Pace>) -> Self {
         let pace = pace.unwrap_or_default();
         let given = |value: u32, usual: u32| if value > 0 { value } else { usual };
-        let least = given(pace.least_us, 5_000);
+        let least = given(pace.least_us, 2_000);
         Self {
             least: Duration::from_micros(least.into()),
             most: Duration::from_micros(given(pace.most_us, 100_000).max(least).into()),
@@ -67,9 +73,11 @@ impl Pace {
         }
     }
 
-    /// How long after the start of a save that held the machine for `held` the next one may start.
-    fn after(&self, held: Duration) -> Duration {
-        (held * 1000 / self.still).clamp(self.least, self.most)
+    /// How long after the start of a save that held the machine for `held` the next one may start, when its processors are
+    /// `busy` for that share of the time.
+    fn after(&self, held: Duration, busy: f64) -> Duration {
+        let share = f64::from(self.still) / 1000.0 + (1.0 - busy.clamp(0.0, 1.0)) * IDLE_SHARE;
+        held.div_f64(share).clamp(self.least, self.most)
     }
 }
 
@@ -327,6 +335,8 @@ impl Taker {
         let mut pause = Duration::ZERO;
         // Since when no save could be taken.
         let mut failing: Option<Instant> = None;
+        let (mut busy, mut ran, mut looked) = (1.0, self.stopper.ran(), Instant::now());
+        let processors = self.stopper.processors().max(1) as f64;
         loop {
             links.room(last, over);
             if self.finder.compared >= MUCH {
@@ -352,7 +362,14 @@ impl Taker {
             pause = match taken {
                 Ok(held) => {
                     failing = None;
-                    held.map_or(pace.most, |held| pace.after(held))
+                    let (now, before) = (self.stopper.ran(), std::mem::replace(&mut looked, last));
+                    let could = last.duration_since(before).as_secs_f64() * processors;
+                    if could > 0.0 {
+                        let share = now.saturating_sub(ran).as_secs_f64() / could;
+                        busy += (share.min(1.0) - busy) * NEWEST;
+                    }
+                    ran = now;
+                    held.map_or(pace.most, |held| pace.after(held, busy))
                 }
                 Err(error) => {
                     // Usual for a moment, while a guest that reboots is given its new vm.
