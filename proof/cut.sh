@@ -31,10 +31,15 @@ went_down() { local server now; for server in "$@"; do now=
     [ -n "$now" ] && [ "$now" != "${boots[$server]}" ] || return 1; done; }
 # What a judge said last, if it came to an end.
 last() { tail -1 "$1" | jq -ce 'objects' 2> /dev/null || echo null; }
-# Every keeper has both machines whole and hears their monitors.
-whole() { local server had; for _ in $(seq 360); do had=0
-    for server in "${!NODES[@]}"; do had=$((had + $(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null | grep -c "save .*  connected" || true))); done
-    [ $had = $((2 * ${#NODES[@]})) ] && return; sleep 0.5; done; echo "not every keeper has both machines whole after three minutes"; return 1; }
+# Every keeper has both machines whole and hears their monitors, and no server has a monitor too many.
+whole() { local server had have; for _ in $(seq 360); do had=0 have=""
+    for server in "${!NODES[@]}"; do
+      had=$((had + $(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null | grep -c "save .*  connected" || true)))
+      # One monitor has memory for each machine: the one that runs it, or the one that stands by. One more is known to nobody.
+      have+=$(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo sh -c 'pgrep -x virtax-vmm | while read p; do ls -l /proc/\$p/fd 2> /dev/null | grep -q virtax-memory && echo x; done | wc -l'" 2> /dev/null || true)
+    done
+    [ $had = $((2 * ${#NODES[@]})) ] && [ "$have" = 222 ] && return; sleep 0.5; done
+  echo "after three minutes keepers have $had of $((2 * ${#NODES[@]})) copies whole, and the servers $have monitors with memory where each should have 2"; return 1; }
 # The monitor that writes what the machine's disk is told: one that only stands by for it does not.
 kill_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && kill -9 \$p && echo hit; done; true'"; }
 freeze_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && { kill -STOP \$p && sleep 4 && kill -CONT \$p && echo hit; }; done; true'"; }
