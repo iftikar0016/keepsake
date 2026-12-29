@@ -181,6 +181,8 @@ pub struct Claimed {
 
 struct Held {
     newest: Option<At>,
+    /// That one is open: nobody goes on from it.
+    open: bool,
     journal: Option<Journal>,
     recent: VecDeque<Arc<Frame>>,
     recent_size: usize,
@@ -282,6 +284,7 @@ impl Machine {
             mut back,
             journal,
             newest,
+            open,
             recent,
             settle: parts,
             damaged,
@@ -300,6 +303,7 @@ impl Machine {
             back: Mutex::new(None),
             held: Mutex::new(Held {
                 newest,
+                open,
                 journal,
                 recent_size: recent.iter().map(|frame| frame.bytes().len()).sum(),
                 recent: recent.into(),
@@ -558,7 +562,7 @@ impl Machine {
         // Somebody goes on from what is here, soon.
         self.pace.hurry(Duration::from_secs(1));
         Ok(Given {
-            newest: held.newest,
+            newest: rules::has_to_go_on_from(held.newest, held.open),
             forgotten: about.forgotten,
         })
     }
@@ -631,6 +635,7 @@ impl Machine {
                 let bytes = frame.bytes().len();
                 held.saves
                     .push_back((save.head.taken, save.head.held_us, bytes));
+                held.open = save.head.open;
             }
             let frame = Arc::new(frame);
             held.newest = Some(frame.at);
@@ -704,7 +709,7 @@ impl Machine {
             let _ = files.remove(&*self.place);
             return Err(error);
         }
-        let at = files.at;
+        let (at, open) = (files.at, files.open);
         let (done, wait) = channel();
         self.pace.hurry(Duration::from_secs(5));
         self.order(Order::Whole(Box::new(files), done))?;
@@ -712,6 +717,7 @@ impl Machine {
             .context("the files of this machine are given up")?;
         self.pace.calm();
         held.newest = Some(at);
+        held.open = open;
         held.damaged = None;
         held.recent.clear();
         held.recent_size = 0;
@@ -726,7 +732,8 @@ impl Machine {
         let waiting = Arc::<AtomicUsize>::default();
         let at = {
             let mut held = lock(&self.held);
-            let at = held.newest.context("there is no whole copy here")?;
+            let at = rules::has_to_go_on_from(held.newest, held.open);
+            let at = at.context("there is nothing here that the machine could go on from")?;
             let waiting = waiting.clone();
             held.followers.push(Follower { to, waiting });
             at
@@ -832,6 +839,7 @@ impl Machine {
         if held.broken.is_some()
             || about.forgotten.is_some()
             || about.ended
+            || held.open
             || about.to == me
             || self.working.load(Ordering::Acquire)
         {
@@ -988,7 +996,7 @@ impl Machine {
             promised: about.term,
             promised_to: about.to,
             newest: held.newest,
-            whole: held.newest.is_some(),
+            whole: rules::has_to_go_on_from(held.newest, held.open).is_some(),
             connected: held.connection.is_some(),
             silent_ms: now().saturating_sub(self.heard.load(Ordering::Acquire)),
             journal_bytes: held.journal.as_ref().map_or(0, Journal::used),

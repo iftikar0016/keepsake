@@ -372,6 +372,8 @@ pub struct Store {
     /// There once there was a whole copy.
     pub journal: Option<Journal>,
     pub newest: Option<At>,
+    /// The newest one is open.
+    pub open: bool,
     /// The saves that were read back, oldest first.
     pub recent: Vec<Arc<Frame>>,
     /// The parts of the journal to be settled, now that these saves are laid.
@@ -407,6 +409,7 @@ impl Store {
             back,
             journal: None,
             newest: None,
+            open: false,
             recent: Vec::new(),
             settle: Vec::new(),
             damaged: lost
@@ -481,6 +484,7 @@ impl Store {
         }
         self.settle = settle;
         self.newest = self.back.files.as_ref().map(|files| files.at);
+        self.open = self.back.files.as_ref().is_some_and(|files| files.open);
         self.journal = Some(journal);
         Ok(())
     }

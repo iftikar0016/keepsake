@@ -1902,7 +1902,7 @@ impl Vm {
         match beginning {
             Beginning::Boot => {
                 let shape = Shape::of_machine(setup.machine)?;
-                let again = !kit.devices.is_empty();
+                let (again, holds_back) = (!kit.devices.is_empty(), kit.holds);
                 let holds = setup.memory.keeps_contents();
                 let mut built = Built::make(setup, shape, false, kit)?;
                 if again {
@@ -1913,7 +1913,9 @@ impl Vm {
                             .give_back(0, built.shape.size + built.room.memory);
                         kept::claim::wipe(&built.guest);
                     }
-                    built.hold_back();
+                    if holds_back {
+                        built.hold_back();
+                    }
                     built.steps.mark("wiped");
                 }
                 comeback::booted(&built.guest)?;

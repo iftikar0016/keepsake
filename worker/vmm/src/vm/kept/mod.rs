@@ -34,6 +34,8 @@ pub struct Kit {
     pub bell: gate::Bell,
     /// Whether its disks come later: it stands by for a machine that runs elsewhere, whose volumes are not its to touch.
     pub disks_later: bool,
+    /// Whether what it says is held back: not while it only begins to be protected.
+    pub holds: bool,
     /// Its disks and nets, in the place of those made for any machine.
     pub devices: Vec<(Label, Box<dyn Backend>)>,
 }

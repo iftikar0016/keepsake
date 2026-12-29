@@ -640,6 +640,10 @@ struct Save {
 }
 
 fn save(machine: &Machine, kept: &dyn Kept, number: u64) -> Save {
+    save_that(false, machine, kept, number)
+}
+
+fn save_that(open: bool, machine: &Machine, kept: &dyn Kept, number: u64) -> Save {
     let mut memory = vec![0; MEMORY];
     let _still = machine.still.write().unwrap();
     let mut closed = kept.shut();
@@ -651,7 +655,7 @@ fn save(machine: &Machine, kept: &dyn Kept, number: u64) -> Save {
         memory,
         positions: closed.positions(),
         under_way: closed.under_way(),
-        writes: closed.seal(number).writes,
+        writes: closed.seal(number, open).writes,
     }
 }
 
@@ -996,8 +1000,6 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
                 .unwrap();
             disk
         };
-        let written = server.stand_in.written.load(Ordering::SeqCst);
-        goes_on("it is kept", 20);
         let kept = disk.kept().unwrap();
         let mut number = 0;
         let mut copied = vec![None; (DISK / SECTOR) as usize];
@@ -1020,6 +1022,32 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
             take(&mut copied, &[write]);
             from = start + run.len() as u64 / SECTOR;
         }
+        // As long as saves are open the volume has all that the machine was told is written, and so have the saves.
+        for _ in 0..15 {
+            goes_on("an open save", 5);
+            number += 1;
+            let save = save_that(true, &machine, &*kept, number);
+            take(&mut copied, &save.writes);
+            let _still = machine.still.write().unwrap();
+            let mut memory = vec![0; MEMORY];
+            machine
+                .memory
+                .read_slice(&mut memory, GuestAddress(0))
+                .unwrap();
+            exact(&memory, |sector| server.sector(sector));
+            assert!(!kept.still());
+        }
+        number += 1;
+        let save_of = save(&machine, &*kept, number);
+        take(&mut copied, &save_of.writes);
+        let began = Instant::now();
+        while !kept.still() {
+            assert!(began.elapsed() < Duration::from_secs(5), "not answered");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // What was under way as it closed reached the volume, or is done again.
+        exact(&save_of.memory, |sector| server.sector(sector));
+        let written = server.stand_in.written.load(Ordering::SeqCst);
         let mut saved = |copied: &mut Vec<_>| {
             number += 1;
             let save = save(&machine, &*kept, number);
@@ -1262,7 +1290,10 @@ fn wrong_requests_are_treated_as_the_small_disk_treats_them() {
     user.memory.read_slice(&mut name, user.at(DATA)).unwrap();
     assert_eq!(&name[..5], b"data\0");
     let kept = alone.disk.kept().unwrap();
-    assert!(kept.shut().seal(1).writes.is_empty(), "nothing was written");
+    assert!(
+        kept.shut().seal(1, false).writes.is_empty(),
+        "nothing was written"
+    );
     // More parts than the queue has places: it takes nothing more until the device is set up again.
     for index in 0..300u16 {
         let part = virtio_queue::desc::split::Descriptor::new(0, 512, 1, index + 1);
@@ -1294,7 +1325,7 @@ fn a_save_has_each_write_once_and_what_the_disk_writes_into_memory_is_marked() {
     write(2, 11);
     write(3, 10);
     let kept = alone.disk.kept().unwrap();
-    let writes = kept.shut().seal(1).writes;
+    let writes = kept.shut().seal(1, false).writes;
     let short: Vec<_> = writes
         .iter()
         .map(|write| (write.sector, write.data[0], write.data.len()))
@@ -1304,7 +1335,7 @@ fn a_save_has_each_write_once_and_what_the_disk_writes_into_memory_is_marked() {
         [(11, 2, 1024), (10, 3, 1024)],
         "the first is covered by the last"
     );
-    assert!(kept.shut().seal(2).writes.is_empty());
+    assert!(kept.shut().seal(2, false).writes.is_empty());
 
     let region = user.memory.iter().next().unwrap();
     std::ops::Deref::deref(region).bitmap().reset();
@@ -1345,7 +1376,7 @@ fn a_disk_started_anew_keeps_what_was_not_saved_yet() {
     let activation = alone.machine.activation(Activated::ByDriver, &[], &[]);
     alone.disk.activate(activation).unwrap();
     assert_eq!(alone.ask(1, 6, &[header, (DATA, 512, 0), status]), Some(1));
-    let writes = kept.shut().seal(1).writes;
+    let writes = kept.shut().seal(1, false).writes;
     let sectors: Vec<_> = writes.iter().map(|write| write.sector).collect();
     assert_eq!(sectors, [5, 6]);
 }
@@ -1419,7 +1450,7 @@ fn what_a_keeper_handed_over_is_settled_too() {
                 let mut number = 0;
                 while !ahead.is_finished() {
                     number += 1;
-                    drop(kept.shut().seal(number));
+                    drop(kept.shut().seal(number, false));
                     kept.let_go(number);
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -1472,7 +1503,7 @@ fn a_way_back_begun_twice_leaves_nothing_out() {
         alone.disk.quiesce().unwrap();
         alone.disk.settle().unwrap();
         assert!(alone.server.sector(5) == stamp(5, 1), "it is left out");
-        drop(kept.shut().seal(1));
+        drop(kept.shut().seal(1, false));
         kept.let_go(1);
         ahead.join().unwrap().unwrap();
     });

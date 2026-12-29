@@ -106,7 +106,7 @@ impl Monitor {
     }
 }
 
-/// Two taps as workers set them up, as if on two servers of one network, gone with the test.
+/// Two taps as workers set them up, as if on two servers of one network, gone with the test's last thread and program.
 struct Net;
 
 const BRIDGE: &str = "vxkept";
@@ -119,7 +119,11 @@ fn ip(arguments: &str) -> bool {
 
 impl Net {
     fn new() -> Self {
-        Self::gone();
+        // In a network of its own, so that two runs on one server do not meet. Everything that speaks IP is started from this
+        // thread.
+        // SAFETY: a plain system call.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "root only");
+        assert!(ip("link set lo up"));
         let made = ip(&format!(
             "link add {BRIDGE} type bridge stp_state 0 forward_delay 0"
         ));
@@ -134,24 +138,14 @@ impl Net {
         assert!(ip(&format!("link set {BRIDGE} up")));
         Self
     }
-
-    fn gone() {
-        for link in TAPS.into_iter().chain([BRIDGE]) {
-            let _ = ip(&format!("link del {link}"));
-        }
-    }
-}
-
-impl Drop for Net {
-    fn drop(&mut self) {
-        Self::gone();
-    }
 }
 
 /// One connection to the machine, held open through everything: each number sent is answered with the sum of all so far.
 struct Connection {
     over: Arc<AtomicBool>,
     asked: Arc<AtomicU64>,
+    /// The longest wait for an answer since this was last looked at, in microseconds.
+    waited: Arc<AtomicU64>,
     speaking: std::thread::JoinHandle<Result<Duration, String>>,
 }
 
@@ -161,7 +155,8 @@ impl Connection {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
         );
-        let (ends, asks) = (over.clone(), asked.clone());
+        let waited = Arc::new(AtomicU64::new(0));
+        let (ends, asks, waits) = (over.clone(), asked.clone(), waited.clone());
         let speaking = std::thread::spawn(move || {
             let at = "10.98.0.2:7000".parse().unwrap();
             // It may listen only a little later.
@@ -196,6 +191,7 @@ impl Connection {
                     ));
                 }
                 longest = longest.max(began.elapsed());
+                waits.fetch_max(began.elapsed().as_micros() as u64, Ordering::SeqCst);
                 asks.store(number, Ordering::SeqCst);
             }
             Ok(longest)
@@ -203,6 +199,7 @@ impl Connection {
         Self {
             over,
             asked,
+            waited,
             speaking,
         }
     }
@@ -633,7 +630,101 @@ async fn protection_ends_though_a_save_is_under_way() {
     drop(monitor.program);
 }
 
-/// Stopped before any keeper has it whole, only its monitor has what its disk was told since its protection began.
+/// While it begins to be protected its callers are answered as before, however much memory it has to copy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn nobody_waits_as_a_machine_begins_to_be_protected() {
+    for (memory, fill) in [(256, 0), (2048, 1600)] {
+        let mut trial = Try::new(memory << 20);
+        trial.fill = fill;
+        let mut monitor = trial.up(None).await;
+        trial.goes_on("its boot").await;
+        let began = Instant::now();
+        while fill != 0 && !trial.heard.filled.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < 6 * WITHIN, "{}", trial.logs());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let connection = Connection::open();
+        connection.goes_on("its boot").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let waited = || Duration::from_micros(connection.waited.swap(0, Ordering::SeqCst));
+        let before = waited();
+        let began = Instant::now();
+        trial.protect(&mut monitor, 0).await;
+        let took = began.elapsed();
+        connection.goes_on("it was protected").await;
+        let during = waited();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        println!(
+            "virtax-try: {memory} MiB, {fill} of them filled, protected in {took:?}; the longest wait before {before:?}, meanwhile {during:?}, after {:?}",
+            waited()
+        );
+        // Held back until all of it was copied, somebody would wait for about as long as that takes.
+        assert!(fill == 0 || during < took / 5, "{during:?} of {took:?}");
+        trial.goes_on("it was protected").await;
+        connection.close();
+        drop(monitor.program);
+    }
+}
+
+/// Killed at any moment as it begins to be protected: either nobody goes on with it, and it starts from its volume, or it
+/// goes on and knows of all it ever said.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn killed_as_it_begins_to_be_protected_it_starts_anew_or_goes_on() {
+    let mut trial = Try::new(256 << 20);
+    let (mut anew, mut on) = (0, 0);
+    // How long a beginning takes here, so that half of the kills are around its end.
+    let mut takes = Duration::ZERO;
+    for round in 0..24u32 {
+        trial.heard.cut_off();
+        trial.heard.starts_again();
+        let mut monitor = trial.up(None).await;
+        trial.goes_on("its boot").await;
+        let connection = Connection::open();
+        connection.goes_on("its boot").await;
+        let begin = wire::Begin {
+            token: format!("round-{round}"),
+            keepers: trial.named.clone(),
+        };
+        let claimed = trial.keeper(0).claim(NAME, Some(begin), WITHIN).unwrap();
+        let kept = Some(trial.kept(&claimed, 0));
+        let mut client = monitor.client.clone();
+        let began = Instant::now();
+        let protecting = tokio::spawn(async move { client.protect(ProtectRequest { kept }).await });
+        if round == 0 {
+            protecting.await.unwrap().unwrap();
+            takes = began.elapsed();
+        } else {
+            let at = match round % 2 {
+                0 => takes * (round / 2) / 12,
+                _ => takes * (90 + round) / 100,
+            };
+            tokio::time::sleep(at).await;
+        }
+        monitor.program.dies();
+        match trial.keeper(1).claim(NAME, None, WITHIN) {
+            Ok(claimed) => {
+                on += 1;
+                let kept = trial.kept(&claimed, 1);
+                monitor = trial.up(Some(kept)).await;
+                trial.goes_on(&format!("kill {round}")).await;
+                connection.goes_on(&format!("kill {round}")).await;
+                monitor.program.dies();
+            }
+            Err(error) => {
+                let why = format!("{error:#}");
+                assert!(why.contains("a save to go on from"), "{why}");
+                anew += 1;
+            }
+        }
+        trial.keeper(0).forget(NAME).unwrap();
+    }
+    println!("virtax-try: killed as it began: {anew} times it started anew, {on} times it went on");
+    assert!(anew > 2 && on > 2, "each way is to be seen");
+}
+
+/// Stopped before any keeper has it whole: its volume has everything, as without protection.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "as the others"]
 async fn a_machine_stopped_before_its_keepers_have_it_loses_nothing_of_its_disk() {
@@ -653,7 +744,7 @@ async fn a_machine_stopped_before_its_keepers_have_it_loses_nothing_of_its_disk(
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = volume();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(before == volume(), "it is written beside the volume");
+    assert!(before != volume(), "it is written to the volume too");
     let began = Instant::now();
     monitor
         .client
@@ -661,11 +752,8 @@ async fn a_machine_stopped_before_its_keepers_have_it_loses_nothing_of_its_disk(
         .await
         .unwrap();
     println!("virtax-try: stopped in {:?}", began.elapsed());
-    assert!(
-        before != volume(),
-        "what it wrote is lost\n{}",
-        trial.logs()
-    );
+    let log = std::fs::read_to_string(trial.dir.path().join("vmm.log")).unwrap();
+    assert!(!log.contains("not confirmed"), "{}", trial.logs());
     protecting.abort();
     // The console of a run that is over holds nothing of the next one's back.
     trial.heard.cut_off();

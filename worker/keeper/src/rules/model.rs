@@ -33,6 +33,8 @@ enum Break {
     OneForgot,
     /// A claim that finds it over says so before a second keeper noted it.
     OverAlone,
+    /// A claim goes on from an open save.
+    GoOnFromOpen,
 }
 
 /// Everything there can be is too much to try at once: this is tried with more saves, or with the end of being kept.
@@ -44,6 +46,8 @@ struct Scope {
     saves: [u8; TERMS],
     /// Monitors write everything to the volumes, and have the keepers forget the machine.
     ends: bool,
+    /// The first save is an open one: the machine only begins to be protected.
+    opens: bool,
     broken: Break,
 }
 
@@ -53,8 +57,20 @@ impl Scope {
             terms: 3,
             saves: [2, 2, 2],
             ends: false,
+            opens: false,
             broken,
         }
+    }
+
+    fn opening(broken: Break) -> Self {
+        Self {
+            opens: true,
+            ..Self::long(broken)
+        }
+    }
+
+    fn is_open(self, save: Option<At>) -> bool {
+        self.opens && save == Some(At { term: 1, save: 1 })
     }
 
     fn ending(broken: Break) -> Self {
@@ -63,6 +79,7 @@ impl Scope {
             // That the last one goes on at all is what counts there.
             saves: [2, 1, 0],
             ends: true,
+            opens: false,
             broken,
         }
     }
@@ -184,7 +201,7 @@ impl State {
         false
     }
 
-    fn wrong(&self) -> Option<String> {
+    fn wrong(&self, scope: Scope) -> Option<String> {
         for term in 0..TERMS {
             if self.claims[term].iter().filter(|claim| claim.done).count() > 1 {
                 return Some(format!("two servers run term {}", term + 1));
@@ -192,10 +209,14 @@ impl State {
             let Some((_, base)) = self.runs(term) else {
                 continue;
             };
+            if scope.is_open(at(base)) {
+                return Some(format!("term {} goes on from an open save", term + 1));
+            }
             for before in 0..term {
                 let confirmed = self.confirmed(before);
                 if confirmed > 0
                     && let Some(old) = self.save(before, confirmed)
+                    && !scope.is_open(Some(old))
                     && !self.contains(at(base), old)
                 {
                     return Some(format!(
@@ -284,7 +305,7 @@ impl State {
             }
             if term > 0 {
                 for server in 0..3 {
-                    self.claims(broken, term, server, &mut to);
+                    self.claims(scope, term, server, &mut to);
                 }
             }
         }
@@ -387,7 +408,12 @@ impl State {
     }
 
     /// The steps of a server that claims a term.
-    fn claims(&self, broken: Break, term: usize, server: usize, to: &mut impl FnMut(Self)) {
+    fn claims(&self, scope: Scope, term: usize, server: usize, to: &mut impl FnMut(Self)) {
+        let broken = scope.broken;
+        let says = |newest: Code| {
+            let open = scope.is_open(at(newest)) && broken != Break::GoOnFromOpen;
+            has_to_go_on_from(at(newest), open)
+        };
         let claim = self.claims[term][server];
         let wanted = term as u64 + 1;
         let may = |keeper: usize| {
@@ -406,12 +432,13 @@ impl State {
                 if claim.promised[keeper] == 0 && may(keeper) {
                     let mut next = self.clone();
                     promise(&mut next, keeper);
-                    next.claims[term][server].promised[keeper] = self.has[keeper].newest + 1;
+                    next.claims[term][server].promised[keeper] =
+                        code(says(self.has[keeper].newest)) + 1;
                     next.claims[term][server].forgotten[keeper] = self.has[keeper].forgotten;
                     to(next);
                 }
                 if (claim.promised[keeper] != 0 || broken == Break::OneIsEnough) && may(server) {
-                    let mine = at(self.has[server].newest);
+                    let mine = says(self.has[server].newest);
                     let theirs = at(claim.promised[keeper].saturating_sub(1));
                     let mut from = goes_on_from(mine, &[(keeper, theirs)]).expect("two promised");
                     if broken == Break::TakeTheOlder && mine.is_some() {
@@ -509,7 +536,7 @@ fn explore(scope: Scope) -> Result<[usize; 3], String> {
     seen.insert(State::start());
     let (mut later, mut ended) = (0, 0);
     while let Some(state) = left.pop_front() {
-        if let Some(why) = state.wrong() {
+        if let Some(why) = state.wrong(scope) {
             return Err(why);
         }
         later += usize::from((0..TERMS).all(|term| state.confirmed(term) > 0));
@@ -528,6 +555,13 @@ fn explore(scope: Scope) -> Result<[usize; 3], String> {
 #[test]
 fn no_order_of_events_loses_a_confirmed_save() {
     let [states, later, _] = explore(Scope::long(Break::Nothing)).unwrap();
+    println!("{states} states, in {later} of them all three terms have confirmed saves");
+    assert!(later > 0);
+}
+
+#[test]
+fn nobody_goes_on_from_an_open_save_and_every_later_one_is_kept() {
+    let [states, later, _] = explore(Scope::opening(Break::Nothing)).unwrap();
     println!("{states} states, in {later} of them all three terms have confirmed saves");
     assert!(later > 0);
 }
@@ -560,6 +594,7 @@ fn each_broken_rule_is_noticed() {
         Scope::long(Break::OneIsEnough),
         Scope::long(Break::TakeTheOlder),
         Scope::long(Break::HearTheOld),
+        Scope::opening(Break::GoOnFromOpen),
         Scope::ending(Break::ForgetForTheOld),
         Scope::ending(Break::ForgetTheNewer),
         Scope::ending(Break::OneForgot),

@@ -239,12 +239,15 @@ pub struct Ring {
     free: Vec<u16>,
     /// Who asked for each part under way: `None` for one whose asker is gone.
     askers: Vec<Option<usize>>,
+    /// Which parts under way are reads: the others change the volume, or flush it.
+    reads: Vec<bool>,
 }
 
 /// An answered part. Its data stays until it is given back.
 pub struct Done {
     pub part: u16,
     pub asker: Option<usize>,
+    pub read: bool,
     pub well: bool,
 }
 
@@ -265,6 +268,7 @@ impl Ring {
             seen: 0,
             free: (0..PARTS).rev().collect(),
             askers: vec![None; usize::from(PARTS)],
+            reads: vec![true; usize::from(PARTS)],
         })
     }
 
@@ -344,6 +348,7 @@ impl Ring {
             Ordering::Release,
         )?;
         self.askers[usize::from(part)] = asker;
+        self.reads[usize::from(part)] = kind == IN;
         Ok(())
     }
 
@@ -386,6 +391,7 @@ impl Ring {
         Some(Done {
             part,
             asker: self.askers[usize::from(part)].take(),
+            read: self.reads[usize::from(part)],
             well: status == 0,
         })
     }

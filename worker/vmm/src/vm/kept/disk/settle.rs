@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use virtax_machine::{BlockName, VolumeName};
@@ -60,7 +61,10 @@ impl Shared {
         let mut ring = self.volume.rings()[0]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        copy(&mut ring, &self.store, self.store.since().as_ref())?;
+        // Until the first save that is not open the volume has everything already.
+        if !self.through.on.load(Ordering::SeqCst) {
+            copy(&mut ring, &self.store, self.store.since().as_ref())?;
+        }
         flush(&mut ring)
     }
 }
