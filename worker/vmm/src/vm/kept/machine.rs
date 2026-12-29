@@ -226,8 +226,10 @@ impl Vm {
         fits_here(&state, shape.room.cpus)?;
         let kept = setup.fittings.kept.as_ref();
         let kept = kept.context("nothing says how the machine is protected")?;
-        let mut kit = Kit::default();
-        kit.devices = disks(setup.machine, kept, setup.storage, &shape, claim)?;
+        let mut kit = Kit {
+            devices: disks(setup.machine, kept, setup.storage, &shape, claim)?,
+            ..Kit::default()
+        };
         let nets = nets(setup.machine, setup.fittings, &shape, &kit.bell)?;
         kit.devices.extend(nets);
         let holds = setup.memory.keeps_contents();

@@ -47,6 +47,9 @@ const AT_ONCE: u64 = 16 << 10;
 /// fault.
 const AT_LAST: u64 = 64 << 10;
 
+/// From the name in a state to the assets of that name.
+type Assets = Box<dyn Fn(&str) -> anyhow::Result<Option<Shown>> + Send>;
+
 /// What a machine is built from, as for one that starts here.
 pub struct Plan {
     pub machine: Machine,
@@ -55,7 +58,7 @@ pub struct Plan {
     pub storage: Storage,
     pub out: serial::Output,
     /// Gives the assets a state names.
-    pub assets: Box<dyn Fn(&str) -> anyhow::Result<Option<Shown>> + Send>,
+    pub assets: Assets,
 }
 
 /// A machine that is ready to go on here.
