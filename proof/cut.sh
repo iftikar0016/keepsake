@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|monitor|both [ROUNDS]
+#   cut.sh one|all|monitor|both|split|freeze [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
@@ -10,6 +10,8 @@
 # all      all three do, in the same instant
 # monitor  only the monitor of "memory" is killed
 # both     the server "memory" runs on, and the one it runs on then, a moment after it went on there
+# split    the server "memory" runs on is cut off from the other two for 12 seconds, and lives on: callers still reach it
+# freeze   the monitor of "memory" is stopped for 4 seconds, and then goes on as if nothing had been
 #
 # Runs on a computer outside the cluster (README.md). setup.sh writes ~/proof.env: NODES names the three servers as ssh reaches
 # them, CONTROLS the addresses of the control nodes, MACHINE_memory and MACHINE_bank the machines, PORT_memory and PORT_bank their public ports at EDGE. Each round is a
@@ -27,13 +29,20 @@ whole() { local server had; for _ in $(seq 360); do had=0
     [ $had = $((2 * ${#NODES[@]})) ] && return; sleep 0.5; done; echo "not every keeper has both machines whole after three minutes"; return 1; }
 # The monitor that writes what the machine's disk is told: one that only stands by for it does not.
 kill_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && kill -9 \$p; done'"; }
+freeze_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && { kill -STOP \$p; sleep 4; kill -CONT \$p; }; done'"; }
+# Nothing gets from this server to the other two and their control nodes any more, or back.
+split() { local server others=(); for server in "${!NODES[@]}"; do [ "$server" = "$1" ] || others+=("${NODES[$server]#*@}"); done; others+=($CONTROLS); others=$(IFS=,; echo "${others[*]}")
+  ssh "${NODES[$1]}" "sudo sh -c 'nft -f - && sleep 12; nft delete table ip cut_off'" <<< "table ip cut_off { chain in { type filter hook input priority -300; iifname != \"lo\" ip saddr { $others } drop; }
+    chain out { type filter hook output priority -300; oifname != \"lo\" ip daddr { $others } drop; } }"; }
 for round in $(seq "$rounds"); do
-  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [ "$how" = all ] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60
+  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [ "$how" = all ] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
   python3 bank.py "$EDGE" "$PORT_bank" "$seconds" 8 < /dev/null > said.bank 2>&1 & bank=$!
   sleep "$((5 + RANDOM % 3)).$((RANDOM % 1000))"; cut=$(date +%s.%N)
   case $how in
     monitor) kill_monitor "$from" ;;
+    freeze) freeze_monitor "$from" ;;
+    split) split "$from" ;;
     one) down "$from" ;;
     all) down "${!NODES[@]}" ;;
     both) down "$from"; for _ in $(seq 100); do [ "$(on "$MACHINE_memory")" != "$from" ] && break; sleep 0.1; done; down "$(on "$MACHINE_memory")" ;;
