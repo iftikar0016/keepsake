@@ -242,12 +242,12 @@ pub struct Proposer {
     named: BTreeMap<u64, String>,
 }
 
-/// How many changes other than a switch the leader has agreed at once: a
-/// switch waits behind no more than these.
+/// How many changes other than a switch or a takeover the leader has agreed at
+/// once: those wait behind no more than these.
 const AT_ONCE: usize = 4;
 
-/// The leader's way in for changes: a moving machine's switch goes straight
-/// in, every other change waits until fewer than [`AT_ONCE`] are on their
+/// The leader's way in for changes: a moving machine's switch and a protected
+/// one's takeover go straight in, every other change waits until fewer than [`AT_ONCE`] are on their
 /// way, in the order they came.
 pub(crate) struct Lane(tokio::sync::Semaphore);
 
@@ -260,7 +260,12 @@ impl Default for Lane {
 impl Lane {
     /// Waits for `change`'s turn; it lasts until what is returned is dropped.
     pub(crate) async fn enter(&self, change: &Change) -> Option<tokio::sync::SemaphorePermit<'_>> {
-        if matches!(change.change, Some(crate::proto::change::Change::Switch(_))) {
+        if matches!(
+            change.change,
+            Some(
+                crate::proto::change::Change::Switch(_) | crate::proto::change::Change::TakeOver(_)
+            )
+        ) {
             return None;
         }
         self.0.acquire().await.ok()
@@ -937,6 +942,8 @@ fn report_kind(change: &Change) -> Option<&'static str> {
         Some(Reported::Reached(_)) => "Reached",
         Some(Reported::Lost(_)) => "Lost",
         Some(Reported::Found(_)) => "Found",
+        Some(Reported::Protected(_)) => "Protected",
+        Some(Reported::Unprotected(_)) => "Unprotected",
     })
 }
 

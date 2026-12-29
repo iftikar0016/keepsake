@@ -242,6 +242,17 @@ pub fn fourteenth_number(rules: u32) -> bool {
     rules >= FOURTEENTH
 }
 
+/// The number of the fifteenth rules: a machine can be protected
+/// (`apply::protect`), which keeps where its volumes end, refuses what would
+/// write to them, and lets one of its keepers take it over. The raise to them
+/// changes nothing.
+pub const FIFTEENTH: u32 = 15;
+
+/// Whether `state` applies changes by the fifteenth rules or newer.
+pub fn fifteenth(state: &crate::state::State) -> bool {
+    crate::rules_of(state) >= FIFTEENTH
+}
+
 /// Whether a node whose build said `applies` can apply `rules`: one that
 /// said nothing cannot.
 pub fn can(applies: Option<Applies>, rules: u32) -> bool {

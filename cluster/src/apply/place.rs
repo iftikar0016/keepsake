@@ -1095,6 +1095,26 @@ pub fn pick(
     })
 }
 
+/// The first `count` workers but `not` that can take a machine of `need`, those
+/// with the most room first, as [`pick`] would pick them.
+pub fn others(state: &State, need: &Need, not: &str, count: usize) -> Vec<String> {
+    let taking = state
+        .table::<Members>()
+        .by_in_order::<MemberTakingMachines>(true..=true);
+    let mut roomy: Vec<(&str, Room)> = state
+        .in_taken_order::<Members>(taking)
+        .into_iter()
+        .filter_map(|member| Some((member_name(member)?, room(state, member, need)?)))
+        .filter(|(name, _)| *name != not)
+        .collect();
+    roomy.sort_by(|(_, one), (_, other)| before(*one, *other));
+    roomy
+        .into_iter()
+        .take(count)
+        .map(|(name, _)| String::from(name))
+        .collect()
+}
+
 /// Whether only its endpoint keeps `worker` from taking a machine of
 /// `need`: it would take one that needs no fabric.
 fn only_the_fabric(state: &State, worker: &str, need: &Need) -> bool {

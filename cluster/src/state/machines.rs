@@ -134,6 +134,12 @@ crate::index!(
     }
 );
 crate::index!(
+    /// The machines that run and are to be protected, and have no keepers yet.
+    pub MachineWithoutKeepers on Machines: () = |machine: &proto::Placed| {
+        crate::apply::lacks_keepers(machine).then_some(())
+    }
+);
+crate::index!(
     /// The stopped machines wanted running, by the point they carry on from.
     pub MachineStartingFrom on Machines: String = |machine: &proto::Placed| {
         (machine.phase() == Phase::Stopped && machine.wanted() == Phase::Running)
@@ -181,6 +187,7 @@ crate::indexes!(pub MachineIndexes for Machines {
     MachineUnsettled,
     MachineHibernatedToStop,
     MachineStranded,
+    MachineWithoutKeepers,
     MachineStartingFrom,
     MachineNetwork,
     MachineSecret,
