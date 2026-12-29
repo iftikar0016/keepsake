@@ -165,6 +165,18 @@ fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// One disk of a protected machine that ended, with the sectors written since
+/// it was protected: `data` has them at their places, and `map` a bit for
+/// each it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settles {
+    pub machine: String,
+    pub volume: String,
+    pub block: String,
+    pub data: PathBuf,
+    pub map: PathBuf,
+}
+
 pub trait Processes: Send + Sync + 'static {
     fn spawn(&self, socket: &Path) -> anyhow::Result<()>;
 
@@ -197,6 +209,10 @@ pub trait Processes: Send + Sync + 'static {
         self.end(socket, within)
     }
 
+    /// Writes what a keeper has of a protected machine's disk into its
+    /// volume, through the storage server; the machine has ended.
+    fn settle(&self, settles: &Settles) -> impl Future<Output = anyhow::Result<()>> + Send;
+
     fn make_tap(&self, tap: &str) -> anyhow::Result<()>;
 
     fn remove_tap(&self, tap: &str);
@@ -220,6 +236,33 @@ pub struct Program {
 }
 
 impl Processes for Program {
+    async fn settle(&self, settles: &Settles) -> anyhow::Result<()> {
+        let settled = tokio::process::Command::new(&self.program)
+            .arg("settle")
+            .arg("--storage")
+            .arg(&self.blocks)
+            .args(["--machine", &settles.machine])
+            .args(["--volume", &settles.volume])
+            .args(["--block", &settles.block])
+            .arg("--data")
+            .arg(&settles.data)
+            .arg("--map")
+            .arg(&settles.map)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .with_context(|| format!("{} does not start", self.program.display()))?;
+        if !settled.status.success() {
+            anyhow::bail!(
+                "{}: {}",
+                settled.status,
+                String::from_utf8_lossy(&settled.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
     fn assets(&self) -> PathBuf {
         self.assets
             .clone()

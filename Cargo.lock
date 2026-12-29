@@ -6295,6 +6295,7 @@ dependencies = [
  "virtax-host-module",
  "virtax-images",
  "virtax-init-proto",
+ "virtax-keeper",
  "virtax-machine",
  "virtax-network",
  "virtax-program",

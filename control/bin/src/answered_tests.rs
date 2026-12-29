@@ -28,6 +28,23 @@ fn answered_arm64() -> Option<Needs> {
 }
 
 #[test]
+fn a_protected_machine_is_answered_with_its_keepers_and_not_with_where_its_volumes_end() {
+    let kept = virtax_cluster::proto::Protected {
+        keepers: vec![String::from("worker-0")],
+        term: 3,
+        ..Default::default()
+    };
+    let placed = Placed {
+        protected: Some(virtax_cluster::proto::Protected {
+            volumes: vec![Default::default()],
+            ..kept.clone()
+        }),
+        ..Placed::default()
+    };
+    assert_eq!(placed.answered().protected, Some(kept));
+}
+
+#[test]
 fn a_machine_that_says_what_it_needs_is_answered_as_it_says() {
     let placed = Placed {
         needs: needs(Architecture::Arm64),

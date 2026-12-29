@@ -1,7 +1,7 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
 /// The rules this build can apply changes by, oldest to newest.
-pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 14 };
+pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 15 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
@@ -276,8 +276,14 @@ impl Cluster {
     ) -> Result<Self, Unstarted> {
         let proof = NodeProof::new(Some(&common.node_key))?;
         let network = raft::Network::new(proof.clone());
-        let (raft, shared) =
-            raft::start_applying(node.name(), keep, network.clone(), applies).await?;
+        let (raft, shared) = raft::start_applying(
+            node.name(),
+            keep,
+            network.clone(),
+            applies,
+            common.elect_after(),
+        )
+        .await?;
         if let Node::Control(_) = node
             && let Some(why) = shared.held()
         {

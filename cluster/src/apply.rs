@@ -216,6 +216,10 @@ failures! {
     proto::KeyTooLong => "virtax.cluster.KeyTooLong", Invalid, "the change makes something whose key is longer than a node can keep";
     proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has a volume reports what is written to it";
     proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
+    proto::NotTakenOver => "virtax.cluster.NotTakenOver", Conflict, "the machine cannot be taken over as the cluster is";
+    proto::MachineProtected => "virtax.cluster.MachineProtected", Conflict, "the machine is protected: unprotect it first";
+    proto::NotProtected => "virtax.cluster.NotProtected", Conflict, "the machine is not to be protected";
+    proto::TooFewKeepers => "virtax.cluster.TooFewKeepers", Exhausted, "a protected machine needs two other workers that can take it";
     proto::RunsThere => "virtax.cluster.RunsThere", Conflict, "the worker the machine moved to runs it";
     proto::NotArriving => "virtax.cluster.NotArriving", Conflict, "the machine is not between two workers";
     proto::CannotFollow => "virtax.cluster.CannotFollow", Conflict, "the node's build cannot apply the rules the cluster has agreed to";
@@ -620,10 +624,11 @@ type Pass = fn(&mut State);
 
 /// What follows every change that is applied, in order, each pass by its
 /// name.
-const SETTLE: [(&str, Pass); 10] = [
+const SETTLE: [(&str, Pass); 11] = [
     ("hosts", |state| public::settle_hosts(state)),
     ("copies", |state| settle_copies(state)),
     ("unplaced", |state| settle_unplaced(state)),
+    ("keepers", |state| protect::choose_keepers(state)),
     ("points", |state| fail_points(state)),
     ("unstartable", |state| stop_unstartable(state)),
     ("stranded", |state| tell_stranded(state)),
@@ -819,6 +824,14 @@ fn applied(state: &mut State, change: Change) -> Applied {
             true => pin::pinned_said(state, said),
             false => Err(unknown_below_ninth()),
         },
+        Change::ProtectMachine(_) | Change::UnprotectMachine(_) | Change::TakeOver(_)
+            if !crate::rules::fifteenth(state) =>
+        {
+            Err(malformed("the change is empty"))
+        }
+        Change::ProtectMachine(change) => protect::protect(state, &change),
+        Change::UnprotectMachine(change) => protect::unprotect(state, &change),
+        Change::TakeOver(change) => protect::take_over(state, &change),
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -947,6 +960,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
             answer
         }
         Change::PauseMachine(change) => {
+            protect::refused(state, &change.machine)?;
             settled(state, &change.machine)?;
             want(state, &change.machine, &[Phase::Running], Phase::Paused)
         }
@@ -955,6 +969,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
             want(state, &change.machine, &[Phase::Paused], Phase::Running)
         }
         Change::HibernateMachine(change) => settled(state, &change.machine).and_then(|()| {
+            protect::refused(state, &change.machine)?;
             let answer = want(
                 state,
                 &change.machine,
@@ -2101,8 +2116,9 @@ pub fn copy_refused(state: &State, disk: &str) -> Option<Refusal> {
 }
 
 fn copy_refused_in_any_words(state: &State, disk: &str) -> Option<Refusal> {
-    in_doubt(state, [disk])
-        .map(Refusal::from)
+    protect::disk_refused(state, disk)
+        .err()
+        .or_else(|| in_doubt(state, [disk]).map(Refusal::from))
         .or_else(|| not_let_go(state, disk).map(Refusal::from))
         .or_else(|| {
             not_whole(state, disk).map(|not_whole| {
@@ -2134,6 +2150,9 @@ pub fn capture_refused(state: &State, machine: &str) -> Option<Refusal> {
 }
 
 fn capture_refused_in_any_words(state: &State, machine: &str) -> Option<Refusal> {
+    if let Err(refusal) = protect::refused(state, machine) {
+        return Some(refusal);
+    }
     let machine = machine_of(state, machine)?;
     let disks: Vec<&str> = blocks(machine.shape.as_ref())
         .map(|block| block.disk.as_str())
@@ -2911,6 +2930,7 @@ fn grow_disk(state: &mut State, change: proto::GrowDisk) -> Applied {
     if disk.frozen {
         return Err(model::DiskFrozen { disk: change.disk }.into());
     }
+    protect::disk_refused(state, &change.disk)?;
     lost::refused(state, [change.disk.as_str()])?;
     let answer = changed_disk(state, &change.disk, |disk| {
         disk.size = change.size;
@@ -4281,6 +4301,15 @@ fn running(machine: &proto::Placed) -> Result<(), Refusal> {
 
 fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
     let machine = machine_at(state, &change.machine)?;
+    if let Err(refusal) = protect::refused(state, &change.machine) {
+        if change.draining.is_empty() {
+            return Err(refusal);
+        }
+        return change_machine(state, &change.machine, |machine| {
+            machine.waiting = Some(format!("{DRAIN_STAYS}{}", refusal.reason));
+            Answer::of(&*machine)
+        });
+    }
     if !change.to.is_empty() && machine.moving.as_deref() == Some(change.to.as_str()) {
         return Ok(Answer::of(machine));
     }
@@ -4557,6 +4586,7 @@ fn woken(state: &State, machine: &proto::Placed) -> bool {
 
 fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {
     machine_at(state, &change.machine)?;
+    protect::refused(state, &change.machine)?;
     settled(state, &change.machine)?;
     let machine = machine_at(state, &change.machine)?;
     not_arriving(machine, crate::rules::ninth(state))?;
@@ -4613,6 +4643,7 @@ fn pluggable(machine: &proto::Placed, ninth: bool) -> Result<(), Refusal> {
 }
 
 fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
+    protect::refused(state, &change.machine)?;
     let machine = machine_at(state, &change.machine)?;
     pluggable(machine, crate::rules::ninth(state))?;
     let device = change.device.unwrap_or_default();
@@ -4750,6 +4781,7 @@ fn open_on(machine: &proto::Placed) -> Option<String> {
 }
 
 fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
+    protect::refused(state, &change.machine)?;
     let ninth = crate::rules::ninth(state);
     let eleventh = crate::rules::eleventh(state);
     if let Ok(machine) = machine_at(state, &change.machine) {
@@ -5749,8 +5781,16 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Found(found)) if crate::rules::twelfth(state) => {
             self::lost::found(state, &found, &by)
         }
+        Some(Reported::Protected(kept)) if crate::rules::fifteenth(state) => {
+            protect::said(state, kept)
+        }
+        Some(Reported::Unprotected(machine)) if crate::rules::fifteenth(state) => {
+            protect::ended(state, &machine)
+        }
         Some(
             Reported::HoldsNothing(_)
+            | Reported::Protected(_)
+            | Reported::Unprotected(_)
             | Reported::Reached(_)
             | Reported::Lost(_)
             | Reported::Found(_),
@@ -6594,6 +6634,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
             }
             if to == Phase::Stopped {
                 machine.gently = None;
+                protect::stopped(machine);
             }
             if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
                 machine.on = Some(transition.on.clone());
@@ -6729,6 +6770,8 @@ mod room;
 /// The size of the pieces the cluster hands a pool volume out in, one to a worker at a time.
 pub use room::PIECE as POOL_PIECE;
 pub use room::no_piece;
+mod protect;
+pub(crate) use protect::lacks_keepers;
 #[cfg(test)]
 mod room_tests;
 mod switch;

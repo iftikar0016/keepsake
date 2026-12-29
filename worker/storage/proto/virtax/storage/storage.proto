@@ -572,6 +572,11 @@ message OrderDrop {
 // was let go.
 message OrderRelease {
   string volume = 1;
+  // The volume goes on being read here: a protected machine's, whose writes
+  // go elsewhere. Its live layer stands still from where it was let go, and a
+  // write that comes all the same waits for a Resume. Without it, a volume a
+  // vmm still has open is not let go.
+  bool still_read = 2;
 }
 
 message OrderForget {

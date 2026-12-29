@@ -37,6 +37,7 @@ opentelemetry.workspace = true
 tower.workspace = true
 tracing-opentelemetry.workspace = true
 virtax-program = { workspace = true, features = ["otel"] }
+virtax-keeper.workspace = true
 virtax-storage.workspace = true
 virtax-vmm.workspace = true
 

@@ -475,6 +475,22 @@ pub trait Cluster: Send + Sync + 'static {
         async { None }
     }
 
+    /// Proposes that this worker goes on with a protected machine that its
+    /// keeper claimed ([`crate::state::TakeOver`]), and answers with the
+    /// cluster's outcome: the outer error when it was not decided, and may be
+    /// asked again.
+    fn take_over(
+        &self,
+        over: crate::state::TakeOver,
+    ) -> impl Future<Output = Result<Result<(), String>, String>> + Send {
+        async move {
+            Err(format!(
+                "machine {} cannot be taken over here",
+                over.machine
+            ))
+        }
+    }
+
     /// Proposes that `machine`, on its way to another worker, is on this
     /// worker again (BringBack), and answers with the cluster's outcome.
     fn bring_back(
@@ -795,6 +811,8 @@ impl Local {
             | Change::Moved { machine, .. }
             | Change::Stayed { machine, .. }
             | Change::Waiting { machine, .. }
+            | Change::Protected { machine, .. }
+            | Change::Unprotected { machine }
             | Change::Reached { machine, .. } => machine,
             _ => return None,
         };
@@ -824,6 +842,11 @@ impl Cluster for Local {
     #[cfg(test)]
     async fn pool_room(&self) -> Option<(u64, u64)> {
         *self.pool_room.lock().expect("the room is not poisoned")
+    }
+
+    #[cfg(test)]
+    fn worker_at(&self, _: &NodeName) -> Option<std::net::Ipv4Addr> {
+        Some(std::net::Ipv4Addr::LOCALHOST)
     }
 
     #[cfg(test)]
@@ -1024,6 +1047,12 @@ impl Cluster for Local {
                 "cannot keep the state: {error:#}"
             ))),
         }
+    }
+
+    async fn take_over(&self, over: crate::state::TakeOver) -> Result<Result<(), String>, String> {
+        self.change(|state| state.take_over(&over))
+            .map(|taken| taken.map_err(|refused| refused.to_string()))
+            .map_err(|error| format!("cannot keep the state: {error:#}"))
     }
 
     async fn lend(&self, layer: &AnyLayer, count: u32, returns: u32) -> Vec<Placed> {

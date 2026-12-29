@@ -232,6 +232,7 @@ fn hand(shared: &Arc<Shared<Local, FakeProcesses>>) -> Hand<Local, FakeProcesses
         fresh: 0,
         why_ended: None,
         faulted: false,
+        gone: false,
         ended: None,
         forget_again: None,
     }
@@ -330,6 +331,7 @@ async fn giving_up_a_machine_returns_once_its_layers_are_given_up() {
             left: Vec::new(),
             served: Default::default(),
             let_go: Vec::new(),
+            kept: None,
         },
     );
     memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(300));
@@ -425,6 +427,7 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
                 id.clone(),
                 Machine {
                     interrupt_controller: crate::state::InterruptController::GicV3,
+                    protected: None,
                     most: None,
                     shape: Shape {
                         cpus: 1,

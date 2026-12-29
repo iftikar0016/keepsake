@@ -392,6 +392,7 @@ mod tests {
     fn machine(on: &str, arriving: Option<&str>) -> crate::state::Machine {
         crate::state::Machine {
             interrupt_controller: crate::state::InterruptController::GicV3,
+            protected: None,
             most: None,
             shape: crate::state::Shape {
                 cpus: 1,

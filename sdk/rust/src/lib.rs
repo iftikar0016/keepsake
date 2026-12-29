@@ -73,12 +73,13 @@ pub use license::{Feature, License, LicenseSeen, Licensed, Licenses, Rejection, 
 pub use machine::{
     Action, Architecture, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment,
     Has, Inside, InterruptController, Kind, Lacking, Machine, Most, Needs, Net, Phase, Ports,
-    Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size, UsesService, Wanted, WhenItEnds,
+    Protected, Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size, UsesService, Wanted,
+    WhenItEnds,
 };
 pub use machines::{
     AddBlock, AddNet, Back, Capture, CreateEfi, CreateFromPoint, CreateOci, Lifecycle,
-    ListMachines, MachineHandle, Machines, Move, RemoveDisks, RemoveMachine, Removed, Resize, Stop,
-    UpdateMachine,
+    ListMachines, MachineHandle, Machines, Move, Protect, RemoveDisks, RemoveMachine, Removed,
+    Resize, Stop, Unprotect, UpdateMachine,
 };
 pub use moving::{MoveProgress, MoveStep};
 pub use network::{

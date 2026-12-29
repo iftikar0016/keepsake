@@ -77,6 +77,9 @@ pub enum Order {
     },
     /// Lets a volume go as it is, for a moving machine's switch.
     Release(VolumeName),
+    /// Lets a volume go as it is and goes on reading it: a protected
+    /// machine's, to which nothing is written until it is resumed.
+    Hold(VolumeName),
     /// Takes a released volume back, as its switch did not happen.
     Resume(VolumeName),
     /// Gives up a released volume another worker has now.
@@ -207,7 +210,14 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 volume: volume.0,
                 removed,
             }),
-            Order::Release(volume) => O::Release(wire::OrderRelease { volume: volume.0 }),
+            Order::Release(volume) => O::Release(wire::OrderRelease {
+                volume: volume.0,
+                still_read: false,
+            }),
+            Order::Hold(volume) => O::Release(wire::OrderRelease {
+                volume: volume.0,
+                still_read: true,
+            }),
             Order::Resume(volume) => O::Resume(wire::OrderResume { volume: volume.0 }),
             Order::GiveUp(volume) => O::GiveUp(wire::OrderGiveUp { volume: volume.0 }),
             Order::LetGo { volume, layers } => O::LetGo(wire::OrderLetGo {
@@ -331,6 +341,7 @@ impl TryFrom<wire::Ordered> for Order {
                 volume: drop.volume.into(),
                 removed: drop.removed,
             },
+            O::Release(release) if release.still_read => Order::Hold(release.volume.into()),
             O::Release(release) => Order::Release(release.volume.into()),
             O::Resume(resume) => Order::Resume(resume.volume.into()),
             O::GiveUp(give_up) => Order::GiveUp(give_up.volume.into()),
@@ -723,6 +734,7 @@ impl Order {
             | Order::Fetch { .. }
             | Order::Drop { .. }
             | Order::Release(_)
+            | Order::Hold(_)
             | Order::Resume(_)
             | Order::GiveUp(_)
             | Order::LetGo { .. }
@@ -753,6 +765,7 @@ impl Order {
             | Order::Fetch { .. }
             | Order::Drop { .. }
             | Order::Release(_)
+            | Order::Hold(_)
             | Order::Resume(_)
             | Order::GiveUp(_)
             | Order::LetGo { .. }
@@ -1373,6 +1386,9 @@ impl Link {
             Order::Resume(volume) => self.heard.change(|heard| {
                 heard.resumed.remove(volume);
             }),
+            Order::Hold(volume) => self.heard.change(|heard| {
+                heard.released.remove(volume);
+            }),
             Order::Unfollow(volume) => self.heard.change(|heard| {
                 heard.followed.remove(volume);
             }),
@@ -1940,7 +1956,7 @@ async fn hear<C: Cluster>(
                         "told released"
                     );
                     heard.answered(
-                        |order| matches!(order, Order::Release(volume) if volume.0 == released.volume),
+                        |order| matches!(order, Order::Release(volume) | Order::Hold(volume) if volume.0 == released.volume),
                     );
                     heard.change(|heard| {
                         let volume = VolumeName::from(released.volume.clone());

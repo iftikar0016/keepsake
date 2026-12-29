@@ -1,0 +1,931 @@
+//! A protected machine: its monitor saves it again and again to three keepers, one on each of three workers. This worker
+//! begins and ends that, goes on with a machine from its newest save where any other would be booted, takes over one whose
+//! server fell silent, and puts what was kept of a stopped one into its volumes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow, bail};
+use virtax_keeper::wire::{Answer, Ask, At, Begin, Keeper};
+use virtax_vmm as vmm;
+
+use super::redirect::Toward;
+use super::{Hand, LEFT_BEHIND, Shared, durable, fresh, lock, refused, unless_stopped};
+use crate::cluster::Cluster;
+use crate::link::Order;
+use crate::names::*;
+use crate::state::{Change, LiveLeft, Machine, Phase, Protected, State, TakeOver};
+use crate::vmm::{Processes, Settles};
+use crate::waiting;
+
+/// The longest the storage server takes to push what a volume still has of its own, before the volume stands still.
+const HOLDING: Duration = Duration::from_secs(30);
+/// How often it is looked whether a protected machine's vmm is still there.
+const LISTENED: Duration = Duration::from_millis(50);
+/// How often the keeper is asked whether it has a machine it is to keep no more.
+const SWEPT_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// How soon a machine that waits for its keepers is looked at again.
+const AGAIN: Duration = Duration::from_millis(300);
+/// The longest a takeover waits for a cluster without a leader.
+const TAKING_OVER: Duration = Duration::from_secs(60);
+/// How often the other two keepers' workers are told of a machine's open connections. Those opened since are lost when its
+/// server dies.
+const FLOWS_EVERY: Duration = Duration::from_millis(100);
+/// They are told again after this long though nothing changed: one that started again since has none of them.
+const FLOWS_AGAIN: Duration = Duration::from_secs(5);
+
+/// How a new run of a machine begins.
+pub(super) enum Begins {
+    /// From its volumes, as any machine.
+    Booted,
+    /// From its newest save.
+    From(Box<GoesOn>),
+    /// Not now: its keepers cannot say yet which save is the newest. It says so.
+    Waits,
+}
+
+/// What a keeper answered a claim with, for a machine that goes on.
+pub(super) struct GoesOn {
+    term: u64,
+    at: At,
+    dir: PathBuf,
+    token: String,
+    keepers: Vec<Keeper>,
+}
+
+fn to_the_vmm(keepers: &[Keeper]) -> Vec<vmm::Keeper> {
+    keepers
+        .iter()
+        .map(|keeper| vmm::Keeper {
+            name: keeper.name.clone(),
+            at: keeper.at.clone(),
+        })
+        .collect()
+}
+
+fn volumes_of(wanted: &Machine) -> Vec<VolumeName> {
+    wanted
+        .disks
+        .iter()
+        .map(|disk| disk.volume.clone())
+        .collect()
+}
+
+/// Whether another worker went on with machine `id`, so that whatever `node` still has of it is nobody's.
+pub(super) fn superseded(state: &State, id: &MachineId, node: &NodeName) -> bool {
+    state.machines.get(id).is_some_and(|machine| {
+        machine.protected.as_ref().is_some_and(|kept| kept.term > 0)
+            && machine.on.as_ref().is_some_and(|on| on != node)
+    })
+}
+
+impl<C: Cluster, P: Processes> Shared<C, P> {
+    async fn keeper(&self, ask: &Ask) -> anyhow::Result<Answer> {
+        let at = self
+            .keeper
+            .as_ref()
+            .context("this worker was started without a keeper")?;
+        crate::keeper::ask(at, ask).await
+    }
+
+    /// What is written down here of machine `id` being kept: none when it is not; whether the cluster was told of it, so
+    /// that only its newest save will do.
+    fn kept_here(&self, id: &MachineId) -> Option<bool> {
+        lock(&self.held).0.get(id).and_then(|held| held.kept)
+    }
+
+    pub(super) fn is_kept_here(&self, id: &MachineId) -> bool {
+        self.kept_here(id).is_some()
+    }
+
+    fn keep_kept(&self, id: &MachineId, kept: Option<bool>) {
+        if self.kept_here(id) == kept {
+            return;
+        }
+        lock(&self.held).0.entry(id.clone()).or_default().kept = kept;
+        self.keep_held(durable::Keeping::Synced);
+    }
+
+    fn scratch(&self, id: &MachineId) -> PathBuf {
+        self.parts.paths.held.with_file_name("kept").join(&id.0)
+    }
+
+    /// A directory with nothing in it for what the machine's disks are told to write.
+    fn fresh_scratch(&self, id: &MachineId) -> anyhow::Result<String> {
+        let scratch = self.scratch(id);
+        self.forget_scratch(id);
+        std::fs::create_dir_all(&scratch)
+            .with_context(|| format!("{} cannot be made", scratch.display()))?;
+        Ok(scratch.display().to_string())
+    }
+
+    fn forget_scratch(&self, id: &MachineId) {
+        let scratch = self.scratch(id);
+        if let Err(error) = std::fs::remove_dir_all(&scratch)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%id, at = %scratch.display(), "what a kept machine's disks were told to write stays: {error}");
+        }
+    }
+
+    /// The machine is kept no more: its keeper forgets it, once another one did too. Alone it says no, and is asked again:
+    /// what only one forgot, the other two could still go on from.
+    async fn forget_kept(self: &Arc<Self>, id: &MachineId) -> anyhow::Result<()> {
+        if !self.is_kept_here(id) {
+            return Ok(());
+        }
+        let machine = id.0.clone();
+        match self.keeper(&Ask::Drop { machine }).await? {
+            Answer::Dropped => {}
+            other => {
+                self.look_again(id, AGAIN);
+                bail!(
+                    "two of its three keepers are to forget what they kept of it, and do not yet: {other:?}"
+                )
+            }
+        }
+        self.keep_kept(id, None);
+        self.forget_scratch(id);
+        Ok(())
+    }
+
+    /// Whether this worker's keeper has machine `id` whole. One it never had whole was never protected.
+    async fn has_whole(&self, id: &MachineId) -> anyhow::Result<bool> {
+        match self.keeper(&Ask::State).await? {
+            Answer::State { machines } => Ok(machines
+                .iter()
+                .any(|kept| kept.machine == id.0 && kept.whole)),
+            other => bail!("its keeper does not say what it has: {other:?}"),
+        }
+    }
+
+    /// Looks at machine `id` again after `wait`, though nothing of it changed.
+    fn look_again(self: &Arc<Self>, id: &MachineId, wait: Duration) {
+        let (shared, id) = (Arc::clone(self), id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            shared.look_at_once(&id);
+        });
+    }
+
+    fn look_at_once(&self, id: &MachineId) {
+        lock(&self.try_now).insert(id.clone());
+        lock(&self.look_now).insert(id.clone());
+        let _ = self.wake.send(());
+    }
+
+    /// Has the machine looked at the moment its vmm ends: waiting for the next look would take longer than the other two
+    /// keepers wait before one of them claims it.
+    fn watch_vmm(self: &Arc<Self>, id: &MachineId, socket: &std::path::Path) {
+        if !lock(&self.watched).insert(socket.to_owned()) {
+            return;
+        }
+        let (shared, id, socket) = (Arc::clone(self), id.clone(), socket.to_owned());
+        tokio::spawn(async move {
+            // Asked anew each time: a connection kept open would hold up a vmm that ends in order.
+            while crate::vmm::listened(&socket) {
+                tokio::time::sleep(LISTENED).await;
+            }
+            lock(&shared.watched).remove(&socket);
+            shared.look_at_once(&id);
+        });
+    }
+
+    /// Before anything of what was kept is written to the machine's volumes: the cluster is to know that they no longer end
+    /// where it was told, so that nobody opens them from there (rule 6). Refused, another worker has the machine.
+    async fn stands_still_no_more(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+        if wanted.protected.is_none() {
+            return Ok(());
+        }
+        self.parts
+            .cluster
+            .decide(Change::Protected {
+                machine: id.clone(),
+                term: 0,
+                volumes: Vec::new(),
+            })
+            .await
+            .map_err(|why| anyhow!("the cluster does not let its volumes be written: {why}"))
+    }
+
+    /// Lets the volumes of a kept machine take writes again.
+    async fn resume_kept(&self, wanted: &Machine) -> anyhow::Result<()> {
+        let still: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
+            volumes_of(wanted)
+                .into_iter()
+                .filter(|volume| heard.held.contains(volume) || heard.released.contains_key(volume))
+                .collect()
+        });
+        match still.is_empty() {
+            true => Ok(()),
+            false => self.resume_disks(&still).await,
+        }
+    }
+
+    /// The end of being kept, of a machine that ended: everything kept is written to its volumes, then its keepers forget
+    /// it, and only then may its disks be let go to others. Cut off anywhere, it is done again from its beginning. Writing
+    /// the same twice changes nothing, and once the keepers forgot the machine nothing is ever written again.
+    pub(super) async fn write_back_kept(
+        self: &Arc<Self>,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
+        let promised = match (self.kept_here(id), &wanted.protected) {
+            (Some(told), kept) => told || kept.as_ref().is_some_and(|kept| kept.term > 0),
+            (None, Some(kept)) if kept.term > 0 => true,
+            (None, _) => return Ok(()),
+        };
+        self.stands_still_no_more(id, wanted).await?;
+        let claim = Ask::Claim {
+            machine: id.0.clone(),
+            begin: None,
+        };
+        let dir = match self.keeper(&claim).await? {
+            Answer::Claimed { dir, at, .. } if at.save > 0 => PathBuf::from(dir),
+            // It is all in its volumes already.
+            Answer::Dropped => {
+                self.resume_kept(wanted).await?;
+                return self.forget_kept(id).await;
+            }
+            _ if !promised && !self.has_whole(id).await? => {
+                tracing::warn!(%id, "the machine ended before its keepers had it whole: what it wrote since it began to be saved is lost, as at a power cut");
+                self.resume_kept(wanted).await?;
+                return self.forget_kept(id).await;
+            }
+            Answer::No { why } => {
+                self.look_again(id, AGAIN);
+                bail!("its last writes are with its keepers, and cannot be had yet: {why}")
+            }
+            other => bail!("its last writes are with its keepers, and cannot be had: {other:?}"),
+        };
+        self.warm(id, &wanted.disks).await?;
+        self.resume_kept(wanted).await?;
+        let started = Instant::now();
+        for (at, disk) in wanted.disks.iter().enumerate() {
+            self.parts
+                .processes
+                .settle(&Settles {
+                    machine: id.0.clone(),
+                    volume: disk.volume.0.clone(),
+                    block: disk.name.0.clone(),
+                    data: dir.join(format!("disk-{at}")),
+                    map: dir.join(format!("disk-{at}.map")),
+                })
+                .await
+                .with_context(|| {
+                    format!("what was kept of disk {} is not written to it", disk.volume)
+                })?;
+        }
+        tracing::info!(%id, disks = wanted.disks.len(), took_ms = started.elapsed().as_millis(), "what was kept of the machine's disks is written to them");
+        self.forget_kept(id).await.context(
+            "its disks have everything, and are let go once its keepers forgot what they kept",
+        )
+    }
+
+    /// Goes on with a machine whose server fell silent, once the cluster agrees.
+    pub(super) fn gone(self: &Arc<Self>, answer: Answer) {
+        let Answer::Gone {
+            machine,
+            was,
+            term,
+            at,
+        } = answer
+        else {
+            tracing::warn!(?answer, "the keeper tells of something else than a claim");
+            return;
+        };
+        let id = MachineId::from(machine.as_str());
+        let from = NodeName::from(was.as_str());
+        tracing::warn!(%id, %from, term, ?at, "the machine's server fell silent, and this worker's keeper claimed the machine");
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let node = shared.node();
+            let over = TakeOver {
+                machine: id.clone(),
+                from,
+                to: node.clone(),
+                term,
+            };
+            let since = Instant::now();
+            while since.elapsed() < TAKING_OVER {
+                if shared
+                    .parts
+                    .cluster
+                    .placed_where(&id)
+                    .is_some_and(|(on, _)| on.as_ref() == Some(&node))
+                {
+                    shared.look_at_once(&id);
+                    return;
+                }
+                match shared.parts.cluster.take_over(over.clone()).await {
+                    Ok(Ok(())) => {
+                        tracing::warn!(%id, term, agreed_ms = since.elapsed().as_millis(), "the machine goes on here");
+                        shared.look_at_once(&id);
+                        return;
+                    }
+                    Ok(Err(why)) => {
+                        tracing::warn!(%id, term, "the machine does not go on here: {why}");
+                        return;
+                    }
+                    Err(why) => {
+                        tracing::info!(%id, term, "the takeover is not decided yet: {why}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            tracing::error!(%id, term, "the cluster decided nothing about the takeover: the machine does not go on here");
+        });
+    }
+
+    /// At a keeper of a machine that runs elsewhere, its volumes are read ahead, as a coming machine's are: a takeover then
+    /// opens them from what is here. And followed no more once it is not one.
+    pub(super) fn follow_kept(&self, state: &State) {
+        let node = self.node();
+        let ahead = |machine: &Machine| {
+            machine.on.as_ref().is_some_and(|on| *on != node)
+                && machine
+                    .protected
+                    .as_ref()
+                    .is_some_and(|kept| kept.term > 0 && kept.keepers.contains(&node))
+        };
+        let now: BTreeSet<MachineId> = state
+            .machines
+            .iter()
+            .filter(|(_, machine)| ahead(machine))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let before = std::mem::replace(&mut *lock(&self.followed_kept), now.clone());
+        for id in now.difference(&before) {
+            if let Some(machine) = state.machines.get(id) {
+                self.follow_disks(id, &volumes_of(machine));
+            }
+        }
+        for id in before.difference(&now) {
+            lock(&self.kept_flows).remove(id);
+            // Taken over here, its disks are opened from what was followed, which ends that by itself.
+            if state
+                .machines
+                .get(id)
+                .is_none_or(|machine| machine.on.as_ref() != Some(&node))
+            {
+                self.unfollow_coming(id);
+            }
+        }
+    }
+
+    /// Has this worker's keeper forget each machine it still has that the cluster does not have it keep: one removed while
+    /// this worker was away, say.
+    async fn sweep_keeper(&self) {
+        let Ok(Answer::State { machines }) = self.keeper(&Ask::State).await else {
+            return;
+        };
+        let node = self.node();
+        let stray = |state: &State| -> Vec<MachineId> {
+            machines
+                .iter()
+                .map(|kept| MachineId::from(kept.machine.as_str()))
+                .filter(|id| {
+                    !self.is_kept_here(id)
+                        && !state.machines.get(id).is_some_and(|machine| {
+                            machine
+                                .protected
+                                .as_ref()
+                                .is_some_and(|kept| kept.keepers.contains(&node))
+                        })
+                })
+                .collect()
+        };
+        // Judged by everything the cluster agreed before the keeper was asked, never by a view behind that: a machine is
+        // given its keepers first, and kept only then.
+        if stray(&self.parts.cluster.state()).is_empty() || !self.parts.cluster.seen_agreed().await
+        {
+            return;
+        }
+        for id in stray(&self.parts.cluster.state()) {
+            let machine = id.0.clone();
+            match self.keeper(&Ask::Drop { machine }).await {
+                Ok(_) => {
+                    tracing::info!(%id, "a machine that is kept here no more is forgotten by this worker's keeper")
+                }
+                Err(error) => {
+                    tracing::warn!(%id, "a machine that is kept here no more stays with the keeper: {error:#}")
+                }
+            }
+        }
+    }
+
+    /// Tells the other two keepers' workers of the open connections of each protected machine here, for as long as this
+    /// worker works: they are nowhere else, and without them what the machine sends on one is dropped after a takeover.
+    pub(super) async fn tell_flows(self: Arc<Self>) {
+        let mut told: BTreeMap<(MachineId, NodeName), (crate::proto::Connections, Instant)> =
+            BTreeMap::new();
+        loop {
+            tokio::time::sleep(FLOWS_EVERY).await;
+            let (state, node) = (self.parts.cluster.state(), self.node());
+            told.retain(|(id, _), _| state.machines.contains_key(id));
+            for (id, machine) in state.here(&node) {
+                let Some(kept) = machine.protected.as_ref().filter(|kept| kept.term > 0) else {
+                    continue;
+                };
+                let nets = self.nets_of(id, machine);
+                let Ok(Some(connections)) = self.connections_on(&nets) else {
+                    continue;
+                };
+                for to in kept.keepers.iter().filter(|to| **to != node) {
+                    let key = (id.clone(), to.clone());
+                    if told.get(&key).is_some_and(|(before, at)| {
+                        *before == connections && at.elapsed() < FLOWS_AGAIN
+                    }) {
+                        continue;
+                    }
+                    match self.tell_flows_to(id, &nets, to, connections.clone()).await {
+                        Ok(()) => {
+                            told.insert(key, (connections.clone(), Instant::now()));
+                        }
+                        Err(error) => {
+                            tracing::debug!(%id, %to, "the machine's connections are not told: {error:#}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn tell_flows_to(
+        &self,
+        id: &MachineId,
+        nets: &[(String, std::net::Ipv4Addr, virtax_network::Scope)],
+        to: &NodeName,
+        connections: crate::proto::Connections,
+    ) -> anyhow::Result<()> {
+        let mut peer = self
+            .parts
+            .cluster
+            .peer(to)
+            .with_context(|| format!("{to} is not known here"))?;
+        let telling = peer.carry(crate::proto::CarryRequest {
+            machine: id.0.clone(),
+            from: self.node().0,
+            connections: Some(connections),
+            left_behind_ms: u64::try_from(LEFT_BEHIND.as_millis()).unwrap_or(u64::MAX),
+            addresses: nets
+                .iter()
+                .map(|(_, address, _)| address.to_string())
+                .collect(),
+        });
+        tokio::time::timeout(Duration::from_secs(1), telling).await??;
+        Ok(())
+    }
+
+    /// Keeps the connections of a machine this worker's keeper keeps, as the worker it runs on tells them. Whether it is one.
+    pub(super) fn keeps_flows(&self, id: &MachineId, request: &crate::proto::CarryRequest) -> bool {
+        let state = self.parts.cluster.state();
+        let ours = state.machines.get(id).is_some_and(|machine| {
+            machine
+                .on
+                .as_ref()
+                .is_some_and(|on| on.0 == request.from && *on != self.node())
+                && machine
+                    .protected
+                    .as_ref()
+                    .is_some_and(|kept| kept.keepers.contains(&self.node()))
+        });
+        if ours {
+            lock(&self.kept_flows).insert(id.clone(), request.clone());
+        }
+        ours
+    }
+
+    /// Before the first processor of a machine taken over runs here: its open connections are known here, and what is sent
+    /// to it comes here. A connection answered before would be dropped as one nobody opened.
+    fn point_here(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+        let nets = self.nets_of(id, wanted);
+        let told = lock(&self.kept_flows).remove(id);
+        if let (Some(network), Some(told)) = (&self.parts.network, told) {
+            let addresses = super::redirect::carried_for(id, &told.from, &told.addresses, &nets);
+            network
+                .lock()
+                .expect("the network is not poisoned")
+                .carry_for(
+                    &addresses,
+                    &crate::peers::connections_of(&told.connections.unwrap_or_default()),
+                    Duration::from_millis(told.left_behind_ms),
+                )
+                .context("its open connections are not known here")?;
+        }
+        for (tap, address, scope) in nets {
+            self.point(id, scope, address, &Toward::Tap(tap))
+                .context("what is sent to it does not come here")?;
+        }
+        Ok(())
+    }
+}
+
+impl<C: Cluster, P: Processes> Hand<C, P> {
+    /// How the machine's vmm keeps it; none while it does not.
+    async fn kept_now(&mut self) -> anyhow::Result<Option<vmm::KeptNow>> {
+        let running = self.running.as_mut().context("it has no vmm here")?;
+        let holding = running
+            .orders
+            .holding(vmm::HoldingRequest::default())
+            .await
+            .map_err(refused("say whether it keeps the machine"))?
+            .into_inner()
+            .holding;
+        Ok(match holding {
+            Some(vmm::holding_answer::Holding::Busy(busy)) => busy.kept,
+            _ => None,
+        })
+    }
+
+    /// Makes a machine that runs here as protected as it is wanted.
+    pub(super) async fn keep_protected(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
+        let Some(kept) = &wanted.protected else {
+            return Ok(());
+        };
+        let now = self.kept_now().await?;
+        if kept.ending {
+            return self.unprotect(id, wanted, now.is_some()).await;
+        }
+        if kept.keepers.is_empty() {
+            return Ok(());
+        }
+        let term = match now {
+            // Being saved is not being protected: what is not confirmed can still be lost. It may take long, or have been
+            // begun before this worker was started again.
+            Some(now) if now.confirmed == 0 => {
+                self.shared.look_again(id, AGAIN);
+                return Ok(());
+            }
+            Some(now) => now.term,
+            None => self.begin(id, wanted, kept).await?,
+        };
+        if let Some(running) = &self.running {
+            self.shared.watch_vmm(id, &running.socket);
+        }
+        let volumes = self.stand_still(id, wanted, kept).await?;
+        if kept.term == term && kept.volumes == volumes {
+            return Ok(());
+        }
+        self.parts
+            .cluster
+            .decide(Change::Protected {
+                machine: id.clone(),
+                term,
+                volumes,
+            })
+            .await
+            .map_err(|why| anyhow!("the cluster does not take it as protected yet: {why}"))?;
+        self.shared.keep_kept(id, Some(true));
+        tracing::info!(%id, term, "the machine is protected");
+        Ok(())
+    }
+
+    /// Has the machine's vmm begin to save it. Answers the term, once two keepers have the first save.
+    async fn begin(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+        kept: &Protected,
+    ) -> anyhow::Result<u64> {
+        // The vmm writes to the volumes itself now, whatever the cluster was told before.
+        if kept.term > 0 {
+            self.shared.stands_still_no_more(id, wanted).await?;
+        }
+        let keepers =
+            kept.keepers
+                .iter()
+                .map(|name| {
+                    let at =
+                        self.parts.cluster.worker_at(name).with_context(|| {
+                            format!("where worker {name} is, is not known here")
+                        })?;
+                    Ok(Keeper {
+                        name: name.0.clone(),
+                        at: format!("{at}:{}", crate::keeper::PORT),
+                    })
+                })
+                .collect::<anyhow::Result<Vec<Keeper>>>()?;
+        let claim = Ask::Claim {
+            machine: id.0.clone(),
+            begin: Some(Begin {
+                token: fresh(&id.0),
+                keepers,
+            }),
+        };
+        let (term, token, keepers) = match self.shared.keeper(&claim).await? {
+            Answer::Claimed {
+                term,
+                token,
+                keepers,
+                ..
+            } => (term, token, keepers),
+            Answer::No { why } => bail!("its keeper does not begin with it: {why}"),
+            other => bail!("its keeper does not begin with it: {other:?}"),
+        };
+        let request = vmm::ProtectRequest {
+            kept: Some(vmm::Kept {
+                term,
+                on: self.node().0,
+                keepers: to_the_vmm(&keepers),
+                token,
+                scratch: self.shared.fresh_scratch(id)?,
+                goes_on: None,
+                pace: None,
+            }),
+        };
+        // Written down first: from here on the machine's volumes may lack what it wrote.
+        self.shared.keep_kept(id, Some(false));
+        let started = Instant::now();
+        let stopping = self.stopping.clone();
+        let running = self.running.as_mut().context("it has no vmm here")?;
+        let begun = unless_stopped(&stopping, async {
+            running
+                .orders
+                .protect(request)
+                .await
+                .map_err(refused("begin to save the machine"))
+        })
+        .await;
+        if let Err(error) = begun {
+            // Only a vmm that says it does not keep the machine writes to the volumes itself: then what the keepers have
+            // is old, and must never be gone on from.
+            if self.kept_now().await?.is_none() {
+                self.shared.forget_kept(id).await?;
+            }
+            return Err(error);
+        }
+        tracing::info!(%id, term, took_ms = started.elapsed().as_millis(), "the machine is saved to its keepers from now on");
+        Ok(term)
+    }
+
+    /// Has the machine's volumes stand still, all of them in the pool, and answers where each ends.
+    async fn stand_still(
+        &self,
+        id: &MachineId,
+        wanted: &Machine,
+        kept: &Protected,
+    ) -> anyhow::Result<Vec<(VolumeName, LiveLeft)>> {
+        self.warm_as(id, &wanted.disks, true).await?;
+        let volumes = volumes_of(wanted);
+        let known = |volume: &VolumeName| {
+            kept.volumes
+                .iter()
+                .find(|(known, _)| known == volume)
+                .map(|(_, left)| left.clone())
+        };
+        let heard = &self.parts.link.heard;
+        let ended =
+            |heard: &crate::link::Heard, volume: &VolumeName| match heard.released.get(volume) {
+                Some(released) => Some(LiveLeft {
+                    layer: released.live.clone(),
+                    end: released.end,
+                    sequence: released.sequence,
+                }),
+                // Opened here from its end, and still where it was.
+                None => known(volume).filter(|_| heard.held.contains(volume)),
+            };
+        let moving: Vec<VolumeName> = heard.read(|heard| {
+            volumes
+                .iter()
+                .filter(|volume| ended(heard, volume).is_none())
+                .cloned()
+                .collect()
+        });
+        for volume in &moving {
+            self.parts.link.order(Order::Hold(volume.clone()));
+        }
+        self.until_heard(
+            HOLDING,
+            "its disks to stand still, all of them in the pool",
+            |order| matches!(order, Order::Hold(volume) if moving.contains(volume)),
+            |heard| volumes.iter().all(|volume| ended(heard, volume).is_some()),
+        )
+        .await?;
+        Ok(heard.read(|heard| {
+            volumes
+                .iter()
+                .filter_map(|volume| Some((volume.clone(), ended(heard, volume)?)))
+                .collect()
+        }))
+    }
+
+    async fn unprotect(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+        kept_by_its_vmm: bool,
+    ) -> anyhow::Result<()> {
+        self.shared.stands_still_no_more(id, wanted).await?;
+        self.shared.resume_kept(wanted).await?;
+        if kept_by_its_vmm {
+            let running = self.running.as_mut().context("it has no vmm here")?;
+            running
+                .orders
+                .unprotect(vmm::UnprotectRequest {})
+                .await
+                .map_err(refused("write what it kept to the machine's disks"))?;
+        }
+        // The vmm had the keepers forget it before it wrote to the disks itself: this tidies up here.
+        self.shared.forget_kept(id).await?;
+        self.parts
+            .cluster
+            .decide(Change::Unprotected {
+                machine: id.clone(),
+            })
+            .await
+            .map_err(|why| anyhow!("the cluster still has it as protected: {why}"))?;
+        tracing::info!(%id, "the machine is protected no more");
+        Ok(())
+    }
+
+    /// Before a machine is stopped that no keeper has whole yet: only its vmm has what it wrote since it began to be saved,
+    /// and writes it to its disks.
+    pub(super) async fn unkeep_unfinished(&mut self, id: &MachineId) -> anyhow::Result<()> {
+        if self.shared.kept_here(id) != Some(false) || self.kept_now().await?.is_none() {
+            return Ok(());
+        }
+        let running = self.running.as_mut().context("it has no vmm here")?;
+        let done = running
+            .orders
+            .unprotect(vmm::UnprotectRequest {})
+            .await
+            .map_err(refused("write what it kept to the machine's disks"));
+        // It may say that its last save is not confirmed, which nobody waits for: what counts is that it keeps nothing.
+        if self.kept_now().await?.is_some() {
+            done?;
+        }
+        self.shared.forget_kept(id).await
+    }
+
+    /// Whether a machine without a vmm goes on from its newest save rather than from its volumes, which lack everything it
+    /// wrote since it is protected.
+    pub(super) fn may_go_on(&self, id: &MachineId, wanted: &Machine) -> bool {
+        self.shared.is_kept_here(id) || wanted.protected.as_ref().is_some_and(|kept| kept.term > 0)
+    }
+
+    /// How the machine begins here. A machine the cluster was told is protected is never booted: it goes on from its newest
+    /// save, or waits until its keepers can say which that is.
+    pub(super) async fn begins(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<Begins> {
+        if !self.may_go_on(id, wanted) {
+            return Ok(Begins::Booted);
+        }
+        let promised = self.shared.kept_here(id) == Some(true)
+            || wanted.protected.as_ref().is_some_and(|kept| kept.term > 0);
+        // A claim ends whoever runs the machine now. So first everything the cluster agreed meanwhile: a worker that was
+        // away may see the machine here though another one goes on with it.
+        if !self.parts.cluster.seen_agreed().await {
+            self.wait_for_keepers(
+                id,
+                "the cluster does not say yet that it is still this worker's",
+            );
+            return Ok(Begins::Waits);
+        }
+        if self
+            .parts
+            .cluster
+            .placed_where(id)
+            .is_none_or(|(on, _)| on.as_ref() != Some(&self.node()))
+        {
+            return Ok(Begins::Waits);
+        }
+        let claim = Ask::Claim {
+            machine: id.0.clone(),
+            begin: None,
+        };
+        let why = match self.shared.keeper(&claim).await {
+            Ok(Answer::Claimed {
+                term,
+                at,
+                dir,
+                token,
+                keepers,
+            }) if at.save > 0 => {
+                let dir = PathBuf::from(dir);
+                // What an earlier run left here of it is not this run's.
+                self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Kept)
+                    .await?;
+                self.shared.keep_kept(id, Some(promised));
+                tracing::info!(%id, term, ?at, "the machine goes on here from its newest save");
+                return Ok(Begins::From(Box::new(GoesOn {
+                    term,
+                    at,
+                    dir,
+                    token,
+                    keepers,
+                })));
+            }
+            Ok(Answer::Dropped) => {
+                tracing::info!(%id, "everything that was kept of the machine is in its volumes: it boots from them");
+                return self.boots_again(id, wanted).await;
+            }
+            Ok(Answer::No { why }) => why,
+            Ok(other) => format!("its keeper has no save of it: {other:?}"),
+            Err(error) => format!("{error:#}"),
+        };
+        if !promised && matches!(self.shared.has_whole(id).await, Ok(false)) {
+            tracing::warn!(%id, "the machine ended before its keepers had it whole: it boots, and what it wrote since it began to be saved is lost, as at a power cut");
+            return self.boots_again(id, wanted).await;
+        }
+        self.wait_for_keepers(id, &why);
+        Ok(Begins::Waits)
+    }
+
+    /// A machine that was protected boots from its volumes, which take writes from here on.
+    async fn boots_again(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<Begins> {
+        self.shared.stands_still_no_more(id, wanted).await?;
+        self.shared.resume_kept(wanted).await?;
+        self.shared.forget_kept(id).await?;
+        Ok(Begins::Booted)
+    }
+
+    fn wait_for_keepers(&self, id: &MachineId, why: &str) {
+        waiting::says(
+            id,
+            waiting::Source::Worker,
+            format!(
+                "it goes on from its newest save once two of its three keepers can say which that is: {why}"
+            ),
+        );
+        self.shared.look_again(id, AGAIN);
+    }
+
+    /// Hands the vmm of a machine that goes on where it goes on from. It reads the machine's state and memory there itself.
+    pub(super) fn goes_on(
+        &self,
+        id: &MachineId,
+        wanted: &Machine,
+        from: &GoesOn,
+        fittings: &mut vmm::Fittings,
+    ) -> anyhow::Result<()> {
+        self.shared.point_here(id, wanted)?;
+        fittings.kept = Some(vmm::Kept {
+            term: from.term,
+            on: self.node().0,
+            keepers: to_the_vmm(&from.keepers),
+            token: from.token.clone(),
+            scratch: self.shared.fresh_scratch(id)?,
+            goes_on: Some(vmm::GoesOn {
+                term: from.at.term,
+                save: from.at.save,
+                from: from.dir.display().to_string(),
+            }),
+            pace: None,
+        });
+        Ok(())
+    }
+
+    /// Leaves a machine that another worker goes on with: its vmm ends at once, and nothing is said of it or let go of its
+    /// disks, which are that worker's.
+    pub(super) async fn leave_to_its_keeper(&mut self, id: &MachineId) -> anyhow::Result<()> {
+        tracing::warn!(%id, "another worker goes on with the machine: what is left of it here ends");
+        self.give_up_machine(id, super::Leaving::Superseded, super::VmmLog::Kept)
+            .await?;
+        self.shared.forget_scratch(id);
+        Ok(())
+    }
+
+    /// The machine's vmm is gone, and it was not told to go: whether the machine goes on rather than counts as stopped.
+    pub(super) fn vmm_gone(&self, id: &MachineId, wanted: &Machine) -> bool {
+        self.gone && wanted.wanted == Phase::Running && self.may_go_on(id, wanted)
+    }
+}
+
+impl<C: Cluster, P: Processes> super::Worker<C, P> {
+    /// Listens to this worker's keeper from the start of the work on.
+    pub(super) fn listen_to_the_keeper(&self, stop: &tokio_util::sync::CancellationToken) {
+        let Some(at) = self.shared.keeper.clone() else {
+            return;
+        };
+        let (gone, flows, swept, stop) = (
+            Arc::clone(&self.shared),
+            Arc::clone(&self.shared),
+            Arc::clone(&self.shared),
+            stop.clone(),
+        );
+        let sweeping = async move {
+            loop {
+                tokio::time::sleep(SWEPT_EVERY).await;
+                swept.sweep_keeper().await;
+            }
+        };
+        tokio::spawn(async move {
+            tokio::select! {
+                () = crate::keeper::watch(at, |answer| gone.gone(answer)) => {}
+                () = flows.tell_flows() => {}
+                () = sweeping => {}
+                () = stop.cancelled() => {}
+            }
+        });
+    }
+}

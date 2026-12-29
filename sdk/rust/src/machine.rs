@@ -1191,6 +1191,27 @@ pub struct Machine {
     pub called_off: Option<CalledOff>,
     /// What it needs of the worker it runs on.
     pub needs: Needs,
+    /// While it is protected, or is to be: how.
+    pub protected: Option<Protected>,
+}
+
+/// How a machine is protected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Protected {
+    /// The three workers it is saved to. None while it does not run, or while no two others can take it.
+    pub keepers: Vec<NodeName>,
+    /// The term its worker runs it in, higher each time it goes on from a save; 0 while it is not protected yet.
+    pub term: u64,
+    /// Whether it is being unprotected.
+    pub ending: bool,
+}
+
+impl Protected {
+    /// Whether it is by now: until then it is lost like any other when its worker dies.
+    pub fn now(&self) -> bool {
+        self.term > 0 && !self.ending
+    }
 }
 
 impl Machine {
@@ -1224,6 +1245,11 @@ impl Machine {
                 why: off.why,
             }),
             needs: Needs::from_wire(placed.needs),
+            protected: placed.protected.map(|kept| Protected {
+                keepers: kept.keepers.into_iter().map(NodeName::from).collect(),
+                term: kept.term,
+                ending: kept.ending,
+            }),
         })
     }
 }

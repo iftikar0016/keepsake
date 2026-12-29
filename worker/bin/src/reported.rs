@@ -186,6 +186,26 @@ pub fn reporting(change: &Change) -> Reporting {
             asked: *asked,
             memory: *memory,
         }),
+        Change::Protected {
+            machine,
+            term,
+            volumes,
+        } => R::Protected(cluster::reported::Kept {
+            machine: machine.0.clone(),
+            term: *term,
+            volumes: volumes
+                .iter()
+                .map(|(volume, left)| cluster::KeptVolume {
+                    volume: volume.0.clone(),
+                    left: Some(cluster::LiveLeft {
+                        layer: left.layer.0.clone(),
+                        end: left.end,
+                        sequence: left.sequence,
+                    }),
+                })
+                .collect(),
+        }),
+        Change::Unprotected { machine } => R::Unprotected(machine.0.clone()),
         Change::Taken {
             point,
             machine,

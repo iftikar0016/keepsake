@@ -1,0 +1,296 @@
+//! A protected machine, from the fifteenth rules. Three keepers have it, one on each of three workers, and nothing is
+//! written to its volumes while they do. So the state knows where each volume ends, and when the machine's server dies any
+//! keeper's worker can open them from there and go on with it: [`take_over`]. What would write to a volume, freeze it or
+//! move the machine is refused meanwhile, since those ends would no longer be true.
+
+use std::collections::{BTreeSet, HashSet};
+
+use super::{
+    Answer, Applied, Is, Machines, Phase, Points, Refusal, Taken, Volumes, blocks, change_machine,
+    disk_layer, given, machine_at, malformed, not_arriving, noted, on_its_way, place, proto,
+    settle_drains, settled, using, volume, whole_layer, worker_at, wrong_phase,
+};
+use crate::state::State;
+
+const STILL_ENDING: &str = "the machine is still being unprotected: ask again once it is";
+
+fn protected(machine: &proto::Placed) -> Refusal {
+    let mut refusal = Refusal::from(proto::MachineProtected {
+        machine: machine.id.clone(),
+    });
+    if machine.protected.as_ref().is_some_and(|kept| kept.ending) {
+        STILL_ENDING.clone_into(&mut refusal.reason);
+    }
+    refusal
+}
+
+/// Whether `machine` is protected, or its worker may be at making it so. One
+/// that is stopped has its volumes whole and to itself, like any other.
+fn holds(machine: &proto::Placed) -> bool {
+    machine.protected.is_some()
+        && !(machine.phase() == Phase::Stopped && machine.wanted() == Phase::Stopped)
+}
+
+/// Refuses what must not happen to a protected machine. One that `state` does
+/// not have is for others to refuse.
+pub(super) fn refused(state: &State, machine: &str) -> Result<(), Refusal> {
+    match machine_at(state, machine) {
+        Ok(machine) if holds(machine) => Err(protected(machine)),
+        _ => Ok(()),
+    }
+}
+
+/// [`refused`] for the machine that has `disk`.
+pub(super) fn disk_refused(state: &State, disk: &str) -> Result<(), Refusal> {
+    using(state, disk).map_or(Ok(()), |machine| refused(state, &machine))
+}
+
+pub(super) fn protect(state: &mut State, change: &proto::ProtectMachine) -> Applied {
+    let machine = machine_at(state, &change.machine)?;
+    match &machine.protected {
+        Some(kept) if kept.ending => return Err(protected(machine)),
+        Some(_) => return Ok(Answer::of(machine)),
+        None => {}
+    }
+    settled(state, &change.machine)?;
+    not_arriving(machine, true)?;
+    if !matches!(machine.wanted(), Phase::Running | Phase::Stopped) {
+        return Err(wrong_phase(machine.wanted()));
+    }
+    // A point that is not taken yet freezes the machine's disks once it is.
+    let capturing = state.table::<Points>().in_order().any(|point| {
+        point.of == machine.id
+            && !point.ready
+            && point.failed.is_none()
+            && state.table::<Taken>().get(&point.id).is_none()
+    });
+    if capturing {
+        return Err(on_its_way(machine));
+    }
+    let keepers = match machine.wanted() {
+        Phase::Running => keepers(state, machine).ok_or_else(|| proto::TooFewKeepers {
+            machine: machine.id.clone(),
+        })?,
+        _ => Vec::new(),
+    };
+    change_machine(state, &change.machine, |machine| {
+        machine.protected = Some(proto::Protected {
+            keepers,
+            ..Default::default()
+        });
+        Answer::of(&*machine)
+    })
+}
+
+/// The worker `machine` is on, and the two others with the most room for it.
+fn keepers(state: &State, machine: &proto::Placed) -> Option<Vec<String>> {
+    let on = machine.on.clone()?;
+    let others = place::others(state, &place::Need::of_machine(state, machine), &on, 2);
+    (others.len() == 2).then(|| std::iter::once(on).chain(others).collect())
+}
+
+pub(crate) fn lacks_keepers(machine: &proto::Placed) -> bool {
+    machine.phase() == Phase::Running
+        && machine
+            .protected
+            .as_ref()
+            .is_some_and(|kept| kept.keepers.is_empty() && !kept.ending)
+}
+
+/// After every change: a machine that runs again, and is to be protected, gets
+/// its keepers as soon as two other workers can take it.
+pub(super) fn choose_keepers(state: &mut State) {
+    let chosen: Vec<(String, Vec<String>)> = state
+        .table::<Machines>()
+        .by_in_order::<crate::state::MachineWithoutKeepers>(..)
+        .filter_map(|machine| Some((machine.id.clone(), keepers(state, machine)?)))
+        .collect();
+    for (machine, keepers) in chosen {
+        let _ = change_machine(state, &machine, |machine| {
+            if let Some(kept) = &mut machine.protected {
+                kept.keepers = keepers;
+            }
+        });
+    }
+}
+
+/// A machine that stopped is kept no more. It is protected anew when it runs
+/// again, unless it was being unprotected.
+pub(super) fn stopped(machine: &mut proto::Placed) {
+    machine.protected = machine
+        .protected
+        .take()
+        .filter(|kept| !kept.ending)
+        .map(|_| proto::Protected::default());
+}
+
+pub(super) fn unprotect(state: &mut State, change: &proto::UnprotectMachine) -> Applied {
+    change_machine(state, &change.machine, |machine| {
+        let runs = holds(machine);
+        match &mut machine.protected {
+            // Its worker may have begun already, whatever the state knows.
+            Some(kept) if runs => kept.ending = true,
+            kept => *kept = None,
+        }
+        Answer::of(&*machine)
+    })
+}
+
+fn not_taken_over(machine: &str, why: &str) -> Refusal {
+    proto::NotTakenOver {
+        machine: String::from(machine),
+        why: String::from(why),
+    }
+    .into()
+}
+
+/// Its worker's word that the machine is protected; with term 0, that it is
+/// not for now, since what was kept is about to be written to its volumes. The
+/// record takes the second first, so that from then on nobody opens them from
+/// ends that are no longer true.
+pub(super) fn said(state: &mut State, said: proto::reported::Kept) -> Applied {
+    let machine = machine_at(state, &said.machine)?;
+    if said.term == 0 && machine.protected.is_some() {
+        change_machine(state, &said.machine, |machine| {
+            if let Some(kept) = &mut machine.protected {
+                kept.term = 0;
+                kept.volumes.clear();
+            }
+        })?;
+        return noted();
+    }
+    let Some(kept) = machine.protected.as_ref().filter(|kept| !kept.ending) else {
+        return Err(proto::NotProtected {
+            machine: said.machine,
+        }
+        .into());
+    };
+    if machine.phase() != Phase::Running || kept.keepers.is_empty() {
+        return Err(wrong_phase(machine.phase()));
+    }
+    let disks: BTreeSet<&str> = blocks(machine.shape.as_ref())
+        .map(|block| block.disk.as_str())
+        .collect();
+    let named: BTreeSet<&str> = said
+        .volumes
+        .iter()
+        .map(|kept| kept.volume.as_str())
+        .collect();
+    if named != disks || named.len() != said.volumes.len() {
+        return Err(malformed("where each of the machine's volumes ends, once"));
+    }
+    for kept in &said.volumes {
+        let chain = volume(state, &kept.volume).map(|volume| volume.chain.as_slice());
+        let Some(([frozen @ .., live], left)) = chain.zip(kept.left.as_ref()) else {
+            return Err(malformed("where the volume's live layer ends"));
+        };
+        if live.is() != Is::Live || live.layer != left.layer {
+            return Err(malformed("the end of the volume's own live layer"));
+        }
+        // Another worker opens them from the pool, which must have them.
+        if !frozen
+            .iter()
+            .all(|known| whole_layer(state, &disk_layer(&known.layer)))
+        {
+            return Err(malformed("volumes whose frozen layers the pool has whole"));
+        }
+    }
+    change_machine(state, &said.machine, |machine| {
+        if let Some(kept) = &mut machine.protected {
+            kept.term = kept.term.max(said.term);
+            kept.volumes = said.volumes;
+        }
+    })?;
+    noted()
+}
+
+/// Its worker's word that the machine is protected no more.
+pub(super) fn ended(state: &mut State, machine: &str) -> Applied {
+    change_machine(state, machine, |machine| {
+        if machine.protected.as_ref().is_some_and(|kept| kept.ending) {
+            machine.protected = None;
+        }
+    })?;
+    noted()
+}
+
+/// Whether the state is as the takeover needs it; why not, when it is not.
+fn expected<'s>(
+    state: &'s State,
+    over: &proto::TakeOver,
+) -> Result<&'s proto::Protected, &'static str> {
+    let machine = machine_at(state, &over.machine).map_err(|_| "no such machine")?;
+    let Some(kept) = machine.protected.as_ref().filter(|kept| kept.term > 0) else {
+        return Err("the machine is not protected");
+    };
+    if machine.on.as_deref() != Some(over.from.as_str()) {
+        return Err("the machine is not on the worker it is taken over from");
+    }
+    if kept.ending {
+        return Err(
+            "the machine is being unprotected: what its worker writes to its volumes now is not all there",
+        );
+    }
+    if (machine.phase(), machine.wanted()) != (Phase::Running, Phase::Running) {
+        return Err("the machine is not wanted running, or does not run");
+    }
+    if over.to == over.from || !kept.keepers.contains(&over.to) {
+        return Err("the worker is not another one of the machine's keepers");
+    }
+    worker_at(state, &over.to).map_err(|_| "the worker is not a member")?;
+    // The rule of one at a time: a keeper promises each term to one worker, so
+    // of two takeovers the higher term is the one whose worker may run it.
+    if over.term <= kept.term {
+        return Err("the machine runs in that term or a higher one already");
+    }
+    // The volumes stand still: nothing was refused that could have changed
+    // them, unless something was forgotten to be refused.
+    let still = kept.volumes.iter().all(|kept| {
+        volume(state, &kept.volume)
+            .and_then(|volume| volume.chain.last())
+            .zip(kept.left.as_ref())
+            .is_some_and(|(top, left)| top.is() == Is::Live && top.layer == left.layer)
+    });
+    if !still {
+        return Err("a volume's live layer is not the one that was kept");
+    }
+    Ok(kept)
+}
+
+/// The machine is on `to` from this change on, as after a switch
+/// ([`super::switch`]): its volumes are open there, each from where it ended
+/// when the machine was protected, and the places held for them are held by
+/// `to`. It arrives from nowhere, since `from` has nothing of it to give back.
+pub(super) fn take_over(state: &mut State, over: &proto::TakeOver) -> Applied {
+    given(&over.machine, "the machine that is taken over")?;
+    machine_at(state, &over.machine)?;
+    let volumes = expected(state, over)
+        .map_err(|why| not_taken_over(&over.machine, why))?
+        .volumes
+        .clone();
+    let answer = change_machine(state, &over.machine, |machine| {
+        machine.on = Some(over.to.clone());
+        machine.waiting = None;
+        if let Some(kept) = &mut machine.protected {
+            kept.term = over.term;
+        }
+        Answer::of(&*machine)
+    })?;
+    let mut live = HashSet::new();
+    for kept in volumes {
+        live.extend(kept.left.as_ref().map(|left| disk_layer(&left.layer)));
+        state.update::<Volumes, _>(&kept.volume, |volume| {
+            volume.open = Some(over.to.clone());
+            volume.held = Some(over.to.clone());
+            volume.left = kept.left;
+        });
+    }
+    state.hand_over(&over.from, &over.to, &live);
+    super::forget_regions(state, &over.machine);
+    settle_drains(state);
+    Ok(answer)
+}
+
+#[cfg(test)]
+#[path = "protect_tests.rs"]
+mod tests;

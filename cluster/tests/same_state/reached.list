@@ -97,6 +97,7 @@ virtax.cluster.KeptSession
 virtax.cluster.KeptStore
 virtax.cluster.KeptStore.SealedEntry
 virtax.cluster.KeptStore.SetEntry
+virtax.cluster.KeptVolume
 virtax.cluster.LastCalledOff
 virtax.cluster.LeaderElected
 virtax.cluster.Learner
@@ -123,6 +124,8 @@ virtax.cluster.Person
 virtax.cluster.Pin
 virtax.cluster.PinLacking
 virtax.cluster.PinnedSaid
+virtax.cluster.ProtectMachine
+virtax.cluster.Protected
 virtax.cluster.PlaceRun
 virtax.cluster.Placed
 virtax.cluster.Placed.LabelsEntry
@@ -169,6 +172,7 @@ virtax.cluster.Reported.Found
 virtax.cluster.Reported.Gone
 virtax.cluster.Reported.Granted
 virtax.cluster.Reported.Here
+virtax.cluster.Reported.Kept
 virtax.cluster.Reported.Local
 virtax.cluster.Reported.Lost
 virtax.cluster.Reported.Moved
@@ -223,6 +227,7 @@ virtax.cluster.StoredLayer
 virtax.cluster.StoredLayerName
 virtax.cluster.Switch
 virtax.cluster.Switch.Volume
+virtax.cluster.TakeOver
 virtax.cluster.TakePairing
 virtax.cluster.TakeSignIn
 virtax.cluster.Taken
@@ -233,6 +238,7 @@ virtax.cluster.Target
 virtax.cluster.Transition
 virtax.cluster.UndrainNode
 virtax.cluster.UnplugDevice
+virtax.cluster.UnprotectMachine
 virtax.cluster.UnsetRecord
 virtax.cluster.UpdateCertificate
 virtax.cluster.UpdateCredential

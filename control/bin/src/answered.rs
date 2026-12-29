@@ -24,6 +24,10 @@ pub trait Answered {
 impl Answered for Placed {
     fn answered(mut self) -> Self {
         self.needs = Some(said(needs_of(&self)));
+        // Where a protected machine's volumes end is between its workers.
+        if let Some(kept) = &mut self.protected {
+            kept.volumes.clear();
+        }
         self
     }
 }

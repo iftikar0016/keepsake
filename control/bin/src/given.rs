@@ -214,6 +214,8 @@ ids! {
     machine::StartRequest => machine;
     machine::StopRequest => machine;
     machine::PauseRequest => machine;
+    machine::ProtectRequest => machine;
+    machine::UnprotectRequest => machine;
     machine::ResumeRequest => machine;
     machine::HibernateRequest => machine;
     machine::WakeRequest => machine;

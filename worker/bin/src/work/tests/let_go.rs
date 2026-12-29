@@ -91,6 +91,7 @@ impl Alone {
                     id.clone(),
                     Machine {
                         interrupt_controller: crate::state::InterruptController::GicV3,
+                        protected: None,
                         most: None,
                         shape: Shape {
                             cpus: 1,
@@ -191,6 +192,7 @@ impl Alone {
             fresh: 0,
             why_ended: None,
             faulted: false,
+            gone: false,
             ended: None,
             forget_again: None,
         }
@@ -315,6 +317,7 @@ async fn layers_kept_for_a_machine_placed_here_go_with_its_own_region_when_it_ha
             left: Vec::new(),
             served: Default::default(),
             let_go: Vec::new(),
+            kept: None,
         },
     );
     alone.worker.shared.sweep_left_over();
@@ -461,6 +464,7 @@ async fn a_machine_kept_for_that_runs_here_and_stops_leaves_nothing_held() {
             left: Vec::new(),
             served: Default::default(),
             let_go: Vec::new(),
+            kept: None,
         },
     );
     alone.worker.shared.sweep_left_over();

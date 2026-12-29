@@ -8,6 +8,7 @@ mod ending;
 mod fits;
 mod gic;
 mod inside;
+mod keeper;
 mod link;
 #[cfg(test)]
 mod machines_held;
@@ -183,6 +184,9 @@ struct NodeFlags {
     control: PathBuf,
     #[arg(long, default_value = HELD)]
     held: PathBuf,
+    /// Where this server's keeper listens for its worker
+    #[arg(long, default_value = keeper::SOCKET)]
+    keeper: PathBuf,
     #[arg(long, default_value = TAPS)]
     taps: String,
 }
@@ -1276,7 +1280,8 @@ async fn serve<C: cluster::Cluster>(
             .map(|(assets, name)| services::library::Library::in_assets(assets, name)),
     )
     .with_vmm_telemetry(vmm_telemetry)
-    .with_showing(showing);
+    .with_showing(showing)
+    .with_keeper(flags.keeper.clone());
     let worker = match speaks {
         Some(said) => {
             let (told, telling) = tokio::sync::watch::channel(None);

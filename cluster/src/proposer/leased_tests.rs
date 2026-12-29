@@ -5,8 +5,8 @@ use std::time::Duration;
 use openraft::metrics::SerdeInstant;
 use openraft::{Membership, RaftMetrics, StoredMembership};
 
-use super::{LEASED_FOR, leased};
-use crate::raft::Types;
+use super::leased;
+use crate::raft::{ELECT_AFTER as LEASED_FOR, Types};
 
 fn of_voters(voters: &[u64], answered: Option<Duration>) -> RaftMetrics<Types> {
     let mut metrics = RaftMetrics::<Types>::new_initial(voters[0]);
@@ -24,20 +24,23 @@ fn of_voters(voters: &[u64], answered: Option<Duration>) -> RaftMetrics<Types> {
 
 #[test]
 fn a_leader_answers_from_its_state_only_while_a_majority_answered_it_lately() {
-    assert!(leased(&of_voters(&[1], None)), "the only control node");
-    assert!(leased(&of_voters(
-        &[1, 2, 3],
-        Some(Duration::from_millis(250))
-    )));
     assert!(
-        !leased(&of_voters(
-            &[1, 2, 3],
-            Some(LEASED_FOR + Duration::from_millis(1))
-        )),
+        leased(&of_voters(&[1], None), LEASED_FOR),
+        "the only control node"
+    );
+    assert!(leased(
+        &of_voters(&[1, 2, 3], Some(Duration::from_millis(250))),
+        LEASED_FOR
+    ));
+    assert!(
+        !leased(
+            &of_voters(&[1, 2, 3], Some(LEASED_FOR + Duration::from_millis(1))),
+            LEASED_FOR
+        ),
         "a leader cut off from the others for longer"
     );
     assert!(
-        !leased(&of_voters(&[1, 2, 3], None)),
+        !leased(&of_voters(&[1, 2, 3], None), LEASED_FOR),
         "a leader no majority has answered yet"
     );
 }
@@ -79,7 +82,7 @@ fn perf_the_metrics_look_of_an_unchanged_report() {
             let metrics = watched.borrow();
             std::hint::black_box((
                 metrics.last_log_index == metrics.last_applied.map(|applied| applied.index),
-                leased(&metrics),
+                leased(&metrics, LEASED_FOR),
             ));
         }
         figures.push((before, began.elapsed() / RUNS));

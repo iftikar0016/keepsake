@@ -243,6 +243,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     pub(super) fn carried_here(&self, request: &crate::proto::CarryRequest) -> anyhow::Result<u64> {
         let started = Instant::now();
         let id = MachineId::from(request.machine.as_str());
+        if self.keeps_flows(&id, request) {
+            return Ok(0);
+        }
         let own = self
             .nets_here(&id)
             .ok_or_else(|| anyhow!("no machine {id} is on its way here or runs here"))?;

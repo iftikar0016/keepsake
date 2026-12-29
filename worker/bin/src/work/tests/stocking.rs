@@ -7,6 +7,10 @@ struct SlowVmms {
 }
 
 impl crate::vmm::Processes for SlowVmms {
+    async fn settle(&self, _: &crate::vmm::Settles) -> anyhow::Result<()> {
+        anyhow::bail!("nothing is kept here")
+    }
+
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let (inner, socket, delay) = (self.inner.clone(), socket.to_owned(), self.delay);
         tokio::spawn(async move {

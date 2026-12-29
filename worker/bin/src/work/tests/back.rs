@@ -440,6 +440,7 @@ async fn a_report_of_a_machine_on_another_worker_is_refused_by_the_apply_and_by_
                 MachineId::from("mch_back"),
                 crate::state::Machine {
                     interrupt_controller: crate::state::InterruptController::GicV3,
+                    protected: None,
                     most: None,
                     shape: Shape {
                         cpus: 1,
@@ -688,6 +689,7 @@ async fn a_waiting_line_of_the_worker_a_machine_arrives_from_is_taken_from_the_f
                 MachineId::from("mch_back"),
                 crate::state::Machine {
                     interrupt_controller: crate::state::InterruptController::GicV3,
+                    protected: None,
                     most: None,
                     shape: Shape {
                         cpus: 1,

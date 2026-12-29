@@ -234,6 +234,9 @@ message Change {
     HasSaid has_said = 121;
     Pin pin = 122;
     PinnedSaid pinned_said = 123;
+    ProtectMachine protect_machine = 125;
+    UnprotectMachine unprotect_machine = 126;
+    TakeOver take_over = 127;
   }
 }
 
@@ -285,6 +288,30 @@ message Placed {
   // From rules 8: what the machine needs of a worker, fixed when it was
   // made; x86-64 when absent, as for every machine made before rules 8.
   optional virtax.machine.Needs needs = 21;
+  // From rules 15: there while the machine is protected, or is to be.
+  optional Protected protected = 22;
+}
+
+// How a machine is protected: it is saved again and again to its keepers,
+// and one of them goes on with it when the worker it is on dies.
+message Protected {
+  // The three workers whose keepers keep it, the one it was on first. None
+  // while it does not run, or while no two others can take it.
+  repeated string keepers = 1;
+  // The term in which the worker it is on runs it, as the cluster last
+  // heard. 0 until that worker said that it is protected.
+  uint64 term = 2;
+  // Where the live layer of each of its volumes ends. Nothing is written to
+  // them while it is protected, so any worker can open them from there.
+  repeated KeptVolume volumes = 3;
+  // It is to be protected no more: its worker writes to its volumes what was
+  // kept of them, and says once it is done.
+  bool ending = 4;
+}
+
+message KeptVolume {
+  string volume = 1;
+  LiveLeft left = 2;
 }
 
 // The last move or hibernation of a machine that was called off, why and
@@ -660,6 +687,15 @@ message Reported {
     string volume = 1;
     string live = 2;
   }
+  // From rules 15: the machine is protected from now on, in this term. Its
+  // volumes' live layers are in the pool up to their ends, and nothing more
+  // is written to them. With term 0 and no volumes: it is not for now, and
+  // what was kept is written to its volumes from here on.
+  message Kept {
+    string machine = 1;
+    uint64 term = 2;
+    repeated KeptVolume volumes = 3;
+  }
   oneof reported {
     Transition transition = 1;
     Granted granted = 2;
@@ -693,6 +729,10 @@ message Reported {
     Reached reached = 26;
     Lost lost = 27;
     Found found = 28;
+    Kept protected = 29;
+    // From rules 15: a machine, by its id, that is protected no more. What was
+    // kept of its volumes is written to them.
+    string unprotected = 30;
   }
   string by = 100;
   uint64 incarnation = 101;

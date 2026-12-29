@@ -3054,6 +3054,36 @@ impl Cluster for Real {
         }
     }
 
+    async fn take_over(&self, over: crate::state::TakeOver) -> Result<Result<(), String>, String> {
+        let change = cluster::Change {
+            change: Some(cluster::change::Change::TakeOver(cluster::TakeOver {
+                machine: over.machine.0.clone(),
+                from: over.from.0.clone(),
+                to: over.to.0.clone(),
+                term: over.term,
+            })),
+        };
+        let proposer = Arc::clone(self.cluster.proposer());
+        let (at, outcome) = proposer
+            .propose(change)
+            .await
+            .map_err(|error| format!("the cluster did not take it: {error}"))?;
+        if let Err(held) = self.cluster.repository().reached(at).await {
+            tracing::warn!(machine = %over.machine, at = at.0, "the takeover is decided by control's answer alone: {held}");
+        }
+        self.changed.send_modify(|generation| *generation += 1);
+        match outcome {
+            Some(virtax_cluster::apply::Outcome::Done(_)) => Ok(Ok(())),
+            Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
+                let why = refusal
+                    .decode::<cluster::NotTakenOver>()
+                    .map_or(refusal.reason, |not| not.why);
+                Ok(Err(why))
+            }
+            None => Err(String::from("the cluster did not say how it decided")),
+        }
+    }
+
     async fn bring_back(
         &self,
         machine: &MachineId,
@@ -3499,6 +3529,34 @@ fn placed_at(state: &Agreed, node: &NodeName, address: &str) -> Option<cluster::
         .cloned()
 }
 
+fn left_of(left: &cluster::LiveLeft) -> crate::state::LiveLeft {
+    crate::state::LiveLeft {
+        layer: LayerName::from(left.layer.as_str()),
+        end: left.end,
+        sequence: left.sequence,
+    }
+}
+
+fn protected_of(kept: &cluster::Protected) -> crate::state::Protected {
+    crate::state::Protected {
+        keepers: kept
+            .keepers
+            .iter()
+            .map(|keeper| NodeName::from(keeper.as_str()))
+            .collect(),
+        term: kept.term,
+        volumes: kept
+            .volumes
+            .iter()
+            .filter_map(|kept| {
+                let left = left_of(kept.left.as_ref()?);
+                Some((VolumeName::from(kept.volume.as_str()), left))
+            })
+            .collect(),
+        ending: kept.ending,
+    }
+}
+
 fn volume_of(volume: &cluster::Volume) -> Volume {
     let (frozen, live) = chain(&volume.chain);
     Volume {
@@ -3508,11 +3566,7 @@ fn volume_of(volume: &cluster::Volume) -> Volume {
         open: volume.open.as_deref().map(NodeName::from),
         held: volume.held.as_deref().map(NodeName::from),
         lost: volume.lost.as_deref().map(NodeName::from),
-        left: volume.left.as_ref().map(|left| crate::state::LiveLeft {
-            layer: LayerName::from(left.layer.as_str()),
-            end: left.end,
-            sequence: left.sequence,
-        }),
+        left: volume.left.as_ref().map(left_of),
     }
 }
 
@@ -3600,6 +3654,7 @@ fn machine_of(
             .map(memory_region)
             .collect(),
         interrupt_controller: interrupt_controller(placed),
+        protected: placed.protected.as_ref().map(protected_of),
     };
     (machine, unfilled)
 }

@@ -507,6 +507,13 @@ pub struct Common {
     pub default_issuer: Option<IssuerName>,
     #[serde(default = "thirty_seconds")]
     pub dead_after: Seconds,
+    /// How long a control node hears nothing of the leader before it asks to
+    /// lead itself, in seconds (a fraction, such as 0.3); it waits up to twice
+    /// as long. The leader is heard of four times in that time. One second
+    /// when not given, which suits control nodes anywhere. Where they are all
+    /// in one place, less has a protected machine go on sooner when the
+    /// leader's server dies.
+    pub elect_after: Option<Span>,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
     /// How long every node must have been able to apply newer rules, without
@@ -559,7 +566,18 @@ impl From<bool> for UsageReports {
     }
 }
 
+/// The least time without a leader a control node may ask to lead after: with
+/// less, a disk that flushes slowly once has the cluster elect again.
+const ELECT_AFTER_LEAST: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl Common {
+    /// [`Self::elect_after`] as raft takes it, never below what it may be.
+    pub fn elect_after(&self) -> std::time::Duration {
+        self.elect_after
+            .and_then(|span| std::time::Duration::try_from_secs_f64(span.0).ok())
+            .map_or(crate::raft::ELECT_AFTER, |span| span.max(ELECT_AFTER_LEAST))
+    }
+
     /// Whether every host service runs as a system user of its own: no two
     /// names give the same user by [`host_service_user`], the one rule the
     /// worker makes its users by.
@@ -1514,6 +1532,7 @@ mod tests {
         .unwrap();
         assert_eq!(configuration.common.controls.len(), 1);
         assert_eq!(configuration.common.dead_after, Seconds(30));
+        assert_eq!(configuration.common.elect_after(), crate::raft::ELECT_AFTER);
         assert_eq!(configuration.own.name.as_str(), "worker-0");
         assert_eq!(configuration.own.listen, everywhere());
         assert_eq!(configuration.own.worker().spare, 2);
@@ -1566,6 +1585,7 @@ mod tests {
             sessions_last = 3600
             default_issuer = "le"
             dead_after = 10
+            elect_after = 0.3
             left_behind = 60
 
             [[common.host_services]]

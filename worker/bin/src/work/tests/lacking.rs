@@ -80,6 +80,7 @@ async fn a_layer_the_cluster_lists_here_but_the_host_module_let_go_is_brought_ag
         fresh: 0,
         why_ended: None,
         faulted: false,
+        gone: false,
         ended: None,
         forget_again: None,
     };

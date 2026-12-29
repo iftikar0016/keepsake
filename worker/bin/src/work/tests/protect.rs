@@ -1,0 +1,964 @@
+//! Protected machines: what the worker does with its keeper, its vmms and its disks, against a stand-in of each. The three
+//! keepers are one here: what one promised, all did.
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use virtax_keeper::wire::{Answer, Ask, At, HEAD, Head, Kept, Kind, said, says};
+
+use super::*;
+use crate::state::{LiveLeft, Protected};
+
+const NODES: [&str; 3] = ["worker-0", "worker-1", "worker-2"];
+
+#[derive(Default)]
+struct Kept3 {
+    machines: BTreeMap<String, Saves>,
+    asked: Vec<(String, Ask)>,
+    /// The machines it forgot, and how many disks each worker had let go when it was asked to.
+    forgot: BTreeMap<String, usize>,
+    /// No other keeper is in reach: this one forgets a machine, and cannot say that it is over.
+    alone: bool,
+    /// Why every claim is refused, while it is.
+    no: Option<String>,
+}
+
+#[derive(Default)]
+struct Saves {
+    begun: Option<virtax_keeper::wire::Begin>,
+    term: u64,
+    to: String,
+    /// Another worker's keeper claimed it, and its worker has not asked yet.
+    claimed: bool,
+    never_whole: bool,
+}
+
+#[derive(Clone, Default)]
+struct Keepers {
+    has: Arc<Mutex<Kept3>>,
+    gone: Arc<Mutex<BTreeMap<String, Vec<mpsc::UnboundedSender<Answer>>>>>,
+    dir: PathBuf,
+    disks: Arc<Mutex<Vec<Arc<Mutex<Here>>>>>,
+}
+
+impl Keepers {
+    fn serve(&self, node: &str) -> PathBuf {
+        let at = self.dir.join(format!("{node}.keeper"));
+        let _ = std::fs::remove_file(&at);
+        let listens = tokio::net::UnixListener::bind(&at).unwrap();
+        let (keepers, node) = (self.clone(), node.to_owned());
+        tokio::spawn(async move {
+            while let Ok((mut worker, _)) = listens.accept().await {
+                let (keepers, node) = (keepers.clone(), node.clone());
+                tokio::spawn(async move {
+                    let mut head = [0; HEAD];
+                    if worker.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let head = Head::read(&head).unwrap();
+                    let mut body = vec![0; head.length as usize];
+                    worker.read_exact(&mut body).await.unwrap();
+                    let ask: Ask = said(&body).unwrap();
+                    if ask == Ask::Watch {
+                        let (tell, mut told) = mpsc::unbounded_channel();
+                        keepers
+                            .gone
+                            .lock()
+                            .unwrap()
+                            .entry(node)
+                            .or_default()
+                            .push(tell);
+                        while let Some(gone) = told.recv().await {
+                            if worker
+                                .write_all(&says(Kind::Answer, 0, &gone))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                    let answer = keepers.answer(&node, ask);
+                    let _ = worker.write_all(&says(Kind::Answer, 0, &answer)).await;
+                });
+            }
+        });
+        at
+    }
+
+    fn answer(&self, node: &str, ask: Ask) -> Answer {
+        let mut has = self.has.lock().unwrap();
+        has.asked.push((node.to_owned(), ask.clone()));
+        let no = has.no.clone();
+        match ask {
+            Ask::Claim { .. } if no.is_some() => Answer::No {
+                why: no.unwrap_or_default(),
+            },
+            Ask::Claim { machine, begin } => {
+                if let Some(begin) = begin {
+                    has.forgot.remove(&machine);
+                    has.machines.insert(
+                        machine.clone(),
+                        Saves {
+                            begun: Some(begin),
+                            term: 1,
+                            to: node.to_owned(),
+                            ..Default::default()
+                        },
+                    );
+                    return self.claimed(&has.machines[&machine], At::default());
+                }
+                if has.forgot.contains_key(&machine) {
+                    return match has.alone {
+                        true => Answer::No {
+                            why: String::from("no other keeper is in reach"),
+                        },
+                        false => Answer::Dropped,
+                    };
+                }
+                let Some(saves) = has
+                    .machines
+                    .get_mut(&machine)
+                    .filter(|saves| !saves.never_whole)
+                else {
+                    return Answer::No {
+                        why: String::from("no keeper has it whole"),
+                    };
+                };
+                if !(std::mem::take(&mut saves.claimed) && saves.to == node) {
+                    saves.term += 1;
+                    saves.to = node.to_owned();
+                }
+                let at = At {
+                    term: saves.term - 1,
+                    save: 7,
+                };
+                self.claimed(saves, at)
+            }
+            Ask::Drop { machine } => {
+                has.machines.remove(&machine);
+                let let_go = self
+                    .disks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|here| here.lock().unwrap().dropped.len())
+                    .sum();
+                has.forgot.insert(machine, let_go);
+                match has.alone {
+                    true => Answer::No {
+                        why: String::from("no other keeper is in reach"),
+                    },
+                    false => Answer::Dropped,
+                }
+            }
+            Ask::State => Answer::State {
+                machines: has
+                    .machines
+                    .iter()
+                    .map(|(machine, saves)| Kept {
+                        machine: machine.clone(),
+                        on: saves.to.clone(),
+                        promised: saves.term,
+                        promised_to: saves.to.clone(),
+                        newest: None,
+                        whole: !saves.never_whole,
+                        connected: true,
+                        silent_ms: 0,
+                        journal_bytes: 0,
+                        flush_p50_us: 0,
+                        flush_p99_us: 0,
+                    })
+                    .collect(),
+            },
+            other => Answer::No {
+                why: format!("{other:?} is not for a worker to ask"),
+            },
+        }
+    }
+
+    fn claimed(&self, saves: &Saves, at: At) -> Answer {
+        let begun = saves.begun.clone().unwrap();
+        Answer::Claimed {
+            term: saves.term,
+            at,
+            dir: self.dir.display().to_string(),
+            token: begun.token,
+            keepers: begun.keepers,
+        }
+    }
+
+    /// The keeper of `to` claims `machine`, whose server `was` fell silent.
+    fn claims(&self, to: &str, machine: &str, was: &str) {
+        let term = {
+            let mut has = self.has.lock().unwrap();
+            let saves = has.machines.get_mut(machine).unwrap();
+            saves.term += 1;
+            saves.to = to.to_owned();
+            saves.claimed = true;
+            saves.term
+        };
+        for worker in &self.gone.lock().unwrap()[to] {
+            let _ = worker.send(Answer::Gone {
+                machine: machine.to_owned(),
+                was: was.to_owned(),
+                term,
+                at: At::default(),
+            });
+        }
+    }
+
+    fn claims_of(&self, node: &str) -> usize {
+        self.has
+            .lock()
+            .unwrap()
+            .asked
+            .iter()
+            .filter(|(of, ask)| of == node && matches!(ask, Ask::Claim { .. }))
+            .count()
+    }
+
+    fn has(&self, machine: &str) -> bool {
+        self.has.lock().unwrap().machines.contains_key(machine)
+    }
+}
+
+/// One worker with its storage server and its vmms.
+struct Side {
+    local: Arc<Local>,
+    processes: Arc<FakeProcesses>,
+    here: Arc<Mutex<Here>>,
+    storage: FakeStorage,
+    keeper: PathBuf,
+    directory: PathBuf,
+    working: Option<(
+        CancellationToken,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    )>,
+}
+
+impl Side {
+    async fn start(&mut self) {
+        let stop = CancellationToken::new();
+        let link_at = self.directory.join("link.sock");
+        let _ = std::fs::remove_file(&link_at);
+        let (at, serving, storage) = (link_at.clone(), stop.clone(), self.storage.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                serving,
+            )
+            .await
+        });
+        let worker = Worker::new(Parts {
+            cluster: self.local.clone(),
+            link: Link::open(link_at, self.local.clone()),
+            memory: Arc::new(FakeMemory::default()),
+            processes: self.processes.clone(),
+            paths: Paths {
+                vmm: "virtax-vmm".into(),
+                vmms: self.directory.join("vmm"),
+                blocks: self.directory.join("blocks.sock"),
+                held: self.directory.join("held.json"),
+                taps: "vx".into(),
+            },
+            spare: 1,
+            sockets: Sockets::default(),
+            maker: None,
+            network: None,
+            nets: nets(),
+        })
+        .unwrap()
+        .with_keeper(self.keeper.clone());
+        self.working = Some((stop.clone(), tokio::spawn(worker.work(stop))));
+    }
+
+    async fn stop(&mut self) {
+        if let Some((stop, working)) = self.working.take() {
+            stop.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(10), working).await;
+        }
+    }
+
+    /// How each vmm here that has `machine` keeps it, while it does.
+    fn vmms(&self, machine: &str) -> Vec<Option<vmm::Kept>> {
+        self.processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .map(|held| held.kept.clone())
+            .collect()
+    }
+
+    /// The vmm of `machine` ends by itself, as one that is killed, or that its keepers refuse.
+    fn vmm_dies(&self, machine: &str) {
+        self.processes
+            .running
+            .lock()
+            .unwrap()
+            .retain(|_, (stop, vmm)| {
+                let its = vmm
+                    .0
+                    .lock()
+                    .unwrap()
+                    .holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine);
+                if its {
+                    stop.cancel();
+                }
+                !its
+            });
+    }
+
+    fn disk_orders(&self) -> Vec<(&'static str, String)> {
+        self.here.lock().unwrap().disks.clone()
+    }
+
+    fn drops(&self) -> usize {
+        self.here.lock().unwrap().dropped.len()
+    }
+}
+
+struct Three {
+    _directory: tempfile::TempDir,
+    local: Arc<Local>,
+    keepers: Keepers,
+    sides: Vec<Side>,
+}
+
+impl Three {
+    /// Three workers, the first with machine "m" running on it.
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Arc::new(
+            Local::open(
+                "worker-0".into(),
+                directory.path().join("record.json"),
+                || State::new(64 * MIB, Vec::new()),
+            )
+            .unwrap(),
+        );
+        let keepers = Keepers {
+            dir: directory.path().to_owned(),
+            ..Default::default()
+        };
+        let mut sides = Vec::new();
+        for node in NODES {
+            let own = directory.path().join(node);
+            std::fs::create_dir_all(&own).unwrap();
+            let local = match node {
+                "worker-0" => local.clone(),
+                _ => Arc::new(local.beside(node.into())),
+            };
+            let here: Arc<Mutex<Here>> = Arc::default();
+            keepers.disks.lock().unwrap().push(here.clone());
+            let mut side = Side {
+                storage: FakeStorage {
+                    cluster: local.clone(),
+                    kept: Arc::default(),
+                    here: here.clone(),
+                    lives: Arc::default(),
+                },
+                local,
+                processes: Arc::new(FakeProcesses::default()),
+                here,
+                keeper: keepers.serve(node),
+                directory: own,
+                working: None,
+            };
+            side.start().await;
+            sides.push(side);
+        }
+        let three = Self {
+            _directory: directory,
+            local,
+            keepers,
+            sides,
+        };
+        want(
+            &three.local,
+            Want::Volume {
+                volume: "m.root".into(),
+                size: 64 * MIB,
+                over: Vec::new(),
+            },
+        )
+        .await;
+        want(
+            &three.local,
+            Want::Create {
+                machine: "m".into(),
+                shape: Shape {
+                    cpus: 1,
+                    memory: 64 * MIB,
+                    boot: "root".into(),
+                    nets: eth0("10.64.0.3"),
+                },
+                boot: Boot::Kernel {
+                    kernel: "/kernel".into(),
+                    command_line: String::new(),
+                    assets: None,
+                },
+                disks: vec![Disk {
+                    name: "root".into(),
+                    volume: "m.root".into(),
+                }],
+                begin: None,
+            },
+        )
+        .await;
+        want(&three.local, phase_of("m", Phase::Running)).await;
+        three
+    }
+
+    async fn protected() -> Self {
+        let three = Self::new().await;
+        three.protect();
+        three
+            .until("it is protected", |three| three.term() > 0)
+            .await;
+        three
+    }
+
+    /// The cluster wants it protected, and chose its keepers.
+    fn protect(&self) {
+        self.change(|m| {
+            m.protected = Some(Protected {
+                keepers: NODES.map(NodeName::from).to_vec(),
+                ..Default::default()
+            });
+        });
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Machine)) {
+        self.local
+            .change(|state| change(state.machines.get_mut(&MachineId::from("m")).unwrap()))
+            .unwrap();
+    }
+
+    fn m(&self) -> Machine {
+        self.local.state().machines[&MachineId::from("m")].clone()
+    }
+
+    fn term(&self) -> u64 {
+        self.m().protected.map_or(0, |kept| kept.term)
+    }
+
+    async fn until(&self, what: &str, holds: impl Fn(&Self) -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+            while !holds(self) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        if waited.await.is_err() {
+            panic!(
+                "waited 10 s until {what}; the machine: {:?}; its vmms: {:?}",
+                self.m(),
+                self.sides
+                    .iter()
+                    .map(|side| side.vmms("m"))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Every vmm of the machine, on whichever worker, must be one that keeps it: a boot would lose what was promised.
+    #[track_caller]
+    fn never_booted(&self) {
+        for side in &self.sides {
+            for kept in side.vmms("m") {
+                assert!(kept.is_some(), "the machine was booted from its volumes");
+            }
+        }
+    }
+
+    async fn end(mut self) {
+        for side in &mut self.sides {
+            side.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_machine_wanted_protected_is_begun_with_its_three_keepers_and_its_disks_stand_still() {
+    let three = Three::protected().await;
+    let m = three.m().protected.unwrap();
+    assert_eq!(m.term, 1);
+    let live = three.local.state().volumes[&VolumeName::from("m.root")]
+        .live
+        .clone()
+        .unwrap();
+    assert_eq!(
+        m.volumes,
+        [(
+            VolumeName::from("m.root"),
+            LiveLeft {
+                layer: live,
+                end: 0,
+                sequence: 0
+            }
+        )]
+    );
+    let kept = three.sides[0].vmms("m")[0].clone().unwrap();
+    assert_eq!((kept.term, kept.on.as_str()), (1, "worker-0"));
+    assert_eq!(kept.goes_on, None, "it ran on while it was begun");
+    assert_eq!(
+        kept.keepers
+            .iter()
+            .map(|keeper| (keeper.name.as_str(), keeper.at.as_str()))
+            .collect::<Vec<_>>(),
+        NODES.map(|node| (node, "127.0.0.1:7410"))
+    );
+    assert_eq!(three.sides[0].here.lock().unwrap().released, ["m.root"]);
+    three
+        .until("the other two follow its disk", |three| {
+            three.sides[1..].iter().all(|side| {
+                side.disk_orders()
+                    .contains(&("follow", String::from("m.root")))
+            })
+        })
+        .await;
+    assert!(
+        three.sides[0]
+            .disk_orders()
+            .iter()
+            .all(|(what, _)| *what != "resume"),
+        "nothing lets its disk take writes while it is protected"
+    );
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_vmm_that_ends_alone_is_followed_at_once_by_one_that_goes_on_from_the_newest_save() {
+    let three = Three::protected().await;
+    let since = Instant::now();
+    three.sides[0].vmm_dies("m");
+    three
+        .until("it goes on", |three| {
+            three.never_booted();
+            three.term() == 2
+        })
+        .await;
+    assert!(
+        since.elapsed() < Duration::from_millis(900),
+        "another keeper claims it after a second: {:?}",
+        since.elapsed()
+    );
+    let kept = three.sides[0].vmms("m")[0].clone().unwrap();
+    let from = kept.goes_on.unwrap();
+    assert_eq!((kept.term, from.term, from.save), (2, 1, 7));
+    assert_eq!(from.from, three.keepers.dir.display().to_string());
+    assert!(
+        three.sides[0].processes.taken_states().is_empty(),
+        "the vmm reads the state where it goes on from: it is not in the form of a saved one"
+    );
+    assert_eq!(three.m().phase, Phase::Running);
+    assert_eq!(three.sides[0].drops(), 0, "its disks stay");
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_worker_started_again_keeps_the_vmm_it_finds_and_goes_on_with_a_machine_that_has_none() {
+    let mut three = Three::protected().await;
+    three.sides[0].stop().await;
+    three.sides[0].start().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(three.sides[0].vmms("m").len(), 1);
+    assert_eq!(three.keepers.claims_of("worker-0"), 1, "nothing began anew");
+    three.sides[0].stop().await;
+    three.sides[0].vmm_dies("m");
+    three.sides[0].start().await;
+    three
+        .until("it goes on", |three| {
+            three.never_booted();
+            three.term() == 2
+        })
+        .await;
+    three.end().await;
+}
+
+/// The one hook: a protected machine is never booted, however long its keepers cannot say what its newest save is.
+#[tokio::test]
+async fn while_its_keepers_say_no_a_protected_machine_waits_and_says_why_and_is_not_booted() {
+    let three = Three::protected().await;
+    three.keepers.has.lock().unwrap().no = Some(String::from("only one of three is there"));
+    three.sides[0].vmm_dies("m");
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        three.never_booted();
+        assert!(three.sides[0].vmms("m").is_empty());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    says_why(&three, "only one of three is there").await;
+    assert_eq!(three.m().phase, Phase::Running, "it is not said stopped");
+    assert_eq!(
+        three.sides[0].drops(),
+        0,
+        "and its disk is not let go as idle"
+    );
+    three.keepers.has.lock().unwrap().no = None;
+    three
+        .until("it goes on", |three| {
+            three.never_booted();
+            three.term() == 2
+        })
+        .await;
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_silent_servers_machine_goes_on_at_the_keeper_that_claimed_it_and_ends_where_it_was() {
+    let mut three = Three::protected().await;
+    let since = Instant::now();
+    three.keepers.claims("worker-2", "m", "worker-0");
+    three
+        .until("it runs there", |three| {
+            three.sides[2]
+                .vmms("m")
+                .iter()
+                .flatten()
+                .any(|kept| kept.goes_on.is_some())
+        })
+        .await;
+    assert!(
+        since.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        since.elapsed()
+    );
+    assert_eq!(three.m().on, Some("worker-2".into()));
+    assert_eq!(three.sides[2].vmms("m")[0].as_ref().unwrap().term, 2);
+    assert!(
+        three.sides[2].here.lock().unwrap().held.contains("m.root"),
+        "its disk is opened there as one that takes no write"
+    );
+    assert_eq!(
+        crate::work::redirect::flips::tapped("worker-2", "m").len(),
+        1,
+        "what is sent to it goes to its tap there, before it runs"
+    );
+    // The first worker was there all the time: it ends what it has, gives its disk up as it is, and says nothing.
+    three
+        .until("nothing is left where it was", |three| {
+            three.sides[0].vmms("m").is_empty()
+                && three.sides[0]
+                    .disk_orders()
+                    .contains(&("give up", String::from("m.root")))
+        })
+        .await;
+    assert_eq!(three.sides[0].drops(), 0);
+    assert_eq!(three.m().phase, Phase::Running);
+    assert_eq!(three.keepers.claims_of("worker-0"), 1);
+    // And from there it goes on to a third.
+    three.sides[2].stop().await;
+    three.sides[2].vmm_dies("m");
+    three.keepers.claims("worker-1", "m", "worker-2");
+    three
+        .until("it runs on the third", |three| {
+            three.never_booted();
+            three.term() == 3 && !three.sides[1].vmms("m").is_empty()
+        })
+        .await;
+    // The one that was away when it was taken over leaves it alone too.
+    three.sides[2].start().await;
+    three
+        .until("the returning worker gives its disk up", |three| {
+            three.sides[2]
+                .disk_orders()
+                .contains(&("give up", String::from("m.root")))
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(three.sides[2].vmms("m").is_empty());
+    assert_eq!(three.sides[2].drops(), 0);
+    assert_eq!(three.m().on, Some("worker-1".into()));
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_takeover_the_cluster_refuses_runs_nothing() {
+    let three = Three::protected().await;
+    three.change(|m| m.protected.as_mut().unwrap().keepers = vec!["worker-0".into()]);
+    three.keepers.claims("worker-1", "m", "worker-0");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(three.sides[1].vmms("m").is_empty());
+    assert_eq!(three.keepers.claims_of("worker-1"), 0);
+    assert_eq!(three.m().on, Some("worker-0".into()));
+    three.end().await;
+}
+
+/// Waited for: the reasons are the program's own, and other tests here have a machine of this name too.
+async fn says_why(three: &Three, why: &str) {
+    three
+        .until(&format!("the machine says {why:?}"), |_| {
+            crate::waiting::reason(&"m".into(), crate::waiting::Source::Worker)
+                .is_some_and(|said| said.contains(why))
+        })
+        .await;
+}
+
+fn stop(three: &Three) {
+    three.change(|m| m.wanted = Phase::Stopped);
+}
+
+async fn stopped(three: &Three) {
+    three
+        .until("it is stopped", |three| {
+            three.m().phase == Phase::Stopped && !three.keepers.has("m")
+        })
+        .await;
+    let settled = three.sides[0].processes.settled.lock().unwrap().clone();
+    let last = settled
+        .last()
+        .expect("what was kept is written to its disk");
+    assert_eq!(
+        (last.volume.as_str(), last.block.as_str()),
+        ("m.root", "root")
+    );
+    assert!(last.data.ends_with("disk-0") && last.map.ends_with("disk-0.map"));
+    let orders = three.sides[0].disk_orders();
+    assert!(
+        orders.contains(&("resume", String::from("m.root"))),
+        "its disk takes writes again before: {orders:?}"
+    );
+    assert!(three.sides[0].drops() > 0, "and it is let go after");
+    assert_eq!(
+        three.keepers.has.lock().unwrap().forgot["m"],
+        0,
+        "its keepers forget it before anybody else may write its disk"
+    );
+    assert_eq!(three.term(), 0, "nobody opens it from its old end");
+}
+
+#[tokio::test]
+async fn a_stop_writes_what_was_kept_to_the_disks_before_they_are_let_go() {
+    let three = Three::protected().await;
+    stop(&three);
+    stopped(&three).await;
+    // Wanted again it boots, from volumes that have everything, and is protected anew.
+    three.protect();
+    three.change(|m| {
+        m.wanted = Phase::Running;
+        m.on = Some("worker-0".into());
+    });
+    three
+        .until("it is protected anew", |three| three.term() == 1)
+        .await;
+    assert_eq!(three.sides[0].vmms("m")[0].as_ref().unwrap().goes_on, None);
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_stop_that_is_cut_off_is_done_from_its_beginning_and_lets_nothing_go_before() {
+    let mut three = Three::protected().await;
+    let fails = three.sides[0].processes.settles_fail.clone();
+    fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    stop(&three);
+    three
+        .until("it is tried", |three| {
+            !three.sides[0].processes.settled.lock().unwrap().is_empty()
+        })
+        .await;
+    assert_eq!(three.sides[0].drops(), 0);
+    assert_ne!(three.m().phase, Phase::Stopped);
+    assert!(three.keepers.has("m"), "what is not written yet stays kept");
+    three.sides[0].stop().await;
+    fails.store(false, std::sync::atomic::Ordering::SeqCst);
+    three.sides[0].start().await;
+    stopped(&three).await;
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_stopped_while_its_vmm_is_gone_or_its_keepers_are_away_loses_nothing() {
+    let three = Three::protected().await;
+    three.keepers.has.lock().unwrap().no = Some(String::from("only one of three is there"));
+    three.sides[0].vmm_dies("m");
+    three
+        .until("its vmm is gone", |three| {
+            three.sides[0].vmms("m").is_empty()
+        })
+        .await;
+    stop(&three);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_ne!(
+        three.m().phase,
+        Phase::Stopped,
+        "its last writes are not here"
+    );
+    assert_eq!(three.sides[0].drops(), 0);
+    three.keepers.has.lock().unwrap().no = None;
+    stopped(&three).await;
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_unprotected_runs_on_with_its_disks_taking_writes_and_no_keeper_has_it() {
+    let three = Three::protected().await;
+    three.change(|m| m.protected.as_mut().unwrap().ending = true);
+    three
+        .until("it is protected no more", |three| {
+            three.m().protected.is_none()
+        })
+        .await;
+    assert_eq!(
+        three.sides[0].vmms("m"),
+        [None],
+        "its vmm runs on, keeping nothing"
+    );
+    assert!(!three.keepers.has("m"));
+    assert!(
+        three.sides[0]
+            .disk_orders()
+            .contains(&("resume", String::from("m.root")))
+    );
+    // From here on it is a machine like any other: its volumes have everything.
+    three.sides[0].vmm_dies("m");
+    let claims = three.keepers.claims_of("worker-0");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(three.keepers.claims_of("worker-0"), claims);
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_that_ended_before_its_keepers_had_it_whole_boots() {
+    let mut three = Three::protected().await;
+    three.sides[0].stop().await;
+    three.sides[0].vmm_dies("m");
+    // As it is when its server dies between the vmm's beginning and its first whole save.
+    three.change(|m| {
+        let kept = m.protected.as_mut().unwrap();
+        (kept.term, kept.volumes) = (0, Vec::new());
+    });
+    let held = three.sides[0].directory.join("held.json");
+    let was = std::fs::read_to_string(&held).unwrap();
+    assert!(was.contains("\"kept\": true"), "{was}");
+    std::fs::write(&held, was.replace("\"kept\": true", "\"kept\": false")).unwrap();
+    three
+        .keepers
+        .has
+        .lock()
+        .unwrap()
+        .machines
+        .get_mut("m")
+        .unwrap()
+        .never_whole = true;
+    three.sides[0].start().await;
+    three
+        .until("it is protected anew", |three| three.term() == 1)
+        .await;
+    assert_eq!(three.sides[0].vmms("m")[0].as_ref().unwrap().goes_on, None);
+    three.end().await;
+}
+
+/// What the keepers forgot is all in the volumes: the one case besides a machine never whole in which one that was protected
+/// boots, and nothing is written over its volumes.
+#[tokio::test]
+async fn a_machine_its_keepers_forgot_boots_or_has_its_disks_let_go_and_nothing_is_written_back() {
+    for wanted in [Phase::Running, Phase::Stopped] {
+        let mut three = Three::protected().await;
+        three.sides[0].stop().await;
+        three.sides[0].vmm_dies("m");
+        three.keepers.answer(
+            "worker-0",
+            Ask::Drop {
+                machine: String::from("m"),
+            },
+        );
+        three.change(|m| m.wanted = wanted);
+        three.sides[0].start().await;
+        match wanted {
+            Phase::Running => {
+                three
+                    .until("it is protected anew", |three| {
+                        three.term() == 1
+                            && three.sides[0]
+                                .vmms("m")
+                                .iter()
+                                .flatten()
+                                .any(|kept| kept.goes_on.is_none())
+                    })
+                    .await;
+            }
+            _ => {
+                three
+                    .until("it is stopped", |three| three.m().phase == Phase::Stopped)
+                    .await;
+                assert!(three.sides[0].drops() > 0);
+            }
+        }
+        assert!(three.sides[0].processes.settled.lock().unwrap().is_empty());
+        three.end().await;
+    }
+}
+
+#[tokio::test]
+async fn a_keeper_forgets_a_machine_the_cluster_does_not_have_it_keep_and_no_other() {
+    let three = Three::protected().await;
+    {
+        let mut has = three.keepers.has.lock().unwrap();
+        has.machines.insert(
+            String::from("m-removed"),
+            Saves {
+                term: 4,
+                to: String::from("worker-1"),
+                ..Default::default()
+            },
+        );
+    }
+    three
+        .until("the one that was removed is forgotten", |three| {
+            !three.keepers.has("m-removed")
+        })
+        .await;
+    assert!(three.keepers.has("m"));
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_stop_lets_no_disk_go_while_only_one_keeper_forgot_the_machine_and_says_so() {
+    let three = Three::protected().await;
+    three.keepers.has.lock().unwrap().alone = true;
+    stop(&three);
+    three
+        .until("one keeper forgot it", |three| !three.keepers.has("m"))
+        .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_ne!(three.m().phase, Phase::Stopped);
+    assert_eq!(three.sides[0].drops(), 0);
+    says_why(&three, "no other keeper is in reach").await;
+    three.keepers.has.lock().unwrap().alone = false;
+    stopped(&three).await;
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_whose_first_save_is_not_confirmed_is_not_said_protected() {
+    let three = Three::new().await;
+    let late = &three.sides[0].processes.starts.saves_late;
+    late.store(true, std::sync::atomic::Ordering::SeqCst);
+    three.protect();
+    three
+        .until("it is being saved", |three| {
+            three.sides[0].vmms("m").iter().flatten().count() == 1
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(three.term(), 0);
+    assert!(three.sides[0].here.lock().unwrap().released.is_empty());
+    for (_, vmm) in three.sides[0].processes.running.lock().unwrap().values() {
+        vmm.0.lock().unwrap().confirmed = 1;
+    }
+    three
+        .until("it is protected", |three| three.term() == 1)
+        .await;
+    assert_eq!(three.keepers.claims_of("worker-0"), 1, "begun once");
+    three.end().await;
+}
