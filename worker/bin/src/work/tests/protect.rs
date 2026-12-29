@@ -1069,6 +1069,24 @@ impl Three {
 #[tokio::test]
 async fn a_copy_stands_by_at_each_other_keeper_and_is_no_machine_of_that_worker() {
     let three = Three::standing_by().await;
+    let regions = |side: &Side| -> Vec<_> {
+        let memory = side.memory.0.lock().unwrap();
+        memory.regions.keys().cloned().collect()
+    };
+    let made: Vec<_> = three.sides[1..].iter().map(regions).collect();
+    // Pass after pass it is the same one: none takes it for something a machine left here.
+    for _ in 0..5 {
+        three.change(|_| {});
+        for side in &three.sides[1..] {
+            side.shared.as_ref().unwrap().look_at_once(&"m".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for (side, made) in three.sides[1..].iter().zip(made) {
+        assert_eq!(regions(side), made);
+        assert_eq!(side.standbys("m"), (1, false));
+        assert!(side.processes.ended_within.lock().unwrap().is_empty());
+    }
     for side in &three.sides[1..] {
         assert_eq!(side.memory.0.lock().unwrap().regions.len(), 1);
         assert!(side.local.registered().iter().all(|change| !matches!(
@@ -1214,10 +1232,13 @@ async fn a_copy_of_an_earlier_protection_is_never_gone_on_in() {
     three.sides[0].stop().await;
     three.change(|m| m.protected.as_mut().unwrap().token = String::from("another one"));
     three
-        .until("the first copy is ended and another one stands by", |three| {
-            let ended = three.sides[1].processes.ended_within.lock().unwrap().len();
-            ended == 1 && three.sides[1].standbys("m") == (1, false)
-        })
+        .until(
+            "the first copy is ended and another one stands by",
+            |three| {
+                let ended = three.sides[1].processes.ended_within.lock().unwrap().len();
+                ended == 1 && three.sides[1].standbys("m") == (1, false)
+            },
+        )
         .await;
     assert_ne!(first, "another one");
     three.end().await;
@@ -1383,11 +1404,11 @@ async fn open_connections_told_before_a_takeover_are_known_before_the_machine_ru
             if refuses {
                 while since.elapsed() < Duration::from_secs(5)
                     && !starts
-                    .events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|did| did == "start")
+                        .events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|did| did == "start")
                 {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }

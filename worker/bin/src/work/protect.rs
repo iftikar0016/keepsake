@@ -239,7 +239,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         });
     }
 
-    fn look_at_once(&self, id: &MachineId) {
+    pub(super) fn look_at_once(&self, id: &MachineId) {
         lock(&self.try_now).insert(id.clone());
         lock(&self.look_now).insert(id.clone());
         let _ = self.wake.send(());
