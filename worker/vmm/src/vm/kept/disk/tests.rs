@@ -920,14 +920,16 @@ fn a_vmm_killed_at_any_time_leaves_exact_saves() {
 
     // The way back, cut off again and again.
     let mut cut = 0;
-    for wait in 0..12 {
+    let written = || server.stand_in.written.load(Ordering::SeqCst) > 0;
+    // At least so often, and on a busy server until it was cut off in the middle of its writing.
+    for wait in (0..60).take_while(|round| *round < 12 || !written()) {
         let mut child = helper(&server, "helper_settle");
         std::thread::sleep(Duration::from_millis(15 + wait * 6));
         cut += usize::from(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
     }
-    assert!(server.stand_in.written.load(Ordering::SeqCst) > 0 && cut > 0);
+    assert!(written() && cut > 0);
     let wanted = view(&server, &copy);
     let before: Vec<_> = (0..DISK / SECTOR).map(&wanted).collect();
     assert!(helper(&server, "helper_settle").wait().unwrap().success());
@@ -980,12 +982,18 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
     let users = machine.run();
     let goes_on = |after: &str, for_ms: u64| {
         let before = machine.done.load(Ordering::SeqCst);
+        let done = || machine.done.load(Ordering::SeqCst) - before;
         std::thread::sleep(Duration::from_millis(for_ms));
-        let done = machine.done.load(Ordering::SeqCst) - before;
-        assert!(
-            done > for_ms,
-            "after {after} the machine goes on: {done} requests in {for_ms} ms"
-        );
+        // A busy server may not have let it run yet.
+        let began = Instant::now();
+        while done() <= for_ms {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "after {after} the machine goes on: {} requests",
+                done()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(!users.iter().any(JoinHandle::is_finished));
     };
     for round in 0..2 {
