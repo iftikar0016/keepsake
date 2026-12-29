@@ -543,6 +543,10 @@ impl Try {
     }
 
     async fn protect(&self, monitor: &mut Monitor, on: usize) -> KeptNow {
+        self.protect_at(monitor, on, None).await
+    }
+
+    async fn protect_at(&self, monitor: &mut Monitor, on: usize, pace: Option<Pace>) -> KeptNow {
         static BEGUN: AtomicU32 = AtomicU32::new(0);
         let begin = wire::Begin {
             token: format!("token-{}", BEGUN.fetch_add(1, Ordering::SeqCst)),
@@ -552,7 +556,10 @@ impl Try {
         monitor
             .client
             .protect(ProtectRequest {
-                kept: Some(self.kept(&claimed, on)),
+                kept: Some(Kept {
+                    pace,
+                    ..self.kept(&claimed, on)
+                }),
             })
             .await
             .unwrap_or_else(|error| panic!("{error}\n{}", self.logs()))
@@ -593,6 +600,78 @@ async fn a_machine_is_protected_and_no_more_again_and_again_while_it_runs() {
         connection.close()
     );
     drop(monitor.program);
+}
+
+/// Its saves follow each other as closely as they can, so that one is always near as what its disk wrote is put into the volume.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn protection_ends_though_a_save_is_under_way() {
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    let pace = Pace {
+        least_us: 100,
+        most_us: 100,
+        still: 1000,
+    };
+    for round in 0..60 {
+        trial.protect_at(&mut monitor, round % 3, Some(pace)).await;
+        let ended = monitor.client.unprotect(UnprotectRequest {});
+        tokio::time::timeout(WITHIN, ended)
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: it hangs\n{}", trial.logs()))
+            .unwrap_or_else(|error| panic!("round {round}: {error}\n{}", trial.logs()));
+        trial
+            .goes_on(&format!("the end of protection {round}"))
+            .await;
+        trial.keeper(round % 3).forget(NAME).unwrap();
+    }
+    drop(monitor.program);
+}
+
+/// Stopped before any keeper has it whole, only its monitor has what its disk was told since its protection began.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn a_machine_stopped_before_its_keepers_have_it_loses_nothing_of_its_disk() {
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    let begin = wire::Begin {
+        token: "token".into(),
+        keepers: trial.named.clone(),
+    };
+    let claimed = trial.keeper(0).claim(NAME, Some(begin), WITHIN).unwrap();
+    trial.keepers.clear();
+    let kept = Some(trial.kept(&claimed, 0));
+    let mut client = monitor.client.clone();
+    let protecting = tokio::spawn(async move { client.protect(ProtectRequest { kept }).await });
+    let volume = || std::fs::read(trial.dir.path().join("volume")).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = volume();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(before == volume(), "it is written beside the volume");
+    let began = Instant::now();
+    monitor
+        .client
+        .stop(StopRequest { grace: None })
+        .await
+        .unwrap();
+    println!("virtax-try: stopped in {:?}", began.elapsed());
+    assert!(
+        before != volume(),
+        "what it wrote is lost\n{}",
+        trial.logs()
+    );
+    protecting.abort();
+    // The console of a run that is over holds nothing of the next one's back.
+    trial.heard.cut_off();
+    trial.heard.starts_again();
+    monitor
+        .client
+        .start(StartRequest::default())
+        .await
+        .unwrap_or_else(|error| panic!("{error}\n{}", trial.logs()));
+    trial.goes_on("a start after it").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -716,6 +795,15 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
     // Its last save is with its keepers, for what its disk was told.
     let claimed = trial.keeper(2).claim(NAME, None, WITHIN).unwrap();
     assert!(claimed.at.save > 0);
+    // Started again it is not protected, and heard at once.
+    trial.heard.cut_off();
+    trial.heard.starts_again();
+    monitor
+        .client
+        .start(StartRequest::default())
+        .await
+        .unwrap_or_else(|error| panic!("{error}\n{}", trial.logs()));
+    trial.goes_on("a start after its end").await;
     drop((trial.keepers, trial.net));
 }
 
@@ -752,6 +840,11 @@ async fn taken_over(trial: &mut Try, mut monitor: Monitor, rounds: usize) -> Mon
             trial.keeper_is_up(on);
             trial.goes_on("a keeper started again").await;
             trial.is_ready(&mut standby).await;
+        }
+        let began = Instant::now();
+        while watched.as_ref().is_some_and(|watched| !watched.now().ready) {
+            assert!(began.elapsed() < WITHIN, "the one looked at is not ready");
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         tokio::time::sleep(Duration::from_millis(roll(60))).await;
         let died = monitor.program.dies();

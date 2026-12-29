@@ -32,7 +32,7 @@ impl Shared {
         let Some(ring) = self.volume.rings().get(self.lanes.len()) else {
             return Ok(());
         };
-        let before = self.store.begin_back();
+        let (number, before) = self.store.begin_back();
         let until = Instant::now() + CONFIRMED_WITHIN;
         while !self.store.back_confirmed() {
             if Instant::now() > until {
@@ -42,7 +42,9 @@ impl Shared {
             self.store.wait();
         }
         let mut ring = ring.lock().unwrap_or_else(PoisonError::into_inner);
-        copy(&mut ring, &self.store, Some(&before)).inspect_err(|_| self.store.give_up_back())
+        copy(&mut ring, &self.store, Some(&before)).inspect_err(|_| self.store.give_up_back())?;
+        self.store.back_is_through(number);
+        Ok(())
     }
 
     /// With the disk quiesced and its machine's last save confirmed: writes what is left, and flushes. From then on the

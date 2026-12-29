@@ -13,6 +13,8 @@ use crate::wire::{Answer, Ask, At, Begin, HEAD, Keeper, Kept, Kind, said, says};
 pub const SOCKET: &str = "/run/virtax/keeper.sock";
 /// No answer of a keeper is larger.
 const MOST: u64 = 16 << 20;
+/// How long the answer to a [`Client::follow`] is waited for.
+const FOLLOWED: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct Client(PathBuf);
@@ -108,6 +110,8 @@ impl Client {
     pub fn follow(&self, machine: &str) -> Result<(PathBuf, At, UnixStream)> {
         let machine = machine.to_owned();
         let mut stream = self.connect()?;
+        // Whoever stands by is waited for when it is to go on or to end.
+        stream.set_read_timeout(Some(FOLLOWED))?;
         stream.write_all(&says(Kind::Ask, 0, &Ask::Follow { machine }))?;
         match answer(&mut stream).context("the keeper did not answer")? {
             Answer::Following { memory, at } => Ok((memory.into(), at, stream)),
@@ -160,4 +164,19 @@ fn answer(stream: &mut UnixStream) -> Result<Answer> {
     let body = &blocks[HEAD..HEAD + head.length as usize];
     head.holds(body)?;
     Ok(said(body)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_keeper_that_never_answers_is_not_followed_for_ever() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        let _hangs = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (done, is_done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(Client::new(socket).follow("mch_try").is_err()));
+        assert_eq!(is_done.recv_timeout(4 * FOLLOWED), Ok(true));
+    }
 }

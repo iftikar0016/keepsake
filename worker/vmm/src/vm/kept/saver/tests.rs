@@ -573,7 +573,7 @@ fn the_keepers_have_what_the_machine_has_whatever_happens_to_them() {
     let (mut running, subject) = Running::new(None, None, &outside, 1);
     running.goes();
     std::thread::sleep(Duration::from_millis(50));
-    let saver = Saver::start(subject, &kept(1, None, keepers)).expect("it starts");
+    let mut saver = Saver::start(subject, &kept(1, None, keepers)).expect("it starts");
     saver.protected(SOON).expect("protected");
     trouble(&outside, time, &mut dice);
     nothing_wrong(&outside);
@@ -583,7 +583,10 @@ fn the_keepers_have_what_the_machine_has_whatever_happens_to_them() {
 
     // The guest reboots.
     running.stops();
+    saver.rests();
     let before = saver.now().taken;
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(saver.now().taken, before, "a save while it rests");
     let (next, subject) = Running::new(None, Some(&running), &outside, 11);
     let saver = saver.rebooted(subject).expect("it goes on");
     running = next;
@@ -977,4 +980,36 @@ fn the_runs_are_the_ones_of_the_memory() {
     let runs = Memory::new(&made.guest, 0).expect("room").runs();
     assert_eq!(runs[0], Run { at: 0, size: SIZE });
     assert_eq!((runs.len(), runs[1].size), (2, mem::BLOCK));
+}
+
+/// Whatever becomes of the thread that takes the saves, a machine that is saved no more does not go on in silence, with its
+/// keepers told that it lives: its vmm ends, and another one goes on.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_vmm_that_can_save_no_more_ends() {
+    const INSIDE: &str = "VIRTAX_TRY_PANIC";
+    if std::env::var_os(INSIDE).is_some() {
+        let directory = std::env::current_dir().expect("a directory");
+        let outside = outside(&directory, &Arc::default());
+        let (running, mut subject) = Running::new(None, None, &outside, 91);
+        let (mut state, mut asked) = (subject.state, 0);
+        subject.state = Box::new(move |shuts| {
+            asked += 1;
+            assert!(asked < 30, "told to panic");
+            state(shuts)
+        });
+        running.goes();
+        let _saver = Saver::start(subject, &kept(1, None, &outside.keepers)).expect("it starts");
+        std::thread::sleep(SOON);
+        std::process::exit(2);
+    }
+    let directory = tempfile::tempdir().expect("a directory");
+    let ended = std::process::Command::new(std::env::current_exe().expect("this program"))
+        .current_dir(directory.path())
+        .args(["--ignored", "--exact"])
+        .arg("vm::kept::saver::tests::a_vmm_that_can_save_no_more_ends")
+        .env(INSIDE, "1")
+        .status()
+        .expect("it runs");
+    assert_eq!(ended.code(), Some(1));
 }

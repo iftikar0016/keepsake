@@ -101,12 +101,15 @@ pub struct Saver {
     /// No more saves are to be taken.
     over: Arc<AtomicBool>,
     taking: Option<JoinHandle<Taker>>,
+    /// What that thread had, once it is stopped (`Saver::rests`).
+    rests: Option<Taker>,
     sending: Vec<JoinHandle<()>>,
 }
 
 impl Saver {
     /// Begins to save the machine, which may be running. With `kept.goes_on` the keepers have what it goes on from; without,
-    /// they get a full copy first, and until the first save is confirmed what the machine says goes out at once.
+    /// they get a full copy first. What the machine says goes out at once until the first save is taken, and from then on
+    /// waits: until two keepers have the full copy nobody hears it, as what its disks are told is with this vmm alone.
     ///
     /// With `kept.goes_on` the processors must not have run yet: what they wrote before this is in no log. What the vmm wrote
     /// is marked, and goes into the first save.
@@ -167,6 +170,7 @@ impl Saver {
             pace: Pace::of(kept.pace),
             over: Arc::default(),
             taking: None,
+            rests: None,
             sending: Vec::new(),
         };
         saver.sending = saver.links.start()?;
@@ -180,6 +184,7 @@ impl Saver {
             std::thread::Builder::new()
                 .name("virtax-saver".into())
                 .spawn(move || {
+                    let _vital = Vital;
                     taker.run(&links, pace, &over);
                     taker
                 })?,
@@ -223,10 +228,29 @@ impl Saver {
 
     /// No more saves are taken once this returns.
     fn no_more(&mut self) -> Option<Taker> {
+        if self.rests.is_some() {
+            return self.rests.take();
+        }
         self.over.store(true, Ordering::Release);
         self.bell.ring();
         self.links.wake();
         self.taking.take()?.join().ok()
+    }
+
+    /// Takes no save until the machine's next run (`Saver::rebooted`) or its `end`: its processors are about to go.
+    pub fn rests(&mut self) {
+        self.rests = self.no_more();
+    }
+
+    /// Gives up a machine that no keeper has whole yet, and that nobody can go on with: only this vmm has what its disks were
+    /// told, and is to write it to its volumes. Says whether it is given up; if not, everything goes on.
+    pub fn gives_up(&mut self) -> bool {
+        let given_up = self.links.give_up();
+        if given_up {
+            self.no_more();
+            self.links.let_out();
+        }
+        given_up
     }
 
     /// The machine ended by itself or was stopped, and its processors stay stopped: takes a last save, waits until it is
@@ -246,6 +270,8 @@ impl Saver {
             self.links.end(last, FORGET),
             "two keepers did not write down within {FORGET:?} that the machine ended"
         );
+        // All of it is confirmed, and this vmm's next run may be one that nobody saves.
+        self.links.let_out();
         Ok(())
     }
 
@@ -283,6 +309,21 @@ impl Drop for Saver {
         self.links.cut();
         for link in self.sending.drain(..) {
             let _ = link.join();
+        }
+    }
+}
+
+/// Held by a thread without which the machine is saved no more. Should it panic, this vmm ends: the keepers would go on
+/// hearing that the machine lives, and nobody would hear from it again.
+struct Vital;
+
+impl Drop for Vital {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::error!(
+                "a thread that saves the machine panicked: it goes on from its last save elsewhere"
+            );
+            std::process::exit(1);
         }
     }
 }

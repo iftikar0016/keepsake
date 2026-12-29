@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use virtax_keeper::wire::{self, At, HEAD, Head, Kind, PAGE, Piece, SECTOR};
 
+use super::Vital;
 use super::pages::{Memory, SLICE};
 use crate::vm::bus::lock;
 use crate::vm::kept::gate::Bell;
@@ -88,6 +89,8 @@ struct Talk {
     confirmed: u64,
     links: Vec<Link>,
     over: Over,
+    /// Whether a keeper may have the machine whole, of a machine that begins to be kept.
+    whole: bool,
     /// The keepers are asked to forget the machine: until it is known whether they did, no save is taken and no connection
     /// opened.
     forgetting: bool,
@@ -207,6 +210,7 @@ impl Links {
                 confirmed: from.save,
                 links,
                 over: Over::Not,
+                whole: false,
                 forgetting: false,
                 waiting: VecDeque::new(),
                 told: None,
@@ -232,7 +236,10 @@ impl Links {
                 let links = self.clone();
                 std::thread::Builder::new()
                     .name(format!("virtax-keeper-{index}"))
-                    .spawn(move || links.keep_up(index))
+                    .spawn(move || {
+                        let _vital = Vital;
+                        links.keep_up(index);
+                    })
             })
             .collect()
     }
@@ -432,6 +439,27 @@ impl Links {
         match wire::said(&body)? {
             wire::Answer::Dropped => Ok(()),
             other => anyhow::bail!("it answered {other:?}"),
+        }
+    }
+
+    /// Ends it all, if the machine began to be kept here and no keeper was ever told that it has it whole: then nobody can go
+    /// on with it, now or later. Says whether it did.
+    pub fn give_up(&self) -> bool {
+        {
+            let mut talk = lock(&self.talk);
+            if self.from != 0 || talk.whole {
+                return false;
+            }
+            talk.over = Over::Gone;
+        }
+        self.cut();
+        true
+    }
+
+    /// Nothing the machine says is held back any more.
+    pub fn let_out(&self) {
+        for device in self.place().devices.iter() {
+            device.kept.hold(false);
         }
     }
 
@@ -638,8 +666,9 @@ impl Links {
                 .find(|frame| frame.after == newest)
                 .map(|frame| frame.number)
         });
-        let link = &mut talk.links[index];
         if let (Some(next), Some(newest)) = (next, newest) {
+            talk.whole = true;
+            let link = &mut talk.links[index];
             link.next = next;
             link.stage = Stage::Whole;
             drop(talk);
@@ -647,7 +676,8 @@ impl Links {
             self.has(index, newest.save);
             return None;
         }
-        // What it had is gone as the copy begins, so it counts for nothing.
+        // What it has does not count until the copy is whole.
+        let link = &mut talk.links[index];
         link.have = None;
         link.next = u64::MAX;
         link.stage = Stage::Copying;
@@ -736,10 +766,12 @@ impl Links {
                 Next::Save(save, frame) => {
                     stream.write_all(&frame)?;
                     let mut talk = lock(&self.talk);
+                    let given_up = talk.over == Over::Gone;
                     let link = &mut talk.links[index];
                     link.next = save + 1;
-                    if matches!(link.stage, Stage::Closing(at) if save > at) {
+                    if matches!(link.stage, Stage::Closing(at) if save > at) && !given_up {
                         link.stage = Stage::Whole;
+                        talk.whole = true;
                         copy = None;
                         drop(talk);
                         stream.write_all(&wire::frame(Kind::Whole, save, &[]))?;
@@ -763,7 +795,7 @@ impl Links {
     }
 
     /// Sends the next slice of a full copy. The first frame of a copy is always one of its own kinds, which tells the keeper
-    /// that what it had is over.
+    /// that the saves after it belong to a copy.
     fn copy(
         &self,
         index: usize,
