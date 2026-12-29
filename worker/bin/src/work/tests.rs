@@ -1089,6 +1089,8 @@ struct Held {
     why_ended: Option<String>,
     /// How it keeps its machine, while it does.
     kept: Option<vmm::Kept>,
+    /// The newest of its saves that two keepers have.
+    confirmed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1318,6 +1320,8 @@ struct StartsOf {
     /// machine's is stopped, as a real vmm stops its rings before its save
     /// answers.
     rings: Mutex<BTreeSet<String>>,
+    /// The first save of a machine is not confirmed yet.
+    saves_late: std::sync::atomic::AtomicBool,
 }
 
 type Starts = Arc<StartsOf>;
@@ -1355,6 +1359,7 @@ impl FakeVmm {
             faulted: held.why_ended.is_some(),
             kept: held.kept.as_ref().map(|kept| vmm::KeptNow {
                 term: kept.term,
+                confirmed: held.confirmed,
                 ..Default::default()
             }),
         }))
@@ -1481,6 +1486,7 @@ impl Vmm for FakeVmm {
                 .as_ref()
                 .and_then(|fittings| fittings.state.as_ref())
                 .map(|state| state.bytes.clone());
+            held.confirmed = 1;
             held.kept = request
                 .fittings
                 .as_ref()
@@ -1654,7 +1660,16 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::ProtectRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
-        self.0.lock().unwrap().kept = request.into_inner().kept;
+        {
+            let mut held = self.0.lock().unwrap();
+            held.kept = request.into_inner().kept;
+            held.confirmed = 1;
+        }
+        // As a vmm whose keepers do not have the machine within its patience: it goes on being saved.
+        if self.6.saves_late.load(std::sync::atomic::Ordering::SeqCst) {
+            self.0.lock().unwrap().confirmed = 0;
+            return Err(Status::unavailable("two keepers do not have it yet"));
+        }
         self.busy()
     }
 

@@ -12,7 +12,7 @@ use virtax_keeper::wire::{Answer, Ask, At, Begin, Keeper};
 use virtax_vmm as vmm;
 
 use super::redirect::Toward;
-use super::{Hand, LEFT_BEHIND, Saved, Shared, durable, fresh, lock, refused, unless_stopped};
+use super::{Hand, LEFT_BEHIND, Shared, durable, fresh, lock, refused, unless_stopped};
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
@@ -53,7 +53,6 @@ pub(super) struct GoesOn {
     dir: PathBuf,
     token: String,
     keepers: Vec<Keeper>,
-    pub(super) state: Saved,
 }
 
 fn to_the_vmm(keepers: &[Keeper]) -> Vec<vmm::Keeper> {
@@ -525,8 +524,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 }
 
 impl<C: Cluster, P: Processes> Hand<C, P> {
-    /// The term in which the machine's vmm keeps it; none while it does not.
-    async fn kept_term(&mut self) -> anyhow::Result<Option<u64>> {
+    /// How the machine's vmm keeps it; none while it does not.
+    async fn kept_now(&mut self) -> anyhow::Result<Option<vmm::KeptNow>> {
         let running = self.running.as_mut().context("it has no vmm here")?;
         let holding = running
             .orders
@@ -536,7 +535,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .into_inner()
             .holding;
         Ok(match holding {
-            Some(vmm::holding_answer::Holding::Busy(busy)) => busy.kept.map(|kept| kept.term),
+            Some(vmm::holding_answer::Holding::Busy(busy)) => busy.kept,
             _ => None,
         })
     }
@@ -550,15 +549,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(kept) = &wanted.protected else {
             return Ok(());
         };
-        let runs_in = self.kept_term().await?;
+        let now = self.kept_now().await?;
         if kept.ending {
-            return self.unprotect(id, wanted, runs_in.is_some()).await;
+            return self.unprotect(id, wanted, now.is_some()).await;
         }
         if kept.keepers.is_empty() {
             return Ok(());
         }
-        let term = match runs_in {
-            Some(term) => term,
+        let term = match now {
+            // Being saved is not being protected: what is not confirmed can still be lost. It may take long, or have been
+            // begun before this worker was started again.
+            Some(now) if now.confirmed == 0 => {
+                self.shared.look_again(id, AGAIN);
+                return Ok(());
+            }
+            Some(now) => now.term,
             None => self.begin(id, wanted, kept).await?,
         };
         if let Some(running) = &self.running {
@@ -651,7 +656,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Err(error) = begun {
             // Only a vmm that says it does not keep the machine writes to the volumes itself: then what the keepers have
             // is old, and must never be gone on from.
-            if self.kept_term().await?.is_none() {
+            if self.kept_now().await?.is_none() {
                 self.shared.forget_kept(id).await?;
             }
             return Err(error);
@@ -743,7 +748,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// Before a machine is stopped that no keeper has whole yet: only its vmm has what it wrote since it began to be saved,
     /// and writes it to its disks.
     pub(super) async fn unkeep_unfinished(&mut self, id: &MachineId) -> anyhow::Result<()> {
-        if self.shared.kept_here(id) != Some(false) || self.kept_term().await?.is_none() {
+        if self.shared.kept_here(id) != Some(false) || self.kept_now().await?.is_none() {
             return Ok(());
         }
         let running = self.running.as_mut().context("it has no vmm here")?;
@@ -753,7 +758,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
             .map_err(refused("write what it kept to the machine's disks"));
         // It may say that its last save is not confirmed, which nobody waits for: what counts is that it keeps nothing.
-        if self.kept_term().await?.is_some() {
+        if self.kept_now().await?.is_some() {
             done?;
         }
         self.shared.forget_kept(id).await
@@ -807,8 +812,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 keepers,
             }) if at.save > 0 => {
                 let dir = PathBuf::from(dir);
-                let state = std::fs::read(dir.join("state"))
-                    .context("the state of its newest save cannot be read")?;
                 // What an earlier run left here of it is not this run's.
                 self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Kept)
                     .await?;
@@ -820,7 +823,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     dir,
                     token,
                     keepers,
-                    state: Saved(state),
                 })));
             }
             Ok(Answer::Dropped) => {
@@ -858,7 +860,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.shared.look_again(id, AGAIN);
     }
 
-    /// Hands the vmm of a machine that goes on where it goes on from.
+    /// Hands the vmm of a machine that goes on where it goes on from. It reads the machine's state and memory there itself.
     pub(super) fn goes_on(
         &self,
         id: &MachineId,

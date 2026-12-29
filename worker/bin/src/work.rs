@@ -11384,8 +11384,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let carried: Option<&Saved> = from
             .as_ref()
             .map(|taken| &taken.state)
-            .or(switched.as_ref())
-            .or(kept.as_ref().map(|kept| &kept.state));
+            .or(switched.as_ref());
         let found_us = seen.elapsed().as_micros();
         let volumes: Vec<VolumeName> = wanted
             .disks
@@ -11849,7 +11848,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         point: Option<&PointId>,
         kept: Option<&protect::GoesOn>,
     ) -> anyhow::Result<Running> {
-        let carried_on = state.is_some();
+        let carried_on = state.is_some() || kept.is_some();
         let held_for_it = lock(&self.expecting)
             .get_mut(id)
             .and_then(|expected| expected.vmm.take());

@@ -346,7 +346,6 @@ impl Three {
             )
             .unwrap(),
         );
-        std::fs::write(directory.path().join("state"), b"the newest save").unwrap();
         let keepers = Keepers {
             dir: directory.path().to_owned(),
             ..Default::default()
@@ -556,9 +555,10 @@ async fn a_vmm_that_ends_alone_is_followed_at_once_by_one_that_goes_on_from_the_
     let kept = three.sides[0].vmms("m")[0].clone().unwrap();
     let from = kept.goes_on.unwrap();
     assert_eq!((kept.term, from.term, from.save), (2, 1, 7));
-    assert_eq!(
-        three.sides[0].processes.taken_states(),
-        [b"the newest save".to_vec()]
+    assert_eq!(from.from, three.keepers.dir.display().to_string());
+    assert!(
+        three.sides[0].processes.taken_states().is_empty(),
+        "the vmm reads the state where it goes on from: it is not in the form of a saved one"
     );
     assert_eq!(three.m().phase, Phase::Running);
     assert_eq!(three.sides[0].drops(), 0, "its disks stay");
@@ -936,5 +936,29 @@ async fn a_stop_lets_no_disk_go_while_only_one_keeper_forgot_the_machine_and_say
     says_why(&three, "no other keeper is in reach").await;
     three.keepers.has.lock().unwrap().alone = false;
     stopped(&three).await;
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_whose_first_save_is_not_confirmed_is_not_said_protected() {
+    let three = Three::new().await;
+    let late = &three.sides[0].processes.starts.saves_late;
+    late.store(true, std::sync::atomic::Ordering::SeqCst);
+    three.protect();
+    three
+        .until("it is being saved", |three| {
+            three.sides[0].vmms("m").iter().flatten().count() == 1
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(three.term(), 0);
+    assert!(three.sides[0].here.lock().unwrap().released.is_empty());
+    for (_, vmm) in three.sides[0].processes.running.lock().unwrap().values() {
+        vmm.0.lock().unwrap().confirmed = 1;
+    }
+    three
+        .until("it is protected", |three| three.term() == 1)
+        .await;
+    assert_eq!(three.keepers.claims_of("worker-0"), 1, "begun once");
     three.end().await;
 }
