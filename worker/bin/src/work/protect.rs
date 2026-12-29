@@ -362,17 +362,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 self.follow_disks(id, &volumes_of(machine));
             }
         }
-        for id in before.difference(&now) {
-            lock(&self.kept_flows).remove(id);
-            // Taken over here, its disks are opened from what was followed, which ends that by itself.
-            if state
+        let here = |id: &MachineId| {
+            state
                 .machines
                 .get(id)
-                .is_none_or(|machine| machine.on.as_ref() != Some(&node))
-            {
+                .is_some_and(|machine| machine.on.as_ref() == Some(&node))
+        };
+        for id in before.difference(&now) {
+            // Taken over here, its disks are opened from what was followed, which ends that by itself.
+            if !here(id) {
                 self.unfollow_coming(id);
             }
         }
+        // One taken over here is about to need them.
+        lock(&self.kept_flows).retain(|id, _| now.contains(id) || here(id));
     }
 
     /// Has this worker's keeper forget each machine it still has that the cluster does not have it keep: one removed while
@@ -502,9 +505,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// to it comes here. A connection answered before would be dropped as one nobody opened.
     fn point_here(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
         let nets = self.nets_of(id, wanted);
-        let told = lock(&self.kept_flows).remove(id);
+        // Left there: a start that fails is tried again.
+        let told = lock(&self.kept_flows).get(id).cloned();
         if let (Some(network), Some(told)) = (&self.parts.network, told) {
             let addresses = super::redirect::carried_for(id, &told.from, &told.addresses, &nets);
+            let public = told
+                .connections
+                .as_ref()
+                .map_or(0, |connections| connections.public.len());
+            tracing::info!(%id, from = %told.from, public, "the open connections of the machine are known here");
             network
                 .lock()
                 .expect("the network is not poisoned")

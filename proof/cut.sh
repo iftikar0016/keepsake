@@ -41,6 +41,6 @@ for round in $(seq "$rounds"); do
   jq -nc --arg how "$how" --argjson round "$round" --argjson failed "$failed" --arg cut "$cut" --arg from "$from" --arg to "$(on "$MACHINE_memory")" --arg bank_from "$bank_from" --arg bank_to "$(on "$MACHINE_bank")" \
     --argjson memory "$(tail -1 said.memory | jq -c 'del(.marks)')" --argjson bank "$(tail -1 said.bank)" \
     '{how:$how,round:$round,failed:$failed,cut:$cut,from:$from,to:$to,bank_from:$bank_from,bank_to:$bank_to,memory:$memory,bank:$bank}' | tee -a results.jsonl |
-    jq -r '"\(.how) \(.round): \(if .failed == 0 then "all well" else "FAILED" end); memory \(.from) to \(.to), silent \(.memory.longest_silence_s) s, \(.memory.answers) answers; bank \(.bank_from) to \(.bank_to), silent \(.bank.longest_silence_s) s, \(.bank.commits) commits"'
+    jq -r '"\(.how) \(.round): \(if .failed == 0 then "all well" else "FAILED" end); memory \(.from) to \(.to), silent \(.memory.longest_silence_s) s, listeners \(.memory.longest_deaf_s) s, \(.memory.answers) answers; bank \(.bank_from) to \(.bank_to), silent \(.bank.longest_silence_s) s, \(.bank.commits) commits"'
   [ "$failed" = 0 ] || { mkdir -p failed; cp said.memory "failed/$how.$cut.memory"; cp said.bank "failed/$how.$cut.bank"; grep -hE "WRONG|BROKEN|FORGOTTEN|REBORN" said.memory said.bank | head -5; }
 done

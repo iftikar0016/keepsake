@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Makes the two machines that are judged, on server NAME: "memory" with teller.py, "bank" with a Postgres. Each gets a public
-# port at the edge. Writes ~/proof.env for cut.sh. Machines of these names that are there already are kept.
+# port at the edge, and both are protected unless PLAIN is set. Writes ~/proof.env for cut.sh. Machines of these names that are there already are kept.
 #
 #   setup.sh [NAME] [CPUS] [MEMORY]        run on the edge server, beside teller.py
 set -Eeuo pipefail; trap 'echo "setup.sh stopped at line $LINENO" >&2' ERR
@@ -17,7 +17,9 @@ machine() { # machine NAME IMAGE PORT COMMAND...
     machine=$(vx --json machine create "$disk" --name "$name" --on "$server" --cpus "$cpus" --memory "$memory" --net eth0="$net" -- "$@" | id)
     vx machine wait "$machine" running > /dev/null
   fi
-  local open; open=$(named port "$name"); [ -n "$open" ] || open=$(vx --json port allocate "$range" tcp --to "$machine:eth0:$port" --name "$name" | id)
+  local open; open=$(named port "$name")
+  if [ -n "$open" ]; then vx port route "$open" --to "$machine:eth0:$port" > /dev/null; else open=$(vx --json port allocate "$range" tcp --to "$machine:eth0:$port" --name "$name" | id); fi
+  [ -n "${PLAIN:-}" ] || vx machine protect "$machine" --wait > /dev/null
   echo "MACHINE_$name=$machine"; echo "PORT_$name=$(vx --json port get "$open" | jq -r .port)"
 }
 { echo "EDGE=$(sed -n 's/^addresses = \["\([^"]*\)".*/\1/p' ~/virtax/cluster.toml | head -1)"
