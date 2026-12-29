@@ -88,6 +88,9 @@ struct Held {
     /// The connections to init the run's calls are made on.
     connections: crate::call::Connections,
     prepared: Option<(Prepared, mpsc::UnboundedReceiver<Ending>)>,
+    /// How the machine was kept as its last run ended, for as long as it is kept and has no run: while its guest starts again,
+    /// and if its last save is not confirmed.
+    kept: Option<proto::KeptNow>,
     /// This vmm stands by for the machine, which runs elsewhere.
     standby: Option<Standby>,
     /// The machine ended itself and its disks are being let go: it is not
@@ -203,7 +206,10 @@ fn busy(held: &Held) -> proto::Busy {
         reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
         why_ended: held.why_ended.clone(),
         faulted: held.faulted,
-        kept: held.vm.as_ref().and_then(Vm::kept_now),
+        kept: match &held.vm {
+            Some(vm) => vm.kept_now(),
+            None => held.kept.clone(),
+        },
         standby: held.standby.as_ref().map(Standby::now),
     }
 }
@@ -872,7 +878,9 @@ impl Shared {
             let started = match Vm::start_again(setup, kit) {
                 Ok(vm) => vm,
                 Err(error) => {
-                    let _ = saver.end();
+                    if saver.end().is_ok() {
+                        held.kept = None;
+                    }
                     return Err(error);
                 }
             };
@@ -1034,6 +1042,7 @@ impl Shared {
             }
         }));
         held.vm = Some(vm);
+        held.kept = None;
         held.run = run;
         held.boots += 1;
         held.why_ended = None;
@@ -1081,6 +1090,7 @@ impl Shared {
                 return;
             }
             let vm = held.vm.take();
+            held.kept = vm.as_ref().and_then(Vm::kept_now);
             held.ending = vm.is_some();
             held.leaving = vm.as_ref().map(crate::vm::Vm::leaving);
             vm
@@ -1101,7 +1111,7 @@ impl Shared {
         let mut again = None;
         match ending {
             Ending::Reset => again = vm.take_apart(),
-            Ending::PowerOff | Ending::Crash(_) => vm.end(),
+            Ending::PowerOff | Ending::Crash(_) => over = vm.end(),
         }
         self.let_go(run, vm);
         let mut holding = lock(&self.holding);
@@ -1111,18 +1121,22 @@ impl Shared {
         };
         held.ending = false;
         held.leaving = None;
+        if over {
+            held.kept = None;
+        }
         if held.run != run || held.vm.is_some() {
             self.ended.notify_all();
             return;
         }
         let restarts = held.phase == Phase::Running && !leaving.is_gone();
-        if let Some((saver, _)) = again.take_if(|_| !restarts)
-            && let Err(error) = saver.end()
-        {
-            tracing::error!(
-                error = format!("{error:#}"),
-                "the machine's last save is not confirmed: another server may take the machine over"
-            );
+        if let Some((saver, _)) = again.take_if(|_| !restarts) {
+            match saver.end() {
+                Ok(()) => held.kept = None,
+                Err(error) => tracing::error!(
+                    error = format!("{error:#}"),
+                    "the machine's last save is not confirmed: another server may take the machine over"
+                ),
+            }
         }
         match ending {
             // A stop given while it waited: the machine stays stopped, as
@@ -1417,6 +1431,7 @@ impl vmm_server::Vmm for Orders {
                 assets,
                 connections: crate::call::Connections::default(),
                 prepared: None,
+                kept: None,
                 standby: None,
                 ending: false,
                 why_ended: None,
@@ -1653,7 +1668,8 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             }
             if let Some(vm) = &held.vm {
-                vm.end();
+                let kept = vm.kept_now();
+                held.kept = kept.filter(|_| !vm.end());
                 vm.going();
             }
             held.vm = None;

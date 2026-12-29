@@ -561,10 +561,10 @@ impl Vm {
     }
 
     /// The machine ended by itself or is stopped: it runs no more, and if it is protected, its last save is confirmed and
-    /// nobody takes it over.
-    pub fn end(&self) {
+    /// nobody takes it over. Whether nobody does.
+    pub fn end(&self) -> bool {
         let Some(mut saver) = lock(&self.saver).take() else {
-            return;
+            return true;
         };
         let _ = self.processors.pause();
         if saver.gives_up() {
@@ -576,14 +576,17 @@ impl Vm {
                     "the volumes of a machine that began to be protected are not flushed"
                 );
             }
-            return;
+            return true;
         }
-        if let Err(error) = saver.end() {
-            tracing::error!(
-                error = format!("{error:#}"),
-                "the machine's last save is not confirmed: another server may take the machine over"
-            );
-        }
+        saver
+            .end()
+            .inspect_err(|error| {
+                tracing::error!(
+                    error = format!("{error:#}"),
+                    "the machine's last save is not confirmed: another server may take the machine over"
+                );
+            })
+            .is_ok()
     }
 
     /// Takes a protected machine apart whose guest starts again: its saver, and the disks and nets that go on in the next run.

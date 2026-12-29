@@ -724,6 +724,44 @@ async fn killed_as_it_begins_to_be_protected_it_starts_anew_or_goes_on() {
     assert!(anew > 2 && on > 2, "each way is to be seen");
 }
 
+/// Asked all the while its guest starts again and again, its monitor never says that it is not kept.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn a_machine_whose_guest_starts_again_is_kept_all_the_while() {
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    trial.protect(&mut monitor, 0).await;
+    let (over, mut client) = (Arc::new(AtomicBool::new(false)), monitor.client.clone());
+    let ends = over.clone();
+    let asking = tokio::spawn(async move {
+        let (mut asked, mut none, mut boots) = (0u32, 0u32, 0);
+        while !ends.load(Ordering::SeqCst) {
+            let answer = client.holding(HoldingRequest::default()).await;
+            let Some(holding_answer::Holding::Busy(busy)) = answer.unwrap().into_inner().holding
+            else {
+                panic!("the monitor has no machine");
+            };
+            asked += 1;
+            none += u32::from(busy.kept.is_none_or(|now| now.confirmed == 0));
+            boots = busy.boots;
+        }
+        (asked, none, boots)
+    });
+    for _ in 0..10 {
+        trial.guest_starts_again(&monitor).await;
+        trial.goes_on("its guest started again").await;
+    }
+    over.store(true, Ordering::SeqCst);
+    let (asked, none, boots) = asking.await.unwrap();
+    println!("virtax-try: asked {asked} times through {boots} runs, {none} times not kept");
+    assert_eq!((none, boots), (0, 11));
+
+    // Once it ended all its way it is not.
+    let stopped = monitor.client.stop(StopRequest { grace: None }).await;
+    assert!(stopped.unwrap().into_inner().kept.is_none());
+}
+
 /// Stopped before any keeper has it whole: its volume has everything, as without protection.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "as the others"]
