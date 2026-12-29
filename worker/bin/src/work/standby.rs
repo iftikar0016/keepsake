@@ -60,16 +60,28 @@ impl<P: Processes> StandsBy<P> {
 }
 
 impl<P: Processes> Standing<P> {
-    /// Whether a copy of what it copies is a copy of `machine` as it is now. Which worker it runs on, and in which term, makes
-    /// no difference.
-    fn copies(&self, machine: &Machine) -> bool {
+    /// What makes a copy of what it copies no copy of `machine` as it is now, if anything does. Which worker it runs on, and in which term, makes
+    /// no difference. Nor does what its init is told as it boots, `begin`: a machine that goes on booted long ago, and the
+    /// environment in it is in another order each time the record is read.
+    fn differs(&self, machine: &Machine) -> Option<&'static str> {
         let token = |machine: &Machine| machine.protected.as_ref().map(|kept| kept.token.clone());
-        token(&self.of) == token(machine)
-            && self.of.shape == machine.shape
-            && self.of.most == machine.most
-            && self.of.boot == machine.boot
-            && self.of.disks == machine.disks
-            && self.of.begin == machine.begin
+        [
+            (token(&self.of) == token(machine), "protection"),
+            (self.of.shape == machine.shape, "shape"),
+            (self.of.most == machine.most, "most it may grow to"),
+            (self.of.boot == machine.boot, "way to boot"),
+            (self.of.disks == machine.disks, "disks"),
+        ]
+        .into_iter()
+        .find_map(|(same, what)| (!same).then_some(what))
+    }
+
+    /// Has it end, and says why, once.
+    fn leaves(&self, id: &MachineId, why: &str) {
+        if !self.leave.is_cancelled() {
+            tracing::info!(%id, "the copy of the machine that stands by here ends: {why}");
+            self.leave.cancel();
+        }
     }
 }
 
@@ -92,13 +104,19 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
         let node = self.shared.node();
         let mut standbys = lock(&self.shared.standbys);
         for (id, standing) in standbys.iter() {
-            let still = state.machines.get(id).is_some_and(|machine| {
-                standing.copies(machine)
-                    && (wants_standby(machine, &node) || goes_on_here(machine, &node))
-            });
-            if !still {
-                standing.leave.cancel();
-            }
+            let why = match state.machines.get(id) {
+                None => String::from("the machine is no more"),
+                // Its start here takes the copy, and judges whether it will do. Ended meanwhile, it would be missing there.
+                Some(machine) if goes_on_here(machine, &node) => continue,
+                Some(machine) if !wants_standby(machine, &node) => String::from(
+                    "the machine is not wanted running, is protected no more, or has other keepers",
+                ),
+                Some(machine) => match standing.differs(machine) {
+                    Some(what) => format!("the machine's {what} is another one now"),
+                    None => continue,
+                },
+            };
+            standing.leaves(id, &why);
         }
         // What this worker has of a machine as its own, or had until it was taken over, goes first.
         let (own, left): (Vec<MachineId>, Vec<MachineId>) = {
@@ -183,17 +201,25 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             };
             if let Some(socket) = socket {
                 let since = Instant::now();
-                while crate::vmm::listened(&socket) {
+                let gone = loop {
+                    if !crate::vmm::listened(&socket) {
+                        break true;
+                    }
                     tokio::select! {
-                        () = standing.leave.cancelled() => break,
+                        () = standing.leave.cancelled() => break false,
                         () = tokio::time::sleep(LOOKED) => {}
                     }
-                }
+                };
                 {
                     // Held until it ended: a start of the machine waits for that, and finds its memory free.
                     let mut by = standing.by.lock().await;
                     match by.take() {
-                        Some(stood) => stood.end(&id).await,
+                        Some(stood) => {
+                            if gone {
+                                tracing::warn!(%id, "the vmm that stood by for the machine is gone");
+                            }
+                            stood.end(&id).await;
+                        }
                         // It is the machine's own vmm now.
                         None => break,
                     }
@@ -201,7 +227,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 if standing.leave.is_cancelled() {
                     break;
                 }
-                tracing::warn!(%id, "the vmm that stood by for the machine is gone: another one is made");
                 if since.elapsed() > AGAIN[1] {
                     pause = AGAIN[0];
                 }
@@ -314,7 +339,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Ok(by) => by,
                 // It is being made: that is given up, and what it had is let go before the machine is made here.
                 Err(_) => {
-                    standing.leave.cancel();
+                    standing.leaves(
+                        id,
+                        "it is still being made, or ends already, and the machine is to go on here",
+                    );
                     standing.by.lock().await
                 }
             };
@@ -325,7 +353,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
             entry.standby = false;
         }
-        let mut stood = stood?;
+        let Some(mut stood) = stood else {
+            tracing::warn!(%id, "no copy of the machine stands by here for it to go on in");
+            return None;
+        };
         match self.will_do(id, wanted, token, &mut stood).await {
             Ok(()) => {
                 if let Some(entry) = lock(&self.held).0.get_mut(id) {
