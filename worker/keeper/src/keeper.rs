@@ -804,6 +804,10 @@ impl Keeper {
             return Ok(Some(claimed));
         }
         if machine.known.now().forgotten == Some(FOR_GOOD) {
+            if self.two_forgot(&machine.name).is_err() {
+                self.tell_forgotten(Some(&machine.name));
+                self.two_forgot(&machine.name)?;
+            }
             return Ok(None);
         }
         let me = &self.options.name;

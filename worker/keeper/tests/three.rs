@@ -919,6 +919,11 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
     kill(1);
     kill(2);
     assert!(cluster.client(0).forget("m").is_err());
+    let error = claim(0).unwrap_err();
+    assert!(
+        !error.is::<virtax_keeper::client::Dropped>(),
+        "the other two would go on"
+    );
     assert_eq!(forget(0, "five", at), "dropped");
     assert!(cluster.client(0).forget("m").is_err(), "one is not enough");
     cluster.start(1);
