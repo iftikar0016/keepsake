@@ -22,13 +22,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::disk::{File, Place};
+use crate::disk::{Blocks, File, Place};
 use crate::rules::Promise;
 use crate::wire::{At, HEAD, Head, Keeper, Kind, Save, frame, said, says};
 pub use files::{Files, Shape};
 pub use journal::{Frame, Free, Journal, Written};
 
-/// Two files written in turn.
+/// Two files written in turn. Past the page cache, as the journal: what cannot be written is not found there afterwards as if it
+/// was on the disk.
 struct Slots {
     place: Arc<dyn Place>,
     names: [String; 2],
@@ -41,7 +42,7 @@ impl Slots {
     fn open(place: &Arc<dyn Place>, name: &str) -> io::Result<Self> {
         let names = [format!("{name}-0"), format!("{name}-1")];
         Ok(Self {
-            files: [place.open(&names[0], false)?, place.open(&names[1], false)?],
+            files: [place.open(&names[0], true)?, place.open(&names[1], true)?],
             place: place.clone(),
             names,
             next: 0,
@@ -53,17 +54,14 @@ impl Slots {
         let Some(file) = &self.files[slot] else {
             return Ok(None);
         };
-        let mut head = [0; HEAD];
-        file.read_at(0, &mut head)?;
-        let Ok(head) = Head::read(&head) else {
+        let mut all = Blocks::new(file.size()? as usize);
+        file.read_at(0, &mut all)?;
+        let Some(Ok(head)) = all.first_chunk().map(Head::read) else {
             return Ok(None);
         };
-        if head.length > file.size()? {
-            return Ok(None);
-        }
-        let mut body = vec![0; head.length as usize];
-        file.read_at(HEAD as u64, &mut body)?;
-        Ok(head.holds(&body).is_ok().then_some((head, body)))
+        let body = all[HEAD..].get(..head.length as usize);
+        let body = body.filter(|body| head.holds(body).is_ok());
+        Ok(body.map(|body| (head, body.to_vec())))
     }
 
     fn is_empty(&self, slot: usize) -> io::Result<bool> {
@@ -76,11 +74,12 @@ impl Slots {
     fn write(&mut self, frame: &[u8]) -> io::Result<()> {
         let file = match &self.files[self.next] {
             Some(file) => file.clone(),
-            None => self.place.create(&self.names[self.next], 0, false)?,
+            None => self.place.create(&self.names[self.next], 0, true)?,
         };
         self.files[self.next] = Some(file.clone());
-        file.write_at(0, frame)?;
-        file.sync()
+        let mut blocks = Blocks::new(frame.len());
+        blocks[..frame.len()].copy_from_slice(frame);
+        file.write_through(0, &blocks)
     }
 
     fn turn(&mut self) {
