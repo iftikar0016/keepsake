@@ -428,3 +428,6 @@ fn wait(what: [(RawFd, i16); 4]) -> [bool; 4] {
     let ready = unsafe { libc::poll(polled.as_mut_ptr(), 4, -1) };
     polled.map(|polled| ready > 0 && polled.revents != 0)
 }
+
+#[cfg(test)]
+mod tests;

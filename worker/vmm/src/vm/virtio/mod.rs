@@ -55,6 +55,11 @@ pub struct Interrupt {
 }
 
 impl Interrupt {
+    #[cfg(test)]
+    pub fn new(msix: Arc<Msix>, vector: u16) -> Self {
+        Self { msix, vector }
+    }
+
     pub fn trigger(&self) {
         self.msix.trigger(self.vector);
     }
@@ -1320,7 +1325,9 @@ impl Function for Transport {
         self.backend.save_more(&mut more);
         let mut other = make(&*self.backend)?;
         other.restore_more(&more)?;
-        self.backend = other;
+        // What served it ends once the machine runs again: closing vhost-net takes milliseconds.
+        let was = std::mem::replace(&mut self.backend, other);
+        self.ending.then(move || drop(was));
         if let Some(positions) = self.held.take() {
             self.start(Activated::FromState, &positions)
                 .map_err(|(Unstarted::Queues(error) | Unstarted::Backend(error))| error)?;

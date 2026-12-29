@@ -84,6 +84,8 @@ impl Trial {
         });
         let took = began.elapsed();
         self.stopper.go();
+        let ending = lock(&self.root).ending();
+        ending.end();
         tracing::info!(?took, "a net's device is exchanged");
         done
     }
@@ -220,6 +222,7 @@ impl Trial {
     ) -> String {
         let (mut shuts, mut seals, mut opens, mut packets) = (vec![], vec![], vec![], 0);
         let us = |from: Instant| from.elapsed().as_secs_f64() * 1e6;
+        kept.hold(true);
         let mut last = Instant::now();
         while on() {
             if rung && !bell.rings(Instant::now() + Duration::from_millis(40)) {
