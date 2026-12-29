@@ -5,6 +5,7 @@ use std::time::Duration;
 use clap::Parser;
 use tonic::transport::Server;
 use tower::Layer;
+use virtax_machine::{BlockName, MachineId, VolumeName};
 use virtax_program::telemetry::grpc::{GrpcServerLayer, GrpcTrust, orders_trace_mode};
 use virtax_vmm::orders::Orders;
 use virtax_vmm::storage::Storage;
@@ -12,13 +13,58 @@ use virtax_vmm::vmm_server::VmmServer;
 use virtax_vmm::{CLOSING, ENDING, SHUTTING};
 
 #[derive(Parser)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Flags {
-    #[arg(long)]
-    orders: PathBuf,
+    #[command(subcommand)]
+    instead: Option<Instead>,
+    #[arg(long, required = true)]
+    orders: Option<PathBuf>,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     storage: PathBuf,
     #[arg(long, default_value = virtax_vmm::assets::CACHE)]
     assets: PathBuf,
+}
+
+/// What a vmm does in place of running a machine.
+#[derive(clap::Subcommand)]
+enum Instead {
+    /// Writes into a volume what a keeper has of a protected machine's disk, once the machine has stopped. Doing it again
+    /// changes nothing, for as long as nothing else has written to the volume since.
+    Settle {
+        #[arg(long, default_value = virtax_storage::BLOCKS)]
+        storage: PathBuf,
+        #[arg(long)]
+        machine: MachineId,
+        #[arg(long)]
+        volume: VolumeName,
+        /// The name the machine has the disk under.
+        #[arg(long)]
+        block: BlockName,
+        /// The sectors, each at its place, and the map that says which there are.
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        map: PathBuf,
+    },
+}
+
+impl Instead {
+    async fn run(self) -> anyhow::Result<()> {
+        let Self::Settle {
+            storage,
+            machine,
+            volume,
+            block,
+            data,
+            map,
+        } = self;
+        let storage =
+            Storage::new(&storage, tokio::runtime::Handle::current()).for_machine(&machine);
+        tokio::task::spawn_blocking(move || {
+            virtax_vmm::vm::kept::disk::settle(storage, volume, block, &data, &map)
+        })
+        .await?
+    }
 }
 
 /// For tests: how long the closing waits before it closes the telemetry (VIRTAX_VMM_TEST_CLOSE_DELAY_MS), so that
@@ -44,7 +90,11 @@ fn main() -> ExitCode {
     };
     let code = runtime.block_on(async {
         let telemetry = virtax_program::telemetry::init_vmm();
-        let (ran, closing) = run(Flags::parse(), telemetry.clone()).await;
+        let mut flags = Flags::parse();
+        let (ran, closing) = match flags.instead.take() {
+            Some(instead) => (instead.run().await, Closing::Closed),
+            None => run(flags, telemetry.clone()).await,
+        };
         let code = match ran {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -76,6 +126,9 @@ async fn run(
     flags: Flags,
     telemetry: virtax_program::telemetry::VmmTelemetry,
 ) -> (anyhow::Result<()>, Closing) {
+    let Some(at) = flags.orders else {
+        return (Err(anyhow::anyhow!("no --orders")), Closing::Closed);
+    };
     let stop = match virtax_program::stop_on_signals() {
         Ok(stop) => stop,
         Err(error) => return (Err(error.into()), Closing::Closed),
@@ -108,7 +161,7 @@ async fn run(
         Server::builder().add_service(layer.layer(virtax_program::passed::CutIsFailure(
             VmmServer::new(orders.clone()),
         ))),
-        &flags.orders,
+        &at,
         stop.clone(),
     )
     .await;

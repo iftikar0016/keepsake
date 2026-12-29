@@ -374,15 +374,17 @@ impl Taker {
         }
     }
 
-    /// Takes a save and hands it to the links, and says how long the machine stood still. `None`: a processor ended, so the
-    /// machine is ending, and only its `last` save is left to take. That one is taken even if its state cannot be read:
+    /// Takes a save and hands it to the links, and says how long the machine stood still. `None`: it is no time for one, since
+    /// the keepers are asked to forget the machine, or a processor ended, and only the machine's `last` save is left to take. That one is taken even if its state cannot be read:
     /// nobody goes on from it, but its disks' writes count.
     fn take(&mut self, links: &Links, last: bool) -> anyhow::Result<Option<Duration>> {
-        let save = links.taken().save + 1;
+        // Until it is handed over.
+        let Some((save, _taking)) = links.begins() else {
+            return Ok(None);
+        };
         let memory = self.memory.clone();
         // A full copy that is being read is waited for before the machine stands still, not while it does.
         let mut turn = memory.take();
-        links.begins(save);
         let taken = SystemTime::now();
         let began = Instant::now();
         let going = Going(&self.stopper);

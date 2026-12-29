@@ -1,0 +1,845 @@
+//! Three real keepers, and a machine that is saved a hundred times a second while keepers, monitors and whole servers are
+//! killed at random. Whatever a claim hands out is compared with what the machine was at that save.
+
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{sleep, spawn};
+use std::time::{Duration, Instant};
+
+use common::{Dice, Image, Server, free_port, receive, send};
+use virtax_keeper::client::Claimed;
+use virtax_keeper::wire::*;
+
+const PAGES: usize = 256;
+const SECTORS: usize = 2048;
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+/// What the test knows: every save as it was, and the newest that any monitor saw confirmed.
+#[derive(Default)]
+struct World {
+    saves: Mutex<BTreeMap<At, Image>>,
+    confirmed: Mutex<At>,
+    /// What each term went on from.
+    bases: Mutex<BTreeMap<u64, At>>,
+    claims: AtomicUsize,
+    failed: Mutex<Option<String>>,
+}
+
+impl World {
+    fn fail(&self, why: String) {
+        self.failed.lock().unwrap().get_or_insert(why);
+    }
+
+    fn confirm(&self, at: At) {
+        let mut confirmed = self.confirmed.lock().unwrap();
+        if at < *confirmed {
+            // A monitor that stood still reads late what was answered in time. That is right if those after it know that save.
+            let bases = self.bases.lock().unwrap();
+            let mut known = *confirmed;
+            while known.term > at.term {
+                known = bases[&known.term];
+            }
+            if known < at {
+                self.fail(format!(
+                    "{at:?} was confirmed after {confirmed:?}, which does not know it"
+                ));
+            }
+            return;
+        }
+        *confirmed = at;
+        // The one a claim may go on from, and whatever is newer.
+        self.saves.lock().unwrap().retain(|save, _| *save >= at);
+    }
+}
+
+struct Now {
+    image: Image,
+    at: At,
+    /// The last frames, each with the save before it.
+    frames: VecDeque<(At, At, Arc<Vec<u8>>)>,
+}
+
+/// A monitor without a machine.
+struct Monitor {
+    server: usize,
+    now: Mutex<Now>,
+    more: Condvar,
+    over: AtomicBool,
+    /// It stands still, with its connections open.
+    frozen: AtomicBool,
+    /// It takes no saves, and goes on speaking with its keepers.
+    quiet: AtomicBool,
+    streams: Mutex<Vec<TcpStream>>,
+    have: [AtomicU64; 3],
+}
+
+impl Monitor {
+    fn start(world: &Arc<World>, server: usize, name: &str, claimed: Claimed) -> Arc<Self> {
+        let begins = claimed.dir.as_os_str().is_empty();
+        let image = if begins {
+            Image::new(PAGES, SECTORS)
+        } else {
+            Image::read(&claimed.dir)
+        };
+        world.bases.lock().unwrap().insert(claimed.term, claimed.at);
+        if !begins {
+            let confirmed = *world.confirmed.lock().unwrap();
+            if claimed.at < confirmed {
+                world.fail(format!(
+                    "claimed {:?}, but {confirmed:?} was confirmed",
+                    claimed.at
+                ));
+            }
+            match world.saves.lock().unwrap().get(&claimed.at) {
+                Some(was) if *was == image => {}
+                Some(was) => world.fail(format!(
+                    "what was handed out is not {:?}: memory {} disk {} map {} state {}",
+                    claimed.at,
+                    was.memory == image.memory,
+                    was.disk == image.disk,
+                    was.map == image.map,
+                    was.state == image.state
+                )),
+                None => world.fail(format!("nobody took {:?}", claimed.at)),
+            }
+            let packets = std::fs::read(claimed.dir.join("packets")).unwrap();
+            if packets[packets.len() - 8..] != claimed.at.save.to_le_bytes() {
+                world.fail("the last packet is not the save's".into());
+            }
+            world.claims.fetch_add(1, Ordering::Relaxed);
+        }
+        let monitor = Arc::new(Self {
+            server,
+            now: Mutex::new(Now {
+                image,
+                at: claimed.at,
+                frames: VecDeque::new(),
+            }),
+            more: Condvar::new(),
+            over: AtomicBool::new(false),
+            frozen: AtomicBool::new(false),
+            quiet: AtomicBool::new(false),
+            streams: Mutex::default(),
+            have: Default::default(),
+        });
+        for place in 0..3 {
+            let (monitor, world, claimed, name) = (
+                monitor.clone(),
+                world.clone(),
+                claimed.clone(),
+                name.to_owned(),
+            );
+            spawn(move || {
+                while !monitor.over() {
+                    let _ = monitor.speak(&world, place, &claimed, &name);
+                    sleep(ms(30));
+                }
+            });
+        }
+        let (of, world) = (monitor.clone(), world.clone());
+        spawn(move || {
+            let mut dice = Dice(claimed.term * 77 + 5);
+            while !of.over() {
+                sleep(ms(10));
+                of.thaws();
+                if of.quiet.load(Ordering::Acquire) {
+                    continue;
+                }
+                let mut now = of.now.lock().unwrap();
+                let after = now.at;
+                let at = At {
+                    term: claimed.term,
+                    save: after.save + 1,
+                };
+                let confirmed = of.confirmed();
+                // Now and then one that is larger than a half of the journal.
+                let (pages, chunks) = if dice.below(100) == 0 {
+                    (900, 64)
+                } else {
+                    (dice.below(12), 1 + dice.below(64) as u32)
+                };
+                let frame = now
+                    .image
+                    .save(at, after, confirmed, pages, chunks, &mut dice);
+                world.saves.lock().unwrap().insert(at, now.image.clone());
+                now.at = at;
+                now.frames.push_back((after, at, Arc::new(frame)));
+                if now.frames.len() > 20 {
+                    now.frames.pop_front();
+                }
+                drop(now);
+                of.more.notify_all();
+            }
+        });
+        monitor
+    }
+
+    fn over(&self) -> bool {
+        self.over.load(Ordering::Acquire)
+    }
+
+    fn thaws(&self) {
+        while self.frozen.load(Ordering::Acquire) {
+            sleep(ms(1));
+        }
+    }
+
+    fn confirmed(&self) -> u64 {
+        let mut have: Vec<u64> = self
+            .have
+            .iter()
+            .map(|have| have.load(Ordering::Acquire))
+            .collect();
+        have.sort_unstable();
+        have[1]
+    }
+
+    /// As if it was killed.
+    fn kill(&self) {
+        self.over.store(true, Ordering::Release);
+        self.more.notify_all();
+        for stream in self.streams.lock().unwrap().iter() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn speak(
+        self: &Arc<Self>,
+        world: &Arc<World>,
+        place: usize,
+        claimed: &Claimed,
+        name: &str,
+    ) -> std::io::Result<()> {
+        let mut stream = TcpStream::connect(&claimed.keepers[place].at)?;
+        stream.set_nodelay(true)?;
+        self.streams.lock().unwrap().push(stream.try_clone()?);
+        let open = {
+            let now = self.now.lock().unwrap();
+            Open {
+                machine: "m".into(),
+                token: claimed.token.clone(),
+                term: claimed.term,
+                on: name.into(),
+                keepers: claimed.keepers.clone(),
+                memory: now.image.memory_runs(),
+                disks: now.image.disks(),
+            }
+        };
+        send(&mut stream, &says(Kind::Open, 0, &open))?;
+        let (head, body) = receive(&mut stream)?;
+        if head.kind == Kind::Refused {
+            self.kill();
+            return Ok(());
+        }
+        let opened: Opened = said(&body).unwrap();
+        let mut hears = stream.try_clone()?;
+        let (of, world, term) = (self.clone(), world.clone(), claimed.term);
+        spawn(move || {
+            while let Ok((head, _)) = receive(&mut hears) {
+                of.thaws();
+                match head.kind {
+                    Kind::Refused => of.kill(),
+                    Kind::Have => {
+                        // One at a time, so that the test sees confirmations in their order.
+                        let _one = of.streams.lock().unwrap();
+                        let before = of.confirmed();
+                        of.have[place].store(head.number, Ordering::Release);
+                        if of.confirmed() > before {
+                            world.confirm(At {
+                                term,
+                                save: of.confirmed(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        // Right after what the keeper has, or a full copy first.
+        let now = self.now.lock().unwrap();
+        let follows = |at: At| now.at == at || now.frames.iter().any(|(after, ..)| *after == at);
+        let (mut sent, mut whole) = match opened.newest {
+            Some(newest) if follows(newest) => {
+                drop(now);
+                (newest, None)
+            }
+            _ => {
+                let (image, last) = (now.image.clone(), now.frames.back().cloned());
+                drop(now);
+                let Some((_, at, frame)) = last else {
+                    return Ok(());
+                };
+                image.pieces(|piece| send(&mut stream, &piece))?;
+                send(&mut stream, &frame)?;
+                (at, Some(at.save + 3))
+            }
+        };
+        while !self.over() {
+            let mut now = self.now.lock().unwrap();
+            while now.at == sent && !self.over() {
+                now = self.more.wait_timeout(now, ms(100)).unwrap().0;
+            }
+            let next = now
+                .frames
+                .iter()
+                .find(|(after, ..)| *after == sent)
+                .cloned();
+            drop(now);
+            self.thaws();
+            let Some((_, at, frame)) = next else {
+                return Ok(());
+            };
+            send(&mut stream, &frame)?;
+            sent = at;
+            if whole.is_some_and(|whole| at.save >= whole) {
+                send(&mut stream, &frame_of_whole(at))?;
+                whole = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn frame_of_whole(at: At) -> Vec<u8> {
+    virtax_keeper::wire::frame(Kind::Whole, at.save, &[])
+}
+
+/// The worker of a server: starts a monitor when its keeper claimed the machine, or when it is told to.
+struct Cluster {
+    world: Arc<World>,
+    servers: Vec<Mutex<Server>>,
+    up: Vec<AtomicBool>,
+    monitors: Mutex<Vec<Arc<Monitor>>>,
+}
+
+impl Cluster {
+    fn new(root: &std::path::Path, options: &[&str]) -> Arc<Self> {
+        let servers = ["a", "b", "c"].map(|name| Server::new(root, name, free_port(), options));
+        Arc::new(Self {
+            world: Arc::default(),
+            servers: servers.map(Mutex::new).into(),
+            up: (0..3).map(|_| AtomicBool::new(true)).collect(),
+            monitors: Mutex::default(),
+        })
+    }
+
+    fn at(&self, server: usize) -> String {
+        self.servers[server].lock().unwrap().at.clone()
+    }
+
+    fn start(&self, server: usize) {
+        let mut server = self.servers[server].lock().unwrap();
+        server.start();
+        server.wait();
+    }
+
+    /// The machine begins to be kept, and runs on the first server.
+    fn begin(&self, token: &str) -> Arc<Monitor> {
+        let begin = Begin {
+            token: token.into(),
+            keepers: self.keepers(),
+        };
+        let claimed = self.client(0).claim("m", Some(begin), ms(5000)).unwrap();
+        assert_eq!((claimed.term, claimed.at), (1, At::default()));
+        let first = Monitor::start(&self.world, 0, "a", claimed);
+        self.monitors.lock().unwrap().push(first.clone());
+        first
+    }
+
+    fn keepers(&self) -> Vec<Keeper> {
+        let keepers = (0..3).map(|it| Keeper {
+            name: ["a", "b", "c"][it].into(),
+            at: self.at(it),
+        });
+        keepers.collect()
+    }
+
+    fn client(&self, server: usize) -> virtax_keeper::client::Client {
+        self.servers[server].lock().unwrap().client()
+    }
+
+    fn run(&self, server: usize) {
+        let claimed = self
+            .client(server)
+            .claim("m", None, Duration::from_secs(10));
+        let Ok(claimed) = claimed else { return };
+        if !self.up[server].load(Ordering::Acquire) {
+            return;
+        }
+        let mut monitors = self.monitors.lock().unwrap();
+        // This server's own one is dead before the next one starts.
+        for monitor in monitors.iter().filter(|monitor| monitor.server == server) {
+            monitor.kill();
+        }
+        monitors.push(Monitor::start(
+            &self.world,
+            server,
+            ["a", "b", "c"][server],
+            claimed,
+        ));
+        monitors.retain(|monitor| !monitor.over());
+    }
+
+    fn kill_monitors(&self, server: usize) {
+        for monitor in self
+            .monitors
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|monitor| monitor.server == server)
+        {
+            monitor.kill();
+        }
+    }
+
+    fn running(&self) -> Option<usize> {
+        let monitors = self.monitors.lock().unwrap();
+        monitors
+            .iter()
+            .rev()
+            .find(|monitor| !monitor.over())
+            .map(|monitor| monitor.server)
+    }
+
+    fn logs(&self) {
+        for server in &self.servers {
+            let server = server.lock().unwrap();
+            let log = std::fs::read_to_string(server.dir.join("log")).unwrap_or_default();
+            let lines: Vec<_> = log.lines().collect();
+            println!(
+                "--- {}\n{}",
+                server.name,
+                lines[lines.len().saturating_sub(25)..].join("\n")
+            );
+        }
+    }
+
+    /// Waits until the machine goes on; how long that took.
+    fn goes_on(&self, what: &str) -> Duration {
+        let start = Instant::now();
+        let from = *self.world.confirmed.lock().unwrap();
+        loop {
+            if let Some(why) = self.world.failed.lock().unwrap().as_ref() {
+                self.logs();
+                panic!("after {what}: {why}");
+            }
+            let now = *self.world.confirmed.lock().unwrap();
+            if now.term > from.term || now.save > from.save + 5 {
+                return start.elapsed();
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                self.logs();
+                panic!("the machine stands still after {what}");
+            }
+            sleep(ms(2));
+        }
+    }
+}
+
+/// Garbage, and words with a token that is not the machine's.
+fn a_stranger(at: &str, dice: &mut Dice) {
+    let Ok(mut stream) = TcpStream::connect(at) else {
+        return;
+    };
+    let ask = |ask| says(Kind::Ask, 0, &ask);
+    let (machine, token) = ("m".to_owned(), "guessed".to_owned());
+    let bytes = match dice.below(4) {
+        0 => (0..200).flat_map(|_| dice.roll().to_le_bytes()).collect(),
+        1 => ask(Ask::Promise {
+            machine,
+            token,
+            term: 1 << 40,
+            to: "x".into(),
+            begin: true,
+            silent: false,
+        }),
+        2 => ask(Ask::Forget {
+            machine,
+            token,
+            at: At {
+                term: u64::MAX,
+                save: u64::MAX,
+            },
+        }),
+        _ => ask(Ask::Drop { machine }),
+    };
+    let _ = send(&mut stream, &bytes);
+    let _ = receive(&mut stream);
+}
+
+#[test]
+fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let seconds = std::env::var("SECONDS").map_or(40, |it| it.parse().unwrap());
+    let seed = std::env::var("SEED").map_or(1, |it| it.parse().unwrap());
+    let options = [
+        "--half-mb",
+        "2",
+        "--closed-ms",
+        "300",
+        "--taken-ms",
+        "1500",
+        "--started-ms",
+        "1500",
+    ];
+    let cluster = Cluster::new(root.path(), &options);
+    for server in 0..3 {
+        cluster.servers[server].lock().unwrap().start();
+        cluster.servers[server].lock().unwrap().wait();
+        let of = cluster.clone();
+        spawn(move || {
+            loop {
+                let client = of.client(server);
+                if let Ok(mut watch) = client.watch() {
+                    while let Ok(_gone) = watch.hear() {
+                        of.run(server);
+                    }
+                }
+                sleep(ms(20));
+            }
+        });
+    }
+    cluster.begin("secret");
+    cluster.goes_on("the start");
+
+    let mut dice = Dice(seed * 2 + 99);
+    let mut took: BTreeMap<&str, Vec<Duration>> = BTreeMap::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        sleep(ms(dice.below(400) as u64));
+        a_stranger(
+            &cluster.servers[dice.below(3)].lock().unwrap().at.clone(),
+            &mut dice,
+        );
+        let on = cluster.running().unwrap_or(0);
+        let any = dice.below(3);
+        let kill = |server: usize| {
+            cluster.up[server].store(false, Ordering::Release);
+            cluster.servers[server].lock().unwrap().kill();
+            cluster.kill_monitors(server);
+        };
+        let start_again = |server: usize| {
+            cluster.up[server].store(true, Ordering::Release);
+            cluster.servers[server].lock().unwrap().start();
+            cluster.servers[server].lock().unwrap().wait();
+        };
+        let (what, time) = match dice.below(8) {
+            0 => {
+                cluster.servers[any].lock().unwrap().kill();
+                let time = cluster.goes_on("a keeper was killed");
+                start_again(any);
+                ("a keeper killed", time)
+            }
+            1 => {
+                cluster.kill_monitors(on);
+                (
+                    "a monitor killed, another server claims",
+                    cluster.goes_on("a monitor was killed"),
+                )
+            }
+            2 => {
+                cluster.kill_monitors(on);
+                cluster.run(on);
+                (
+                    "a monitor killed, its worker claims",
+                    cluster.goes_on("a monitor was started again"),
+                )
+            }
+            3 => {
+                kill(on);
+                let time = cluster.goes_on("a server was killed");
+                start_again(on);
+                ("a server killed", time)
+            }
+            4 => {
+                (0..3).for_each(kill);
+                sleep(ms(dice.below(100) as u64));
+                let first = dice.below(3);
+                // The third one comes later, or first.
+                let late = dice.below(3);
+                (0..3).filter(|it| *it != late).for_each(start_again);
+                if first != late {
+                    cluster.run(first);
+                }
+                let time = cluster.goes_on("all were killed");
+                start_again(late);
+                ("all killed, two come back", time)
+            }
+            5 => {
+                // One keeper's state rots on its disk. It is brought up again by the monitor, or by a claim of its own.
+                let mut server = cluster.servers[any].lock().unwrap();
+                server.kill();
+                for name in ["state-0", "state-1"] {
+                    let path = server.dir.join("data/m").join(name);
+                    // The second one is made with the second save that the files are brought up to.
+                    let Ok(mut bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    bytes[40] ^= 1;
+                    std::fs::write(&path, bytes).unwrap();
+                }
+                server.start();
+                server.wait();
+                let client = server.client();
+                drop(server);
+                if dice.below(2) == 0 {
+                    cluster.kill_monitors(on);
+                    cluster.run(any);
+                }
+                let time = cluster.goes_on("a keeper's files were damaged");
+                let start = Instant::now();
+                while !client.state().unwrap()[0].whole {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(10),
+                        "it is never whole again"
+                    );
+                    sleep(ms(5));
+                }
+                ("a keeper's files damaged", time)
+            }
+            6 => {
+                // The whole server stands still, and nothing is closed: as if the plug was pulled. Then it goes on, and its
+                // monitor does not know yet that another one runs the machine.
+                let monitors: Vec<_> = cluster
+                    .monitors
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|it| it.server == on)
+                    .cloned()
+                    .collect();
+                let freeze = |frozen: bool| {
+                    monitors
+                        .iter()
+                        .for_each(|it| it.frozen.store(frozen, Ordering::Release));
+                    let server = cluster.servers[on].lock().unwrap();
+                    let signal = if frozen { libc::SIGSTOP } else { libc::SIGCONT };
+                    // SAFETY: a signal to a child of ours that was not waited for.
+                    unsafe {
+                        libc::kill(server.child.as_ref().unwrap().id().cast_signed(), signal)
+                    };
+                };
+                freeze(true);
+                sleep(ms(30)); // What was on its way arrives.
+                let time = cluster.goes_on("a server stood still");
+                freeze(false);
+                sleep(ms(100));
+                assert!(monitors.iter().all(|it| it.over()), "two monitors run");
+                ("a server stands still, and comes back", time)
+            }
+            _ => {
+                // Two claim at once, while the machine runs.
+                let of = cluster.clone();
+                let other = spawn(move || of.run((any + 1) % 3));
+                cluster.run(any);
+                other.join().unwrap();
+                (
+                    "two servers claim at once",
+                    cluster.goes_on("two claimed at once"),
+                )
+            }
+        };
+        took.entry(what).or_default().push(time);
+    }
+    for (what, mut times) in took {
+        times.sort_unstable();
+        println!(
+            "{what}: {} times, goes on after {} ms, at most {} ms",
+            times.len(),
+            times[times.len() / 2].as_millis(),
+            times[times.len() - 1].as_millis()
+        );
+    }
+    let confirmed = *cluster.world.confirmed.lock().unwrap();
+    println!(
+        "{} claims compared, {confirmed:?} confirmed last",
+        cluster.world.claims.load(Ordering::Relaxed)
+    );
+
+    // Dropped, it is gone everywhere, and an old monitor is refused.
+    let on = cluster.running().unwrap_or(0);
+    cluster.client(on).forget("m").unwrap();
+    sleep(ms(300));
+    assert!(cluster.running().is_none());
+    for server in 0..3 {
+        assert!(cluster.client(server).state().unwrap().is_empty());
+    }
+}
+
+/// Asks a keeper what a monitor or another keeper would.
+fn ask(at: &str, ask: &Ask) -> (Kind, Vec<u8>) {
+    let mut stream = TcpStream::connect(at).unwrap();
+    send(&mut stream, &says(Kind::Ask, 0, ask)).unwrap();
+    let (head, body) = receive(&mut stream).unwrap();
+    (head.kind, body)
+}
+
+/// The end of being kept, on three keepers of which some are away: nobody goes on from what is over, and nobody takes for over
+/// what goes on.
+#[test]
+fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // Only this test's workers claim.
+    let never = "600000";
+    let options = [
+        "--half-mb",
+        "2",
+        "--silence-ms",
+        never,
+        "--closed-ms",
+        never,
+        "--taken-ms",
+        never,
+        "--started-ms",
+        never,
+    ];
+    let cluster = Cluster::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let kill = |server: usize| cluster.servers[server].lock().unwrap().kill();
+    let claim = |server: usize| cluster.client(server).claim("m", None, ms(10_000));
+    let is_over = |server: usize| {
+        claim(server)
+            .unwrap_err()
+            .is::<virtax_keeper::client::Dropped>()
+    };
+    let kept = |server: usize| !cluster.client(server).state().unwrap().is_empty();
+    let forget = |server: usize, token: &str, at: At| {
+        let (machine, token) = ("m".to_owned(), token.to_owned());
+        let (kind, body) = ask(&cluster.at(server), &Ask::Forget { machine, token, at });
+        match kind {
+            Kind::Refused => "refused",
+            _ => match said::<Answer>(&body).unwrap() {
+                Answer::Dropped => "dropped",
+                _ => "no",
+            },
+        }
+    };
+    // The last save, confirmed by all that are there.
+    let last = |monitor: &Monitor| {
+        monitor.quiet.store(true, Ordering::Release);
+        sleep(ms(50));
+        let at = monitor.now.lock().unwrap().at;
+        let start = Instant::now();
+        while monitor.confirmed() < at.save {
+            assert!(start.elapsed() < ms(5000), "the last save is not confirmed");
+            sleep(ms(1));
+        }
+        at
+    };
+    let again = |token: &str| {
+        cluster.world.saves.lock().unwrap().clear();
+        cluster.world.bases.lock().unwrap().clear();
+        *cluster.world.confirmed.lock().unwrap() = At::default();
+        let monitor = cluster.begin(token);
+        cluster.goes_on("a beginning");
+        monitor
+    };
+
+    // Only one keeper heard that it is over. The monitor goes on, and so does whoever claims it.
+    let monitor = again("one");
+    let at = last(&monitor);
+    kill(1);
+    kill(2);
+    assert_eq!(forget(0, "one", at), "dropped");
+    cluster.start(1);
+    monitor.quiet.store(false, Ordering::Release);
+    cluster.goes_on("one keeper forgot it");
+    cluster.start(2);
+    kill(0);
+    cluster.goes_on("the one that forgot it is away");
+    cluster.start(0);
+    cluster.goes_on("it is back");
+    monitor.kill();
+    cluster.run(0);
+    cluster.goes_on("a claim on the server whose keeper forgot it");
+
+    // An earlier term cannot end what a later one runs.
+    assert_eq!(forget(1, "one", at), "refused");
+    let monitor = cluster.monitors.lock().unwrap().last().unwrap().clone();
+
+    // Two keepers heard it, and one of them was killed right after it said so. The third was away.
+    let at = last(&monitor);
+    kill(2);
+    monitor.kill();
+    assert_eq!(forget(0, "one", at), "dropped");
+    kill(0);
+    assert_eq!(forget(1, "one", at), "dropped");
+    kill(1);
+    (0..3).for_each(|server| cluster.start(server));
+    assert!(!kept(0) && !kept(1) && kept(2));
+    kill(1);
+    assert!(is_over(2), "the one that was away goes on");
+    assert!(!kept(2) && is_over(2) && is_over(0));
+    // Whoever still runs it is refused.
+    let open = |token: &str, term| Open {
+        machine: "m".into(),
+        token: token.into(),
+        term,
+        on: "a".into(),
+        keepers: cluster.keepers(),
+        memory: Vec::new(),
+        disks: Vec::new(),
+    };
+    let opens = |server: usize, token: &str, term| {
+        let mut stream = TcpStream::connect(cluster.at(server)).unwrap();
+        send(&mut stream, &says(Kind::Open, 0, &open(token, term))).unwrap();
+        (receive(&mut stream).unwrap().0.kind, stream)
+    };
+    assert_eq!(opens(2, "one", at.term).0, Kind::Refused);
+    cluster.start(1);
+
+    // It is kept again, ends, and its worker drops it while one keeper is away.
+    let monitor = again("two");
+    assert_eq!(opens(1, "one", at.term).0, Kind::Refused);
+    let at = last(&monitor);
+    monitor.kill();
+    kill(2);
+    for server in 0..2 {
+        let (kind, mut stream) = opens(server, "two", at.term);
+        assert_eq!(kind, Kind::Opened);
+        send(&mut stream, &frame(Kind::End, at.save, &[])).unwrap();
+        let (head, _) = receive(&mut stream).unwrap();
+        assert_eq!((head.kind, head.number), (Kind::End, at.save));
+    }
+    kill(1);
+    assert!(
+        cluster.client(0).forget("m").is_err(),
+        "one keeper is not enough"
+    );
+    cluster.start(1);
+    cluster.client(0).forget("m").unwrap();
+    kill(1);
+    cluster.start(2);
+    assert!(is_over(2) && is_over(0));
+    // The first keeper tells those that were away.
+    cluster.start(1);
+    sleep(ms(5500));
+    kill(0);
+    kill(2);
+    assert!(is_over(1));
+    cluster.start(0);
+    cluster.start(2);
+
+    // One keeper heard it, and somebody claims before the monitor goes on: it is over, for the monitor too.
+    let monitor = again("three");
+    let at = last(&monitor);
+    kill(2);
+    assert_eq!(forget(0, "three", at), "dropped");
+    assert!(is_over(1));
+    cluster.start(2);
+    let start = Instant::now();
+    while !monitor.over() {
+        assert!(start.elapsed() < ms(5000), "the monitor goes on");
+        sleep(ms(5));
+    }
+    again("four").kill();
+}

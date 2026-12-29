@@ -1574,6 +1574,21 @@ impl Built {
         });
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
         kept::saver::by_file::listen(&vm, &guest, processors.stopper());
+        #[cfg(feature = "testing")]
+        if let Some(net) = machine.nets.first()
+            && let Some(tap) = fittings.taps.get(&net.name)
+            && let Ok(address) = net.address.as_str().parse()
+        {
+            kept::net::trial::Trial {
+                root: root.clone(),
+                stopper: processors.stopper(),
+                guest: guest.clone(),
+                address,
+                largest: tap.largest.bytes(),
+                tap: tap.tap.as_str().to_owned(),
+            }
+            .listen();
+        }
         steps.mark("started");
         if how == How::Carried {
             arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)

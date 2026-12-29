@@ -33,7 +33,8 @@ pub enum Kind {
     Beat = 5,
     /// The full copy is all there, up to and with the save of this number. No body.
     Whole = 6,
-    /// The machine ended by itself or was stopped; this number was its last save. No body. Nobody takes it over.
+    /// The machine ended by itself or was stopped; this number was its last save. No body. Nobody takes it over. The keeper
+    /// answers with the same frame once it has that on its disk, flushed.
     End = 7,
 
     /// Keeper to monitor, the answer to `Open`: an [`Opened`].
@@ -258,8 +259,16 @@ pub enum Ask {
         #[serde(default)]
         silent: bool,
     },
-    /// Between keepers: the machine with this token is protected no more. Everything kept of it goes.
-    Forget { machine: String, token: String },
+    /// From a monitor that ends being protected, on a connection of its own, and between keepers: everything the machine
+    /// wrote up to the save `at` is in its volumes, flushed. For a monitor that is its last save, in its own term: a keeper
+    /// that promised a later term answers `Refused`, since another server may run the machine by then. Everything kept of it
+    /// goes, and that it is over is written down before `Dropped` is answered. A monitor that two keepers did not answer goes
+    /// on protected: it opens the machine again, and those that forgot it get a full copy.
+    Forget {
+        machine: String,
+        token: String,
+        at: At,
+    },
     /// Between keepers: every save after `after`, as `Save` frames, or a full copy where the journal no longer goes back
     /// that far. Ends with an `Answer`.
     Fetch {
@@ -298,6 +307,9 @@ pub enum Answer {
     /// The newest save this keeper has whole.
     Promised {
         newest: Option<At>,
+        /// It forgot the machine, and has no whole copy since: everything up to this save is in the volumes.
+        #[serde(default)]
+        forgotten: Option<At>,
     },
     /// The machine may run here, in `term`, with these keepers. `dir` holds what it goes on from; nothing, and `at` 0, for
     /// one that begins to be kept.
@@ -317,6 +329,8 @@ pub enum Answer {
         term: u64,
         at: At,
     },
+    /// To `Drop` and `Forget`: done, and written down. To `Claim` and `Promise`: the machine is kept no more, and everything it
+    /// wrote is in its volumes. Nobody goes on from anything a keeper has.
     Dropped,
     State {
         machines: Vec<Kept>,

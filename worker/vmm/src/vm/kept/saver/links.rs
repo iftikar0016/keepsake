@@ -58,8 +58,6 @@ struct Link {
     stream: Option<TcpStream>,
     /// It wrote down that the machine ended.
     ended: bool,
-    /// It was asked to forget the machine, and may have.
-    forgets: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +76,8 @@ struct Talk {
     confirmed: u64,
     links: Vec<Link>,
     over: Over,
-    /// The keepers are asked to forget the machine: no connection is opened until it is known whether they did.
+    /// The keepers are asked to forget the machine: until it is known whether they did, no save is taken and no connection
+    /// opened.
     forgetting: bool,
     /// When each unconfirmed save was taken.
     waiting: VecDeque<(u64, Instant)>,
@@ -162,6 +161,8 @@ pub struct Links {
     moved: Condvar,
     /// The newest save the devices were told of.
     let_go: Mutex<u64>,
+    /// Held while a save is taken and handed over.
+    taking: Mutex<()>,
     /// The number of the newest save that was begun.
     begun: AtomicU64,
     /// The save the machine goes on from.
@@ -182,7 +183,6 @@ impl Links {
                 next: 0,
                 stream: None,
                 ended: false,
-                forgets: false,
             })
             .collect();
         Arc::new(Self {
@@ -203,6 +203,7 @@ impl Links {
             news: Condvar::new(),
             moved: Condvar::new(),
             let_go: Mutex::new(from.save),
+            taking: Mutex::new(()),
             begun: AtomicU64::new(from.save),
             from: from.save,
             open,
@@ -303,9 +304,16 @@ impl Links {
         self.news.notify_all();
     }
 
-    /// A save is about to be taken.
-    pub fn begins(&self, save: u64) {
+    /// A save is about to be taken, of this number, and is handed over before what this returns is dropped. `None`: not now.
+    pub fn begins(&self) -> Option<(u64, MutexGuard<'_, ()>)> {
+        let taking = lock(&self.taking);
+        let talk = lock(&self.talk);
+        if talk.forgetting {
+            return None;
+        }
+        let save = talk.taken.save + 1;
         self.begun.store(save, Ordering::Release);
+        Some((save, taking))
     }
 
     /// The first save that has everything that is so now.
@@ -351,11 +359,13 @@ impl Links {
 
     /// Has the keepers forget the machine, and says whether two did. If not, they are kept up to date again.
     pub fn forget(self: &Arc<Self>, within: Duration) -> bool {
-        {
+        // No save is taken after this one until it is known: a keeper with a newer one would not forget the machine.
+        let at = {
+            let _taking = lock(&self.taking);
             let mut talk = lock(&self.talk);
             talk.forgetting = true;
-            talk.links.iter_mut().for_each(|link| link.forgets = true);
-        }
+            talk.taken
+        };
         let until = Instant::now() + within;
         let (tell, told) = std::sync::mpsc::channel();
         for index in 0..self.open.keepers.len() {
@@ -363,7 +373,7 @@ impl Links {
             // Not waited for: whichever two are first will do.
             std::thread::spawn(move || {
                 loop {
-                    match links.ask_to_forget(index) {
+                    match links.ask_to_forget(index, at) {
                         Ok(()) => return tell.send(()),
                         Err(error) if Instant::now() + PAUSE >= until => {
                             tracing::warn!(keeper = %links.open.keepers[index].name, "a keeper does not forget the machine: {error:#}");
@@ -386,14 +396,18 @@ impl Links {
         two
     }
 
-    fn ask_to_forget(&self, index: usize) -> anyhow::Result<()> {
+    fn ask_to_forget(&self, index: usize, at: At) -> anyhow::Result<()> {
         let mut stream = self.connects(index)?;
         let ask = wire::Ask::Forget {
             machine: self.open.machine.clone(),
             token: self.open.token.clone(),
+            at,
         };
         stream.write_all(&wire::says(Kind::Ask, 0, &ask))?;
         let (head, body) = hear(&mut stream).context("no answer")?;
+        if head.kind == Kind::Refused {
+            self.refused(index, &body);
+        }
         anyhow::ensure!(head.kind == Kind::Answer, "it answered {:?}", head.kind);
         match wire::said(&body)? {
             wire::Answer::Dropped => Ok(()),
@@ -535,7 +549,7 @@ impl Links {
         let (head, body) = hear(&mut stream).context("no answer")?;
         let newest = match head.kind {
             Kind::Opened => wire::said::<wire::Opened>(&body)?.newest,
-            Kind::Refused => return Err(self.refused(index, &body)),
+            Kind::Refused => self.refused(index, &body),
             other => anyhow::bail!("it answered {other:?}"),
         };
         stream.set_read_timeout(None)?;
@@ -561,17 +575,9 @@ impl Links {
         })
     }
 
-    /// A keeper refused this vmm, which ends it. Only one that was asked to forget the machine may refuse because it did: that
-    /// says nothing of another vmm unless it names a higher term, and the keeper is asked again later.
-    fn refused(&self, index: usize, body: &[u8]) -> anyhow::Error {
-        let refused = wire::said::<wire::Refused>(body);
-        if let Ok(refused) = &refused
-            && refused.term <= self.open.term
-            && lock(&self.talk).links[index].forgets
-        {
-            return anyhow::anyhow!("it forgot the machine: {}", refused.why);
-        }
-        let why = refused.map_or_else(
+    /// Rule 5: another vmm runs the machine now, or will.
+    fn refused(&self, index: usize, body: &[u8]) -> ! {
+        let why = wire::said::<wire::Refused>(body).map_or_else(
             |error| error.to_string(),
             |it| format!("term {} is {}'s: {}", it.term, it.to, it.why),
         );
@@ -623,7 +629,7 @@ impl Links {
             let (head, body) = hear(stream)?;
             match head.kind {
                 Kind::Have => self.has(index, head.number),
-                Kind::Refused => return Err(self.refused(index, &body)),
+                Kind::Refused => self.refused(index, &body),
                 Kind::End => {
                     lock(&self.talk).links[index].ended = true;
                     self.moved.notify_all();
@@ -863,7 +869,7 @@ fn gives_up_after(stream: &TcpStream, time: Duration) -> std::io::Result<()> {
     }
 }
 
-/// Rule 5: another vmm runs the machine now, or will. This one ends here and now: nothing more is let go or written down,
+/// Rule 5: this vmm ends here and now. Nothing more is let go or written down,
 /// and nothing that a normal end would still do is done.
 fn superseded(keeper: &str, why: &str) -> ! {
     tracing::error!(%keeper, "this machine is no longer run here: {why}");

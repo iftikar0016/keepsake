@@ -269,7 +269,8 @@ impl Kept for Scribbler {
             .filter(|keeper| keeper.newest().is_some_and(|newest| newest.save >= save))
             .count();
         // One that forgot had the save as it said so.
-        if have < 2 && lock(&self.outside.forgets).is_none() {
+        let asked = !self.outside.keepers.is_empty();
+        if asked && have < 2 && lock(&self.outside.forgets).is_none() {
             lock(&self.outside.wrong).push(format!("save {save} is let go, and {have} have it"));
         }
         let mut busy = lock(&self.busy);
@@ -702,7 +703,7 @@ fn nothing_is_let_go_while_only_one_keeper_answers() {
 }
 
 /// The end of being kept, as `Vm::unprotect` does it. While two keepers don't forget the machine it goes on protected, and
-/// one that did gets all of it again, as soon as it takes it.
+/// one that did gets all of it again.
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_machine_is_protected_until_two_keepers_forgot_it() {
@@ -730,8 +731,7 @@ fn a_machine_is_protected_until_two_keepers_forgot_it() {
     assert!(whole >= 2, "{whole} have all of it");
     running.goes();
 
-    // Only the first forgets it, and doesn't take it again for a while.
-    keepers[0].stubborn.store(true, Ordering::Release);
+    // Only the first forgets it.
     let remember = |all: bool| {
         keepers[1..]
             .iter()
@@ -740,16 +740,15 @@ fn a_machine_is_protected_until_two_keepers_forgot_it() {
     remember(true);
     assert!(saver.forget().is_err());
     let before = saver.now().confirmed;
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(saver.now().confirmed > before, "it goes on with the others");
     assert_eq!(keepers[0].has().forgot, 1);
-    assert_eq!(keepers[0].newest(), None);
-    keepers[0].stubborn.store(false, Ordering::Release);
     assert!(keepers[0].waits_for(before, SOON), "it has all of it again");
 
     let checks = checked.load(Ordering::Relaxed);
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(checked.load(Ordering::Relaxed) > checks);
+    let until = Instant::now() + SOON;
+    while checked.load(Ordering::Relaxed) < checks + 3 {
+        assert!(Instant::now() < until, "its copies are held against it");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     remember(false);
     let _ = running.machine.processors.pause();
     saver.last().expect("all of it is confirmed");
@@ -768,6 +767,120 @@ fn a_machine_is_protected_until_two_keepers_forgot_it() {
     drop(saver);
     running.stops();
     nothing_wrong(&outside);
+}
+
+/// With three real keepers: what a claim hands over is the machine as it stood still, another vmm goes on from it, and the
+/// keepers write down that it is forgotten, or that it ended.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn the_real_keepers_hand_over_what_the_machine_was() {
+    use virtax_keeper::client::{Client, Dropped};
+    use virtax_keeper::keeper::{Options, serve};
+    use virtax_keeper::wire::{Begin, Keeper};
+
+    let directory = tempfile::tempdir().expect("a directory");
+    let keepers: Vec<Keeper> = (0..3)
+        .map(|index| {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            Keeper {
+                name: format!("k{index}"),
+                at: free.local_addr().expect("bound").to_string(),
+            }
+        })
+        .collect();
+    let clients: Vec<Client> = keepers
+        .iter()
+        .map(|keeper| {
+            let data = directory.path().join(&keeper.name);
+            let options = Options {
+                name: keeper.name.clone(),
+                listen: keeper.at.clone(),
+                socket: data.with_extension("sock"),
+                data,
+                times: virtax_keeper::machine::Times {
+                    // Only this test claims.
+                    silence: Duration::from_secs(1000),
+                    closed: Duration::from_secs(1000),
+                    ..Default::default()
+                },
+                half: 64 << 20,
+            };
+            let client = Client::new(&options.socket);
+            std::thread::spawn(move || serve(options));
+            client
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    let begin = |token: &str| {
+        Some(Begin {
+            token: token.into(),
+            keepers: keepers.clone(),
+        })
+    };
+    let kept = |on: usize, claimed: &virtax_keeper::client::Claimed| proto::Kept {
+        term: claimed.term,
+        on: keepers[on].name.clone(),
+        token: claimed.token.clone(),
+        keepers: keepers
+            .iter()
+            .map(|keeper| proto::Keeper {
+                name: keeper.name.clone(),
+                at: keeper.at.clone(),
+            })
+            .collect(),
+        goes_on: (claimed.at != At::default()).then(|| proto::GoesOn {
+            term: claimed.at.term,
+            save: claimed.at.save,
+            ..proto::GoesOn::default()
+        }),
+        ..proto::Kept::default()
+    };
+    let claims = |on: usize, begin| clients[on].claim("mch_try", begin, 2 * SOON);
+    let outside = Arc::new(Outside::default());
+    let runs = |from: Option<&std::fs::File>, on, claimed, seed| {
+        let (running, subject) = Running::new(from, None, &outside, seed);
+        let saver = Saver::start(subject, &kept(on, claimed)).expect("it starts");
+        running.goes();
+        saver.protected(6 * SOON).expect("protected");
+        std::thread::sleep(Duration::from_secs(1));
+        (running, saver)
+    };
+
+    let first = claims(0, begin("t")).expect("it begins to be kept");
+    let (mut running, saver) = runs(None, 0, &first, 61);
+    running.stops();
+    saver.last().expect("all of it is confirmed");
+    println!("{:?}", saver.now());
+    drop(saver);
+    let next = claims(1, None).expect("another server goes on");
+    let memory = std::fs::File::open(next.dir.join("memory")).expect("its memory");
+    let disk = std::fs::File::open(next.dir.join("disk-0")).expect("its disk");
+    let mut has = vec![0; memory.metadata().expect("its size").len() as usize];
+    memory.read_exact_at(&mut has, 0).expect("read");
+    assert!(
+        memory_of(&running.machine.guest).concat() == has,
+        "the memory is another"
+    );
+    for (sector, data) in lock(&outside.sectors).iter() {
+        let mut has = vec![0; SECTOR];
+        disk.read_exact_at(&mut has, sector * SECTOR as u64)
+            .expect("read");
+        assert!(has == *data, "sector {sector} is another");
+    }
+    drop(running);
+
+    let (mut running, saver) = runs(Some(&memory), 1, &next, 71);
+    running.stops();
+    saver.last().expect("all of it is confirmed");
+    saver.forget().expect("two forget it");
+    drop(saver);
+    let none = claims(2, None).expect_err("nobody goes on from it");
+    assert!(none.is::<Dropped>(), "{none:#}");
+
+    let again = claims(0, begin("u")).expect("it begins to be kept again");
+    let (mut running, saver) = runs(None, 0, &again, 81);
+    running.stops();
+    saver.end().expect("two write down that it ended");
 }
 
 /// Rule 5: a vmm that a keeper refuses ends at once, with the exit code that says why. So does one whose term another vmm
@@ -793,7 +906,7 @@ fn a_vmm_that_is_not_the_one_ends_at_once() {
         } else {
             outside.keepers[1].refuses.store(true, Ordering::Release);
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(SOON);
         std::process::exit(1);
     }
     for how in ["refused", "twice"] {

@@ -227,6 +227,21 @@ impl Queues {
         Ok(())
     }
 
+    /// Whether queue `index` is attached to its tap: the tap knows nothing of one that is not.
+    pub fn attached(&self, index: usize) -> bool {
+        let Some(queue) = self.0.get(index) else {
+            return false;
+        };
+        let mut request = Request {
+            name: [0; 16],
+            flags: 0,
+            padding: [0; 22],
+        };
+        // SAFETY: the request is a valid ifreq for TUNGETIFF, which writes into it, and outlives the call.
+        let asked = unsafe { libc::ioctl(queue.as_raw_fd(), TUNGETIFF, &raw mut request) };
+        asked == 0 && request.flags & IFF_DETACH_QUEUE == 0
+    }
+
     pub fn offload(&self, flags: u32) -> io::Result<()> {
         for file in &self.0 {
             // SAFETY: TUNSETOFFLOAD takes its argument by value; the descriptor is a tap.

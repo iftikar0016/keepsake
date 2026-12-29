@@ -62,9 +62,8 @@ pub struct StandIn {
     journal: Option<File>,
     pub slow_ms: AtomicU64,
     pub refuses: AtomicBool,
-    /// It does not forget the machine, or once it did, does not take it again.
+    /// It does not forget the machine.
     pub remembers: AtomicBool,
-    pub stubborn: AtomicBool,
     stream: Mutex<Option<TcpStream>>,
 }
 
@@ -108,7 +107,6 @@ impl StandIn {
             slow_ms: AtomicU64::new(0),
             refuses: AtomicBool::new(false),
             remembers: AtomicBool::new(false),
-            stubborn: AtomicBool::new(false),
             stream: Mutex::new(None),
         });
         let serving = keeper.clone();
@@ -165,13 +163,19 @@ impl StandIn {
     }
 
     fn asked(&self, stream: &mut TcpStream, ask: &wire::Ask) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            matches!(ask, wire::Ask::Forget { .. }),
-            "it was asked {ask:?}"
-        );
-        let answer = if self.remembers.load(Ordering::Acquire) {
+        let wire::Ask::Forget { at, .. } = ask else {
+            anyhow::bail!("it was asked {ask:?}");
+        };
+        let promised = self.has().promised;
+        let newest = self.newest();
+        if promised > at.term {
+            return self.refuse(stream);
+        }
+        let no =
+            self.remembers.load(Ordering::Acquire) || newest.is_some_and(|newest| newest > *at);
+        let answer = if no {
             wire::Answer::No {
-                why: "a stand-in was told to".into(),
+                why: format!("{at:?} is not the last, or a stand-in was told to"),
             }
         } else {
             self.has().forgot += 1;
@@ -184,10 +188,6 @@ impl StandIn {
 
     fn refuse(&self, stream: &mut TcpStream) -> anyhow::Result<()> {
         let term = self.has().promised;
-        self.refuse_with(stream, term)
-    }
-
-    fn refuse_with(&self, stream: &mut TcpStream, term: u64) -> anyhow::Result<()> {
         let refused = wire::Refused {
             why: "a stand-in was told to".into(),
             term,
@@ -208,9 +208,6 @@ impl StandIn {
         let size: u64 = open.memory.iter().map(|run| run.size).sum();
         if self.refuses.load(Ordering::Acquire) || open.term < self.has().promised {
             return self.refuse(&mut stream);
-        }
-        if self.stubborn.load(Ordering::Acquire) && self.has().forgot > 0 {
-            return self.refuse_with(&mut stream, 0);
         }
         let (newest, connection) = {
             let mut has = self.has();

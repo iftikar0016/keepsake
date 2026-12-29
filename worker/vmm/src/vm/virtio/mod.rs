@@ -5,7 +5,7 @@ mod loop_bench;
 pub mod mem;
 pub mod net;
 pub mod pmem;
-mod ring;
+pub(super) mod ring;
 pub mod stand_in;
 #[cfg(test)]
 mod waiting_tests;
@@ -49,12 +49,51 @@ const TABLE: u64 = 0x4000;
 const PENDING: u64 = 0x5000;
 const BAR_SIZE: u64 = 0x8000;
 
+/// What raises a queue's interrupt.
+pub trait Raise: Send + Sync {
+    fn trigger(&self, vector: u16);
+    fn event(&self, vector: u16) -> Option<&EventFd>;
+}
+
+impl Raise for Msix {
+    fn trigger(&self, vector: u16) {
+        Msix::trigger(self, vector);
+    }
+
+    fn event(&self, vector: u16) -> Option<&EventFd> {
+        Msix::event(self, vector)
+    }
+}
+
+/// For a queue whose driver is the vmm itself: no machine is interrupted, whoever waits on the event is woken.
+impl Raise for EventFd {
+    fn trigger(&self, _vector: u16) {
+        let _ = self.write(1);
+    }
+
+    fn event(&self, _vector: u16) -> Option<&EventFd> {
+        Some(self)
+    }
+}
+
 pub struct Interrupt {
-    msix: Arc<Msix>,
+    msix: Arc<dyn Raise>,
     vector: u16,
 }
 
 impl Interrupt {
+    #[cfg(test)]
+    pub fn new(msix: Arc<Msix>, vector: u16) -> Self {
+        Self { msix, vector }
+    }
+
+    pub fn own(event: EventFd) -> Self {
+        Self {
+            msix: Arc::new(event),
+            vector: 0,
+        }
+    }
+
     pub fn trigger(&self) {
         self.msix.trigger(self.vector);
     }
@@ -184,6 +223,10 @@ pub enum Unjoined {
     Failed(anyhow::Error),
 }
 
+/// Makes the device that takes over from the one it is given.
+#[cfg(feature = "testing")]
+pub type Make<'a> = dyn FnMut(&dyn Backend) -> anyhow::Result<Box<dyn Backend>> + 'a;
+
 pub trait Backend: Send {
     fn id(&self) -> u16;
     fn class(&self) -> u32;
@@ -219,9 +262,24 @@ pub trait Backend: Send {
     fn adopt(&mut self, _saved: &[u8]) -> bool {
         false
     }
+    /// Lets go of the volume the device serves and gives it to whoever serves it next: `None` for a device without one.
+    /// The device is quiesced before.
+    fn lease(&mut self) -> Option<crate::storage::Lease> {
+        None
+    }
+    /// Has what a protected machine wrote put into the device's volume, as the machine is protected no more. The device is
+    /// quiesced before, and the machine's last save confirmed.
+    fn settle(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn save_more(&self, _device: &mut saved::Device) {}
     fn restore_more(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// The open queues of a net's tap, for another device of the same net to go on with. The device that gave them away is
+    /// then only to be stopped and dropped.
+    fn taps(&self) -> Option<Arc<tap::Queues>> {
+        None
     }
     /// The device as a protected machine's saver sees it: `None` for one that cannot be saved while it goes on. The same one
     /// for as long as the device is there, whether or not its driver started it.
@@ -1299,6 +1357,26 @@ impl Function for Transport {
 
     fn thaw(&mut self) {
         Self::thaw(self);
+    }
+
+    #[cfg(feature = "testing")]
+    fn exchange(
+        &mut self,
+        make: &mut Make<'_>,
+    ) -> anyhow::Result<Option<Arc<dyn super::kept::gate::Kept>>> {
+        Self::quiesce(self)?;
+        let mut more = saved::Device::default();
+        self.backend.save_more(&mut more);
+        let mut other = make(&*self.backend)?;
+        other.restore_more(&more)?;
+        // What served it ends once the machine runs again: closing vhost-net takes milliseconds.
+        let was = std::mem::replace(&mut self.backend, other);
+        self.ending.then(move || drop(was));
+        if let Some(positions) = self.held.take() {
+            self.start(Activated::FromState, &positions)
+                .map_err(|(Unstarted::Queues(error) | Unstarted::Backend(error))| error)?;
+        }
+        Ok(self.backend.kept())
     }
 
     fn save(&mut self) -> anyhow::Result<saved::Device> {
