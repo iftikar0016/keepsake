@@ -19,6 +19,8 @@ kept=$(cargo test --quiet --profile quick -p virtax-vmm --test kept --no-run --m
 run() { # run NAME WHAT: one test, with what it measured
   [[ "$1" == *"$only"* ]] || return 0; echo; echo "$2"; local said; said=$(mktemp)
   sudo env VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_KEEPER="$keeper" "$kept" --ignored --nocapture --exact "$1" > "$said" 2>&1 || { tail -n 40 "$said"; echo "FAILED: $1"; exit 1; }
+  # A name that no test has runs none, and that is no failure to the program.
+  grep -q "^test result: ok. 1 passed" "$said" || { echo "FAILED: there is no test $1"; exit 1; }
   sed -n 's/^virtax-try: /  /p' "$said"; echo "  and the guest found nothing wrong"; rm -f "$said"; }
 only=${1:-}
 run a_protected_machine_goes_on_wherever_its_monitor_dies "its monitor is killed 30 times, and a new one goes on from what the keepers have"
