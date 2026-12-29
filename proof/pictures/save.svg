@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 392" role="img" aria-labelledby="t d" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14">
+  <title id="t">One save, from left to right in time</title>
+  <desc id="d">A machine works out an answer. The answer is held back. The machine stands still for about 0.4 milliseconds and runs on. The save goes to three keepers on three servers, each writes it down and flushes. When the second of them has it on its disk, the answer goes out.</desc>
+  <style>
+    .ink { fill: #1f2328 } .soft { fill: #59636e } .line { stroke: #d1d9e0 } .runs { fill: #54a3f5 } .still { fill: #d1242f }
+    .keeps { fill: #8250df } .has { fill: #1a7f37 } .held { stroke: #bf8700; fill: none } .out { stroke: #1a7f37; fill: none } .white { fill: #fff }
+    .page { fill: #fff }
+    @media (prefers-color-scheme: dark) {
+      .ink { fill: #f0f6fc } .soft { fill: #9198a1 } .line { stroke: #3d444d } .runs { fill: #1f6feb } .still { fill: #f85149 }
+      .keeps { fill: #ab7df8 } .has { fill: #3fb950 } .held { stroke: #d29922 } .out { stroke: #3fb950 } .page { fill: #0d1117 }
+    }
+  </style>
+  <rect class="page" width="860" height="392" rx="8"/>
+  <!-- lanes -->
+  <g class="soft" text-anchor="end">
+    <text x="128" y="67">the machine</text><text x="128" y="137">keeper, server 1</text><text x="128" y="182">keeper, server 2</text><text x="128" y="227">keeper, server 3</text><text x="128" y="307">a caller outside</text>
+  </g>
+  <g class="line" stroke-width="1"><path d="M148 84H836M148 154H836M148 199H836M148 244H836M148 324H836"/></g>
+  <!-- the machine -->
+  <rect class="runs" x="148" y="48" width="162" height="28" rx="4"/><text class="white" x="162" y="67">runs</text>
+  <rect class="still" x="314" y="48" width="26" height="28" rx="4"/>
+  <rect class="runs" x="344" y="48" width="492" height="28" rx="4"/><text class="white" x="358" y="67">runs on, and never waits for its keepers</text>
+  <text class="ink" x="327" y="26" text-anchor="middle">stands still for about 0.4 ms: save 41</text><path class="soft" d="M327 32l4 8h-8z"/>
+  <!-- the answer's way out, behind the third keeper -->
+  <path class="out" stroke-width="2.5" d="M544 190V304"/><path class="has" d="M544 318l-7-14h14z"/>
+  <!-- the save on its way -->
+  <g stroke-width="1.5" stroke-dasharray="3 4" class="line"><path d="M348 80L372 122M348 80L380 167M348 80L388 212"/></g>
+  <rect class="keeps" x="374" y="122" width="118" height="24" rx="4"/><text class="white" x="384" y="139">writes, flushes</text>
+  <rect class="keeps" x="382" y="167" width="150" height="24" rx="4"/><text class="white" x="392" y="184">writes, flushes</text>
+  <rect class="keeps" x="390" y="212" width="240" height="24" rx="4"/><text class="white" x="400" y="229">writes, flushes, slower this time</text>
+  <circle class="has" cx="504" cy="134" r="7"/><text class="soft" x="517" y="139">has it</text>
+  <circle class="has" cx="544" cy="179" r="7"/><text class="ink" x="557" y="184" font-weight="600">has it: two of three, confirmed</text>
+  <circle class="has" cx="642" cy="224" r="7"/><text class="soft" x="655" y="229">has it</text>
+  <!-- the answer -->
+  <circle cx="252" cy="62" r="6" class="white"/><path class="held" stroke-width="2.5" d="M252 70V272H544"/>
+  <text class="ink" x="262" y="266">an answer, held back until save 41 is safe</text>
+  <text class="ink" x="558" y="307" font-weight="600">hears the answer</text>
+  <text class="soft" x="148" y="352">A server that dies before that moment takes an answer with it that nobody heard.</text>
+  <text class="soft" x="148" y="374">After it, two servers have a save that knows of the answer, and the machine goes on from there.</text>
+</svg>
