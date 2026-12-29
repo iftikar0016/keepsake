@@ -58,6 +58,12 @@ pub enum Machine {
     Capture(Capture),
     #[command(about = "Move a running machine to another worker without stopping it")]
     Move(Move),
+    #[command(
+        about = "Protect a machine: it is saved to three workers up to a hundred times a second, and goes on on another one when its own dies"
+    )]
+    Protect(Lifecycled),
+    #[command(about = "Protect a machine no more; it goes on running")]
+    Unprotect(Lifecycled),
     #[command(about = "Bring back a machine that was moved to a worker which has not run it")]
     Back(Back),
     #[command(about = "Change how many processors and how much memory a running machine has")]
@@ -121,6 +127,8 @@ impl Machine {
             Self::Wait(command) => command.run(cx).await,
             Self::Capture(command) => command.run(cx).await,
             Self::Move(command) => command.run(cx).await,
+            Self::Protect(id) => protect(true, id, cx).await,
+            Self::Unprotect(id) => protect(false, id, cx).await,
             Self::Back(command) => command.run(cx).await,
             Self::Resize(command) => command.run(cx).await,
             Self::Plug(command) => command.run(cx).await,
@@ -267,6 +275,30 @@ fn called_off(off: &CalledOff) -> String {
     format!("{}, {at}: {}", off.doing, off.why)
 }
 
+/// Who has a protected machine, or why it is not protected yet.
+fn protected(kept: &virtax::Protected, on: Option<&virtax::NodeName>) -> String {
+    if kept.ending {
+        return String::from("being ended: what was kept is written to its disks");
+    }
+    let mut by: Vec<String> = kept
+        .by
+        .iter()
+        .map(|worker| match Some(worker) == on {
+            true => format!("{worker} (runs it)"),
+            false => worker.to_string(),
+        })
+        .collect();
+    by.sort_by_key(|worker| !worker.ends_with(')'));
+    let Some(last) = by.pop() else {
+        return String::from("not yet: it is once it runs and two other workers can take it");
+    };
+    let by = format!("by {} and {last}", by.join(", "));
+    match kept.now {
+        true => by,
+        false => format!("not yet: it is being saved, {by}"),
+    }
+}
+
 fn strings<T: ToString>(things: &[T]) -> Vec<String> {
     things.iter().map(ToString::to_string).collect()
 }
@@ -332,6 +364,14 @@ pub fn machine_item(machine: &Placed) -> View {
             (
                 "Worker",
                 machine.on.as_ref().map(ToString::to_string).into(),
+            ),
+            (
+                "Protected",
+                machine
+                    .protected
+                    .as_ref()
+                    .map(|kept| protected(kept, machine.on.as_ref()))
+                    .into(),
             ),
             (
                 "Moving to",
@@ -815,6 +855,33 @@ async fn lifecycle(lifecycle: Lifecycle, id: Lifecycled, cx: &mut Cx) -> Ran {
     match following {
         Some(following) => waited(cx, following, doing, &wanted).await,
         None => wanted_answer(cx, doing, &wanted),
+    }
+}
+
+async fn protect(protect: bool, id: Lifecycled, cx: &mut Cx) -> Ran {
+    let client = cx.client().await?.clone();
+    let following = match id.waits.wait {
+        true => Some(arrive::follow(&client, &id.machine).await?),
+        false => None,
+    };
+    let handle = client.machine(id.machine);
+    let (doing, machine) = match protect {
+        true => ("Protecting", handle.protect().await?),
+        false => ("Unprotecting", handle.unprotect().await?),
+    };
+    let saying = format!("{doing} machine {}", machine.id);
+    let Some(following) = following else {
+        return placed_answer(cx, &machine, View::Text(format!("{saying}.")));
+    };
+    let out = cx.out;
+    let until = arrive::Until::Protected(protect);
+    match interruptible(following.until(out, &saying, until)).await {
+        Some(arrived) => {
+            let arrived = arrived?;
+            out.answer(arrived.json(), arrived.protected_view());
+            Ok(0)
+        }
+        None => Ok(INTERRUPTED),
     }
 }
 

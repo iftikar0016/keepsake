@@ -438,6 +438,8 @@ async fn machine_requests_name_what_they_leave_out() {
     case!("machine", m.start(machine::StartRequest::default()));
     case!("machine", m.stop(machine::StopRequest::default()));
     case!("machine", m.pause(machine::PauseRequest::default()));
+    case!("machine", m.protect(machine::ProtectRequest::default()));
+    case!("machine", m.unprotect(machine::UnprotectRequest::default()));
     case!("machine", m.resume(machine::ResumeRequest::default()));
     case!("machine", m.hibernate(machine::HibernateRequest::default()));
     case!("machine", m.wake(machine::WakeRequest::default()));

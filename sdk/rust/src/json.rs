@@ -287,6 +287,17 @@ impl Serialize for Machine {
         out.maybe("gently", self.gently.map(Seconds))?;
         out.maybe("calledOff", self.called_off.as_ref())?;
         out.field("needs", &self.needs)?;
+        out.maybe("protected", self.protected.as_ref())?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Protected {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("now", &self.now)?;
+        out.field("ending", &self.ending)?;
+        out.field("by", &self.by)?;
         out.end()
     }
 }

@@ -34,6 +34,7 @@ fn no_such_machine(machine: &str) -> Status {
 
 fn placed() -> Placed {
     Placed {
+        protected: None,
         needs: None,
         arriving: None,
         id: "m-1".to_owned(),
@@ -182,6 +183,40 @@ fn json_wait(machine: &str) -> Option<(model::Phase, model::Phase)> {
         "m-json-wake" => Some((Hibernated, Running)),
         "m-json-move" => Some((Running, Running)),
         _ => None,
+    }
+}
+
+/// How m-guarded is protected, and how often it was asked for since that last changed: the worker takes a while with either.
+static GUARDED: std::sync::Mutex<(Option<virtax_cluster_proto::Protected>, u32)> =
+    std::sync::Mutex::new((None, 0));
+
+fn guard(kept: Option<virtax_cluster_proto::Protected>) -> Placed {
+    *GUARDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = (kept.clone(), 0);
+    Placed {
+        id: "m-guarded".to_owned(),
+        protected: kept,
+        ..placed()
+    }
+}
+
+fn guarded() -> Placed {
+    let mut guarded = GUARDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guarded.1 += 1;
+    if guarded.1 > 1 {
+        match &mut guarded.0 {
+            Some(kept) if kept.ending => guarded.0 = None,
+            Some(kept) => kept.term = 1,
+            None => {}
+        }
+    }
+    Placed {
+        id: "m-guarded".to_owned(),
+        protected: guarded.0.clone(),
+        ..placed()
     }
 }
 
@@ -388,6 +423,8 @@ impl m::machine_server::Machine for Fake {
         let machine = request.into_inner().machine;
         if let Some(placed) = waited_for(&machine) {
             Ok(Response::new(placed))
+        } else if machine == "m-guarded" {
+            Ok(Response::new(guarded()))
         } else if machine == "m-1" {
             Ok(Response::new(placed()))
         } else if machine == "m-hostile" {
@@ -525,6 +562,34 @@ impl m::machine_server::Machine for Fake {
             wanted: model::Phase::Hibernated.into(),
             gently: None,
         }))
+    }
+
+    async fn protect(
+        &self,
+        request: Request<m::ProtectRequest>,
+    ) -> Result<Response<Placed>, Status> {
+        assert_eq!(request.into_inner().machine, "m-guarded");
+        Ok(Response::new(guard(Some(
+            virtax_cluster_proto::Protected {
+                keepers: ["worker-3", "worker-1", "worker-2"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                ..Default::default()
+            },
+        ))))
+    }
+
+    async fn unprotect(
+        &self,
+        request: Request<m::UnprotectRequest>,
+    ) -> Result<Response<Placed>, Status> {
+        assert_eq!(request.into_inner().machine, "m-guarded");
+        Ok(Response::new(guard(Some(
+            virtax_cluster_proto::Protected {
+                ending: true,
+                ..Default::default()
+            },
+        ))))
     }
 
     async fn r#move(&self, request: Request<m::MoveRequest>) -> Result<Response<Placed>, Status> {
@@ -2112,6 +2177,41 @@ async fn a_paused_machine_moved_with_wait_ends_once_it_is_there_as_it_was() {
         text(&output.stdout),
         "The machine m-go-paused is on worker-2.\n"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_is_protected_and_unprotected_and_says_by_whom() {
+    let api = serve(84).await;
+    let said = async |words: &[&str]| {
+        let output = vx(api, words, b"").await;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        text(&output.stdout)
+    };
+    let get = ["machine", "get", "m-guarded"];
+    assert_eq!(
+        said(&["machine", "protect", "m-guarded"]).await,
+        "Protecting machine m-guarded.\n"
+    );
+    let not_yet = said(&get).await;
+    assert!(
+        not_yet.contains("Protected: not yet: it is being saved, by worker-1 (runs it), worker-3 and worker-2\n"),
+        "{not_yet}"
+    );
+    assert_eq!(
+        said(&["machine", "protect", "m-guarded", "--wait"]).await,
+        "The machine m-guarded is protected.\n"
+    );
+    let now = said(&get).await;
+    assert!(
+        now.contains("Protected: by worker-1 (runs it), worker-3 and worker-2\n"),
+        "{now}"
+    );
+    assert_eq!(
+        said(&["machine", "unprotect", "m-guarded", "--wait"]).await,
+        "The machine m-guarded is protected no more.\n"
+    );
+    let after = said(&get).await;
+    assert!(!after.contains("Protected"), "{after}");
 }
 
 /// With --json, standard output holds the answer and nothing else, on every

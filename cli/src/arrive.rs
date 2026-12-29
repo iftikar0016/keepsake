@@ -19,6 +19,8 @@ pub enum Until {
         from: Option<NodeName>,
         to: Option<NodeName>,
     },
+    /// The machine is protected, or is no more.
+    Protected(bool),
 }
 
 /// The cluster's events, followed from before the operation is asked for so that none is missed: about one machine,
@@ -125,6 +127,14 @@ impl Arrived {
         View::Text(format!("The machine {} is {}.", self.0.id, self.0.phase))
     }
 
+    pub fn protected_view(&self) -> View {
+        let is = match self.0.protected {
+            Some(_) => "protected",
+            None => "protected no more",
+        };
+        View::Text(format!("The machine {} is {is}.", self.0.id))
+    }
+
     pub fn on_view(&self) -> View {
         View::Text(format!(
             "The machine {} is on {}.",
@@ -140,7 +150,7 @@ impl Until {
             Self::Moved { .. } => Some(Doing::Move),
             Self::Phase(Phase::Hibernated) => Some(Doing::Hibernation),
             Self::Phase(Phase::Running) => Some(Doing::Start),
-            Self::Phase(_) => None,
+            Self::Phase(_) | Self::Protected(_) => None,
         }
     }
 }
@@ -148,6 +158,9 @@ impl Until {
 fn arrived(machine: &Machine, until: &Until) -> bool {
     match until {
         Until::Phase(wanted) => machine.phase == *wanted,
+        Until::Protected(wanted) => {
+            machine.protected.as_ref().map(|kept| kept.now) == wanted.then_some(true)
+        }
         Until::Moved { .. } => {
             machine.moving.is_none()
                 && machine.arriving.is_none()

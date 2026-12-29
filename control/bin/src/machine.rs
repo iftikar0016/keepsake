@@ -5,17 +5,17 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
     CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, MoveMachine, NewDevice, NewNet,
-    PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResizeMachine, ResumeMachine,
-    SetEgress, SetNames, StartMachine, StopMachine, UnplugDevice, UpdateMachine, WakeMachine,
-    Wanted, change::Change, new_device,
+    PauseMachine, Placed, PlugDevice, ProtectMachine, RemoveMachine, Removed, ResizeMachine,
+    ResumeMachine, SetEgress, SetNames, StartMachine, StopMachine, UnplugDevice, UnprotectMachine,
+    UpdateMachine, WakeMachine, Wanted, change::Change, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
     BackRequest, CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
     HibernateRequest, ListAnswer, ListRequest, MoveRequest, MovingRequest, NamesRequest,
-    NotArriving, NotHeard, NotSettled, PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest,
-    ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest, UpdateRequest,
-    WakeRequest, console_request,
+    NotArriving, NotHeard, NotSettled, PauseRequest, PlugRequest, ProtectRequest, RemoveAnswer,
+    RemoveRequest, ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest,
+    UnprotectRequest, UpdateRequest, WakeRequest, console_request,
 };
 use virtax_machine::proto::{
     Device, NoSuchMachine, NotOfTheNetwork, Point, Size, Start, device, start,
@@ -752,6 +752,25 @@ impl Service for Api {
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
         crate::given::Given::given(request.get_ref())?;
         moved(self, request.into_inner())
+            .await
+            .map(crate::answered::answer)
+    }
+
+    async fn protect(&self, request: Request<ProtectRequest>) -> Result<Response<Placed>, Status> {
+        crate::given::Given::given(request.get_ref())?;
+        let machine = request.into_inner().machine;
+        self.propose(Change::ProtectMachine(ProtectMachine { machine }))
+            .await
+            .map(crate::answered::answer)
+    }
+
+    async fn unprotect(
+        &self,
+        request: Request<UnprotectRequest>,
+    ) -> Result<Response<Placed>, Status> {
+        crate::given::Given::given(request.get_ref())?;
+        let machine = request.into_inner().machine;
+        self.propose(Change::UnprotectMachine(UnprotectMachine { machine }))
             .await
             .map(crate::answered::answer)
     }

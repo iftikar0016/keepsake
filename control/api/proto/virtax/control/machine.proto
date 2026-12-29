@@ -21,6 +21,10 @@ service Machine {
   rpc Capture(CaptureRequest) returns (virtax.machine.Point);
   rpc Move(MoveRequest) returns (virtax.cluster.Placed);
   rpc Back(BackRequest) returns (virtax.cluster.Placed);
+  // Protects a machine: it is saved again and again to three workers, and one
+  // of them goes on with it when the one it is on dies.
+  rpc Protect(ProtectRequest) returns (virtax.cluster.Placed);
+  rpc Unprotect(UnprotectRequest) returns (virtax.cluster.Placed);
   rpc Resize(ResizeRequest) returns (virtax.cluster.Placed);
   rpc Plug(PlugRequest) returns (virtax.cluster.Placed);
   rpc Unplug(UnplugRequest) returns (virtax.cluster.Placed);
@@ -108,6 +112,14 @@ message NotBuilt {
 message CaptureRequest {
   string machine = 1;
   virtax.machine.Described described = 2;
+}
+
+message ProtectRequest {
+  string machine = 1;
+}
+
+message UnprotectRequest {
+  string machine = 1;
 }
 
 message MoveRequest {

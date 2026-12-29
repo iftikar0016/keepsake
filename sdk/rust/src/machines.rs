@@ -492,6 +492,24 @@ impl MachineHandle {
         }
     }
 
+    /// Protects a machine: up to a hundred times a second it is saved to three workers, and one of them goes on with it,
+    /// in the middle of what it did, when the one it is on dies. The answer comes at once;
+    /// [`Machine::protected`](crate::Machine::protected) says once it is.
+    pub fn protect(&self) -> Protect {
+        Protect {
+            client: self.client.clone(),
+            id: self.id.clone(),
+        }
+    }
+
+    /// Ends what [`protect`](Self::protect) began. The machine goes on running.
+    pub fn unprotect(&self) -> Unprotect {
+        Unprotect {
+            client: self.client.clone(),
+            id: self.id.clone(),
+        }
+    }
+
     /// Brings back a machine the cluster moved to a worker which has not run it: it is on the worker it came from
     /// again, which lets it run on. The worker it moved to is asked first whether it runs it; when that worker is
     /// silent, only [`Back::silent`] brings it back.
@@ -1418,6 +1436,34 @@ impl Move {
 sends!(Move => Machine, |this| {
     let request = this.request()?;
     let placed = this.client.services.machine.clone().r#move(request).await?;
+    Machine::from_wire(placed.into_inner())
+});
+
+/// Protects a machine: [`MachineHandle::protect`].
+#[derive(Clone, Debug)]
+#[must_use = "nothing changes until this is awaited"]
+pub struct Protect {
+    client: Client,
+    id: MachineId,
+}
+
+sends!(Protect => Machine, |this| {
+    let request = api::ProtectRequest { machine: this.id.into() };
+    let placed = this.client.services.machine.clone().protect(request).await?;
+    Machine::from_wire(placed.into_inner())
+});
+
+/// Protects a machine no more: [`MachineHandle::unprotect`].
+#[derive(Clone, Debug)]
+#[must_use = "nothing changes until this is awaited"]
+pub struct Unprotect {
+    client: Client,
+    id: MachineId,
+}
+
+sends!(Unprotect => Machine, |this| {
+    let request = api::UnprotectRequest { machine: this.id.into() };
+    let placed = this.client.services.machine.clone().unprotect(request).await?;
     Machine::from_wire(placed.into_inner())
 });
 
