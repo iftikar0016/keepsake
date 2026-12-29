@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::disk::{Blocks, Place};
 use crate::rules::{self, Opens};
-use crate::store::{Files, Frame, Free, Journal, Known, Order, Past, Settling, Shape, Store};
+use crate::store::{Files, Frame, Free, Journal, Known, Order, Settling, Shape, Store};
 use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, says};
 
 /// The last saves stay in memory up to this size, for a keeper that is a few behind.
@@ -30,6 +30,8 @@ const COPIED: u64 = 64 << 20;
 const SPREAD: u64 = 650;
 /// And at least one region in so long, also when hardly any saves come.
 const SLOWEST: Duration = Duration::from_millis(20);
+/// How long a machine whose files failed is left alone.
+const FAILED: Duration = Duration::from_secs(5);
 
 pub(crate) fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
@@ -248,6 +250,10 @@ pub struct Machine {
     pub claiming: AtomicBool,
     /// No claim for silence before this time: the last one failed.
     pub not_before: AtomicU64,
+    /// Why it did, or why its monitor is not heard, as it was said last.
+    why_not: Mutex<String>,
+    /// When it was given up, or tried again last.
+    failed: AtomicU64,
     pace: Arc<Pace>,
     copies: AtomicU64,
     making: Mutex<()>,
@@ -312,6 +318,8 @@ impl Machine {
             claim: Mutex::new(()),
             claiming: AtomicBool::new(false),
             not_before: AtomicU64::new(0),
+            why_not: Mutex::default(),
+            failed: AtomicU64::new(0),
             pace: Arc::default(),
             copies: AtomicU64::new(0),
             making: Mutex::new(()),
@@ -357,7 +365,7 @@ impl Machine {
         machine
     }
 
-    /// Nothing more is said for this machine until the keeper starts again and reads back what the disk really has.
+    /// Nothing more is said for this machine until it is read back from the disk, as lost: see [`Self::may_be_read_again`].
     pub fn fail(&self, why: &str) {
         let mut held = lock(&self.held);
         self.fail_held(&mut held, why);
@@ -368,6 +376,7 @@ impl Machine {
         if held.broken.is_none() {
             crate::say!("{}: given up: {why}", self.name);
             held.broken = Some(why.to_owned());
+            self.failed.store(now(), Ordering::Release);
         }
         held.newest = None;
         held.claimed = None;
@@ -789,6 +798,14 @@ impl Machine {
         lock(&self.held).claimed.clone()
     }
 
+    /// Whether this is another reason than the one before it.
+    pub fn is_news(&self, why: &str) -> bool {
+        let mut said = lock(&self.why_not);
+        let new = *said != why;
+        why.clone_into(&mut said);
+        new
+    }
+
     /// Notes what a claim got, unless somebody else was promised a higher term meanwhile.
     pub fn claims(&self, me: &str, claimed: &Claimed) -> Result<()> {
         let mut held = lock(&self.held);
@@ -802,6 +819,7 @@ impl Machine {
         );
         held.since = Since::Promised(now());
         held.claimed = Some(claimed.clone());
+        lock(&self.why_not).clear();
         Ok(())
     }
 
@@ -839,6 +857,26 @@ impl Machine {
         };
         let until = since + (wait + times.line * line as u32).as_millis() as u64;
         (now() >= until.max(self.not_before.load(Ordering::Acquire))).then_some(about.to)
+    }
+
+    /// Whether a machine that was given up may be read back now. Its threads are done then, and nothing is made or removed in its
+    /// directory through this `Machine` any more. Not at once, and not often: a full copy follows each time.
+    pub fn may_be_read_again(&self) -> bool {
+        if now() < self.failed.load(Ordering::Acquire) + FAILED.as_millis() as u64 {
+            return false;
+        }
+        self.pace.hurry(FAILED);
+        lock(&self.orders).take();
+        // Never waited for: a disk that fails may take its time.
+        if lock(&self.back)
+            .as_ref()
+            .is_some_and(|it| !it.is_finished())
+        {
+            return false;
+        }
+        self.failed.store(now(), Ordering::Release);
+        self.place.close();
+        true
     }
 
     #[must_use]
@@ -919,17 +957,7 @@ impl Machine {
             self.known.now().forgotten.is_some(),
             "it is still kept under another token"
         );
-        self.change(&mut held, |about| {
-            let before = std::mem::replace(&mut about.token, token.to_owned());
-            about.past.push(Past {
-                token: before,
-                left: std::mem::take(&mut about.left),
-            });
-            about.keepers = keepers.to_vec();
-            (about.term, about.to) = (0, String::new());
-            about.ended = false;
-            about.forgotten = None;
-        })?;
+        self.change(&mut held, |about| about.begin_again(token, keepers))?;
         if let Some(before) = held.connection.take() {
             let _ = before.stream.shutdown(Shutdown::Both);
         }

@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use virtax_keeper::client::Client;
+use virtax_keeper::proof::Key;
 use virtax_keeper::wire::*;
 
 pub struct Dice(pub u64);
@@ -31,12 +32,27 @@ pub fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// The cluster's node key, as the keepers find it in their servers' configuration.
+pub fn key() -> Key {
+    Key::new("a node key").unwrap()
+}
+
+/// Connects to a keeper as one of the cluster, and says `first`.
+pub fn call(at: &str, first: &[u8]) -> anyhow::Result<TcpStream> {
+    let mut stream = TcpStream::connect(at)?;
+    stream.set_nodelay(true)?;
+    key().call(&mut stream, first)?;
+    Ok(stream)
+}
+
 /// One server's keeper.
 pub struct Server {
     pub name: String,
     pub at: String,
     pub dir: PathBuf,
     pub options: Vec<String>,
+    /// Whether it is told where the cluster's node key is.
+    pub with_key: bool,
     pub child: Option<Child>,
 }
 
@@ -44,11 +60,14 @@ impl Server {
     pub fn new(root: &Path, name: &str, port: u16, options: &[&str]) -> Self {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
+        let configuration = "[common]\nnode_key = \"a node key\"\n";
+        std::fs::write(dir.join("worker.toml"), configuration).unwrap();
         Self {
             name: name.into(),
             at: format!("127.0.0.1:{port}"),
             dir,
             options: options.iter().map(|it| (*it).to_owned()).collect(),
+            with_key: true,
             child: None,
         }
     }
@@ -75,10 +94,16 @@ impl Server {
                 Ok(())
             });
         }
+        if self.with_key {
+            command
+                .arg("serve")
+                .arg("--node-key-in")
+                .arg(self.dir.join("worker.toml"));
+        } else {
+            command.arg("serve");
+        }
         let child = command
-            .args([
-                "serve", "--name", &self.name, "--listen", &self.at, "--data",
-            ])
+            .args(["--name", &self.name, "--listen", &self.at, "--data"])
             .arg(self.dir.join("data"))
             .arg("--socket")
             .arg(self.socket())

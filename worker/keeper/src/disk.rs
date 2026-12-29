@@ -242,6 +242,11 @@ impl File for Real {
                     into.fill(0);
                     break;
                 }
+                // Past the page cache, only the end of a file is no whole block.
+                Ok(read) if self.direct && !read.is_multiple_of(BLOCK) => {
+                    into[read..].fill(0);
+                    break;
+                }
                 Ok(read) => {
                     into = &mut into[read..];
                     at += read as u64;

@@ -5,7 +5,7 @@
 #   proof/install.sh cluster.toml       the file the cluster was set up from: names, addresses, and how ssh reaches each server
 #
 # Builds here (x86-64 Linux with Rust and clang, as virtax itself). What was there before stays in ~/virtax-before.tgz on each
-# server. Port 7410 has to be open between the workers, and nowhere else: keepers trust whoever reaches them there.
+# server. Port 7410 has to be open between the workers: keepers ask whoever comes there for proof of the cluster's node key.
 set -Eeuo pipefail; trap 'echo "install.sh stopped at line $LINENO" >&2' ERR
 cluster=$(realpath "${1:?which cluster? proof/install.sh cluster.toml}"); cd "$(dirname "$0")/.."
 programs=(virtax-control virtax-worker virtax-vmm virtax-keeper virtax-ingress vx)
@@ -36,7 +36,7 @@ there() { # there NAME AT: on a server, in the directory with the programs. Only
   for program in control worker ingress; do sudo sh -c "f=/etc/virtax/$program.toml; [ ! -f \$f ] || sed -i -e '/^elect_after/d' -e '/^\[common\]/a elect_after = 0.1' \$f"; done
   if [ "$1" != - ]; then
     sudo install -m 755 virtax-keeper /usr/local/bin/; sudo install -m 644 virtax-keeper.service /etc/systemd/system/
-    echo "KEEPER_ARGS=--name $1 --listen $2:7410" | sudo tee /etc/virtax/keeper.env > /dev/null
+    echo "KEEPER_ARGS=--name $1 --listen $2:7410 --node-key-in /etc/virtax/worker.toml" | sudo tee /etc/virtax/keeper.env > /dev/null
     sudo systemctl daemon-reload; sudo systemctl enable -q virtax-keeper; sudo systemctl restart virtax-keeper; units+=(virtax-keeper)
   fi
   sudo systemctl start "${units[@]}"; sync; echo "$(hostname): $(for program in "${units[@]}"; do echo "$program $(systemctl is-active "$program")"; done | paste -sd, | sed 's/,/, /g')"

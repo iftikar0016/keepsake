@@ -367,6 +367,9 @@ message Kept {
   // Where the machine goes on from. None: it runs here already.
   optional GoesOn goes_on = 6;
   optional Pace pace = 7;
+  // The cluster's node key, which the keepers ask for and prove to have
+  // too. None: the keepers were started without it.
+  optional string node_key = 8;
 }
 
 message Keeper {

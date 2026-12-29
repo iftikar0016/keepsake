@@ -1,9 +1,9 @@
 //! The keeper of one server: who may speak to it, and how it takes a machine over for this server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use crate::machine::{
     Claimed, FOR_GOOD, For, From, Intake, Machine, NotOpened, NotPromised, Times, lock, now, read,
     send_since,
 };
+use crate::proof::{Key, Unproven};
 use crate::rules;
 use crate::store::{About, Shape, Store, word};
 use crate::wire::{
@@ -35,6 +36,10 @@ const PASS_ON: Duration = Duration::from_millis(500);
 /// A monitor that says nothing for so long is gone, or opens again.
 const MUTE: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(10);
+/// So many connections may be without proof at once. One more, and the oldest of them is closed.
+const UNPROVEN: usize = 256;
+/// So many different callers that are none of the cluster are told of.
+const TOLD: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -46,6 +51,8 @@ pub struct Options {
     pub times: Times,
     /// The size of each half of a machine's journal.
     pub half: u64,
+    /// The cluster's node key, which whoever connects has to have.
+    pub key: Key,
 }
 
 pub struct Keeper {
@@ -56,6 +63,10 @@ pub struct Keeper {
     watchers: Mutex<Vec<UnixStream>>,
     /// How many connections there are on which a worker waits to be told of claims.
     watching: AtomicUsize,
+    /// The connections that gave no proof yet, oldest first, and the number of the next one.
+    unproven: Mutex<(u64, VecDeque<(u64, TcpStream)>)>,
+    /// Who was said not to be of the cluster, and why: once each, since they try again all the time.
+    told: Mutex<HashSet<(IpAddr, Unproven)>>,
 }
 
 /// Reads back everything, then listens. Returns only when something fails that all machines need.
@@ -68,6 +79,8 @@ pub fn serve(options: Options) -> Result<()> {
         ending: Mutex::default(),
         watchers: Mutex::default(),
         watching: AtomicUsize::new(0),
+        unproven: Mutex::default(),
+        told: Mutex::default(),
         options,
     });
     keeper.read_back()?;
@@ -88,6 +101,13 @@ pub fn serve(options: Options) -> Result<()> {
         options.listen,
         options.socket.display()
     );
+
+    if options.key.is_none() {
+        crate::say!(
+            "no node key was given: whoever reaches {} is believed",
+            options.listen
+        );
+    }
 
     let of = keeper.clone();
     std::thread::spawn(move || of.watch_silence());
@@ -111,17 +131,24 @@ pub fn serve(options: Options) -> Result<()> {
             std::thread::sleep(TICK);
             continue;
         };
+        let Ok(number) = keeper.comes_in(&stream) else {
+            continue;
+        };
         let of = keeper.clone();
-        std::thread::spawn(move || {
+        let hears = std::thread::Builder::new().spawn(move || {
             let from = stream
                 .peer_addr()
                 .map_or_else(|_| "?".into(), |at| at.to_string());
-            if let Err(error) = of.hear(stream)
+            if let Err(error) = of.hear(stream, number)
                 && !ended(&error)
             {
                 crate::say!("from {from}: {error:#}");
             }
         });
+        if hears.is_err() {
+            keeper.came_in(number);
+            std::thread::sleep(TICK);
+        }
     }
     Ok(())
 }
@@ -137,12 +164,14 @@ fn ended(error: &anyhow::Error) -> bool {
     })
 }
 
-fn connect(at: &str, wait: Duration) -> Result<TcpStream> {
+/// Connects to another keeper and says `first`. The keeper there proved that it is one.
+fn connect(key: &Key, at: &str, wait: Duration, first: &[u8]) -> Result<TcpStream> {
     let address = at.to_socket_addrs()?.next().context("no address")?;
-    let stream = TcpStream::connect_timeout(&address, CONNECT)?;
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(wait))?;
     stream.set_write_timeout(Some(wait))?;
+    key.call(&mut stream, first)?;
     Ok(stream)
 }
 
@@ -268,10 +297,56 @@ impl Keeper {
 
     // What comes over the network.
 
-    fn hear(&self, mut stream: TcpStream) -> Result<()> {
+    /// Notes a connection that is to prove itself. Nobody keeps others out by opening many of them: the oldest makes room, and
+    /// whoever has the key needs no time.
+    fn comes_in(&self, stream: &TcpStream) -> Result<u64> {
+        let stream = stream.try_clone()?;
+        let mut held = lock(&self.unproven);
+        let (next, all) = &mut *held;
+        *next += 1;
+        all.push_back((*next, stream));
+        if all.len() > UNPROVEN
+            && let Some((_, oldest)) = all.pop_front()
+        {
+            let _ = oldest.shutdown(Shutdown::Both);
+        }
+        Ok(*next)
+    }
+
+    /// It proved itself, or is over.
+    fn came_in(&self, number: u64) {
+        lock(&self.unproven).1.retain(|(of, _)| *of != number);
+    }
+
+    /// Says once why a connection from or to `at` is none between two of the cluster. Whether that is what is wrong.
+    fn tells_of(&self, at: Option<IpAddr>, error: &anyhow::Error) -> bool {
+        let Some(why) = error.downcast_ref::<Unproven>() else {
+            return false;
+        };
+        let mut told = lock(&self.told);
+        if let Some(at) = at
+            && told.len() < TOLD
+            && told.insert((at, *why))
+        {
+            crate::say!("{at}: {why}. This is said once");
+        }
+        true
+    }
+
+    fn hear(&self, mut stream: TcpStream, number: u64) -> Result<()> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let proven = self.options.key.ask(&mut stream);
+        self.came_in(number);
+        if let Err(error) = proven {
+            let from = stream.peer_addr().ok().map(|at| at.ip());
+            return if self.tells_of(from, &error) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         let (head, blocks) = read(&mut stream, STRANGER, || ())?;
         let first = body(&head, &blocks)?;
         match head.kind {
@@ -310,6 +385,7 @@ impl Keeper {
         }
         // What was kept under the token here is not over. No word of refusal: which of two tokens is the newer one is not known here, and who is refused ends.
         ensure!(about.token == open.token, "{}: another token", open.machine);
+        let machine = self.again(machine)?;
         let (number, opened) = match machine.open(open, &stream) {
             Ok(opened) => opened,
             Err(NotOpened::Refused(refused)) => {
@@ -323,7 +399,13 @@ impl Keeper {
                 stream.write_all(&says(Kind::Refused, 0, &refused))?;
                 return Ok(());
             }
-            Err(NotOpened::Later(error)) => return Err(error),
+            Err(NotOpened::Later(error)) => {
+                let why = format!("{error:#}");
+                if machine.is_news(&why) {
+                    crate::say!("{}: its monitor is not heard: {why}", open.machine);
+                }
+                return Ok(());
+            }
         };
         crate::say!(
             "{}: hears term {} on {}, newest save here {:?}",
@@ -346,6 +428,31 @@ impl Keeper {
             );
         }
         Ok(())
+    }
+
+    /// The machine, or if it was given up since its files failed, what can be read back of it: its promise. It says that the
+    /// rest is lost until its monitor sent a full copy, into new files.
+    fn again(&self, machine: Arc<Machine>) -> Result<Arc<Machine>> {
+        if !machine.is_given_up() {
+            return Ok(machine);
+        }
+        let _one = lock(&self.ending);
+        let name = &machine.name;
+        let there = self.machine(name).context("it is gone")?;
+        if !Arc::ptr_eq(&there, &machine) || !machine.may_be_read_again() {
+            return Ok(there);
+        }
+        let place = Arc::new(Dir::new(self.dir(name)?)?);
+        let store = match Store::read_lost(place.clone()) {
+            Ok(store) => store,
+            Err(error) => {
+                crate::say!("{name}: its files still fail: {error:#}");
+                return Ok(there);
+            }
+        };
+        let machine = Machine::new(name, place, store, self.options.half);
+        lock(&self.machines).insert(name.clone(), machine.clone());
+        Ok(machine)
     }
 
     fn take_in(
@@ -510,13 +617,14 @@ impl Keeper {
                             at,
                         };
                         let machine = machine.clone();
-                        scope.spawn(move || {
-                            if matches!(
-                                question(&keeper, &ask),
-                                Ok((Reply::Said(Answer::Dropped), _))
-                            ) {
-                                machine.told(ask, &keeper);
+                        scope.spawn(move || match question(&self.options.key, &keeper, &ask) {
+                            Ok((Reply::Said(Answer::Dropped), _)) => machine.told(ask, &keeper),
+                            Err(error) => {
+                                let at = keeper.to_socket_addrs().ok();
+                                let at = at.and_then(|mut at| at.next());
+                                self.tells_of(at.map(|at| at.ip()), &error);
                             }
+                            Ok(_) => {}
                         });
                     }
                 }
@@ -655,6 +763,11 @@ impl Keeper {
                             }
                         }
                         self.tell_forgotten(Some(&machine));
+                        let there = self.machine(&machine).map(|there| there.known.now());
+                        // Under a token without a term nothing ever ran.
+                        if there.is_some_and(|there| there.token != begin.token && there.term > 0) {
+                            self.two_forgot(&machine)?;
+                        }
                         self.begin(&machine, &begin.token, &begin.keepers, false)?
                     }
                     None => self
@@ -776,7 +889,10 @@ impl Keeper {
                     return;
                 }
                 Err(error) => {
-                    crate::say!("{}: {was} is silent, not claimed: {error:#}", machine.name)
+                    let why = format!("{error:#}");
+                    if machine.is_news(&why) {
+                        crate::say!("{}: {was} is silent, not claimed: {why}", machine.name);
+                    }
                 }
             }
             if machine.is_given_up() {
@@ -875,7 +991,7 @@ impl Keeper {
         let token = machine.known.now().token;
         let (tell, answers) = channel();
         for (place, other) in others.iter().enumerate() {
-            let (tell, at) = (tell.clone(), other.at.clone());
+            let (tell, at, key) = (tell.clone(), other.at.clone(), self.options.key.clone());
             let ask = Ask::Promise {
                 machine: machine.name.clone(),
                 token: token.clone(),
@@ -885,7 +1001,7 @@ impl Keeper {
                 silent,
             };
             std::thread::spawn(move || {
-                let _ = tell.send((place, question(&at, &ask).map(|(reply, _)| reply)));
+                let _ = tell.send((place, question(&key, &at, &ask).map(|(reply, _)| reply)));
             });
         }
         drop(tell);
@@ -927,6 +1043,7 @@ impl Keeper {
             }
         }
         if promised.len() < needed {
+            whys.sort_unstable();
             let error = anyhow!("too few keepers promised term {term}: {}", whys.join("; "));
             return Err(if above > 0 {
                 NotClaimed::Higher(above, error)
@@ -1041,13 +1158,13 @@ impl Keeper {
 
     /// Gets what this keeper lacks from the one that has the newest save.
     fn fetch(&self, machine: &Machine, term: u64, token: &str, from: &Name) -> Result<()> {
-        let mut stream = connect(&from.at, Duration::from_secs(10))?;
         let ask = Ask::Fetch {
             machine: machine.name.clone(),
             token: token.to_owned(),
             after: machine.newest(),
         };
-        stream.write_all(&says(Kind::Ask, 0, &ask))?;
+        let ask = says(Kind::Ask, 0, &ask);
+        let mut stream = connect(&self.options.key, &from.at, Duration::from_secs(10), &ask)?;
         // Both keepers were told what the machine is made of by its monitor; the one that has the newest save knows best,
         // but a machine does not change while it is protected.
         let mut intake = Intake::new(machine, From::Claim, term, Self::shape(machine)?);
@@ -1085,7 +1202,6 @@ impl Keeper {
             .since(newest)
             .context("it is too far behind for the saves at hand")?;
         let about = machine.known.now();
-        let mut stream = connect(&to.at, PASS_ON)?;
         let open = Open {
             machine: machine.name.clone(),
             token: about.token,
@@ -1095,7 +1211,8 @@ impl Keeper {
             memory: about.said.memory,
             disks: about.said.disks,
         };
-        stream.write_all(&says(Kind::Open, 0, &open))?;
+        let open = says(Kind::Open, 0, &open);
+        let mut stream = connect(&self.options.key, &to.at, PASS_ON, &open)?;
         let (head, blocks) = read(&mut stream, STRANGER, || ())?;
         ensure!(
             head.kind == Kind::Opened,
@@ -1149,9 +1266,8 @@ enum Reply {
 }
 
 /// Asks another keeper something that it answers with one frame.
-fn question(at: &str, ask: &Ask) -> Result<(Reply, TcpStream)> {
-    let mut stream = connect(at, ANSWER)?;
-    stream.write_all(&says(Kind::Ask, 0, ask))?;
+fn question(key: &Key, at: &str, ask: &Ask) -> Result<(Reply, TcpStream)> {
+    let mut stream = connect(key, at, ANSWER, &says(Kind::Ask, 0, ask))?;
     let (head, blocks) = read(&mut stream, STRANGER, || ())?;
     let body = body(&head, &blocks)?;
     let reply = match head.kind {

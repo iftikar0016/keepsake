@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
 
-use common::{Dice, Image, Server, free_port, receive, send};
+use common::{Dice, Image, Server, call, free_port, receive, send};
 use virtax_keeper::client::Claimed;
 use virtax_keeper::wire::*;
 
@@ -218,10 +218,7 @@ impl Monitor {
         place: usize,
         claimed: &Claimed,
         name: &str,
-    ) -> std::io::Result<()> {
-        let mut stream = TcpStream::connect(&claimed.keepers[place].at)?;
-        stream.set_nodelay(true)?;
-        self.streams.lock().unwrap().push(stream.try_clone()?);
+    ) -> anyhow::Result<()> {
         let open = {
             let now = self.now.lock().unwrap();
             Open {
@@ -234,7 +231,8 @@ impl Monitor {
                 disks: now.image.disks(),
             }
         };
-        send(&mut stream, &says(Kind::Open, 0, &open))?;
+        let mut stream = call(&claimed.keepers[place].at, &says(Kind::Open, 0, &open))?;
+        self.streams.lock().unwrap().push(stream.try_clone()?);
         let (head, body) = receive(&mut stream)?;
         if head.kind == Kind::Refused {
             self.kill();
@@ -447,13 +445,17 @@ impl Cluster {
 
 /// Garbage, and words with a token that is not the machine's.
 fn a_stranger(at: &str, dice: &mut Dice) {
-    let Ok(mut stream) = TcpStream::connect(at) else {
-        return;
-    };
     let ask = |ask| says(Kind::Ask, 0, &ask);
     let (machine, token) = ("m".to_owned(), "guessed".to_owned());
     let bytes = match dice.below(4) {
-        0 => (0..200).flat_map(|_| dice.roll().to_le_bytes()).collect(),
+        0 => {
+            if let Ok(mut stream) = TcpStream::connect(at) {
+                let garbage: Vec<u8> = (0..200).flat_map(|_| dice.roll().to_le_bytes()).collect();
+                let _ = send(&mut stream, &garbage);
+                let _ = receive(&mut stream);
+            }
+            return;
+        }
         1 => ask(Ask::Promise {
             machine,
             token,
@@ -472,8 +474,9 @@ fn a_stranger(at: &str, dice: &mut Dice) {
         }),
         _ => ask(Ask::Drop { machine }),
     };
-    let _ = send(&mut stream, &bytes);
-    let _ = receive(&mut stream);
+    if let Ok(mut stream) = call(at, &bytes) {
+        let _ = receive(&mut stream);
+    }
 }
 
 #[test]
@@ -677,8 +680,7 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
 
 /// Asks a keeper what a monitor or another keeper would.
 fn ask(at: &str, ask: &Ask) -> (Kind, Vec<u8>) {
-    let mut stream = TcpStream::connect(at).unwrap();
-    send(&mut stream, &says(Kind::Ask, 0, ask)).unwrap();
+    let mut stream = call(at, &says(Kind::Ask, 0, ask)).unwrap();
     let (head, body) = receive(&mut stream).unwrap();
     (head.kind, body)
 }
@@ -822,8 +824,8 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         disks: Vec::new(),
     };
     let opens = |server: usize, token: &str, term| {
-        let mut stream = TcpStream::connect(cluster.at(server)).unwrap();
-        send(&mut stream, &says(Kind::Open, 0, &open(token, term))).unwrap();
+        let first = says(Kind::Open, 0, &open(token, term));
+        let mut stream = call(&cluster.at(server), &first).unwrap();
         (receive(&mut stream).unwrap().0.kind, stream)
     };
     assert_eq!(opens(2, "one", at.term).0, Kind::Refused);
@@ -938,6 +940,20 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
     cluster.start(2);
     whole(2, "the one that was away is never a keeper again");
     monitor.kill();
+
+    // It does not begin anew while the two others could go on with what was before.
+    kill(1);
+    kill(2);
+    let begin = Begin {
+        token: "seven".into(),
+        keepers: cluster.keepers(),
+    };
+    let error = cluster.client(0).claim("m", Some(begin), ms(10_000));
+    let error = format!("{:#}", error.unwrap_err());
+    assert!(error.contains("only this keeper has noted"), "{error}");
+    cluster.start(1);
+    cluster.start(2);
+    again("seven").kill();
 }
 
 /// What a keeper lost it does not say it never had, however often it starts and whoever spoke to it since.
@@ -1009,8 +1025,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
             count: 1,
             data: None,
         };
-        let mut stream = TcpStream::connect(cluster.at(1)).unwrap();
-        send(&mut stream, &says(Kind::Open, 0, &open)).unwrap();
+        let mut stream = call(&cluster.at(1), &says(Kind::Open, 0, &open)).unwrap();
         assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
         send(&mut stream, &piece.frame(Kind::Pages)).unwrap();
         let start = Instant::now();
@@ -1055,4 +1070,89 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
     kill(1);
     cluster.start(1);
     assert_eq!(promises(9), None, "it forgot that it does not know");
+}
+
+/// A keeper whose files failed has the machine again once they no longer do, without being started again, and until then
+/// says nothing of it.
+#[test]
+fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let options = ["--half-mb", "1", "--started-ms", "600000"];
+    let mut server = Server::new(root.path(), "a", free_port(), &options);
+    server.start();
+    server.wait();
+    let mut image = Image::new(1024, SECTORS);
+    let mut dice = Dice(3);
+    let open = Open {
+        machine: "m".into(),
+        token: "one".into(),
+        term: 4,
+        on: "b".into(),
+        keepers: vec![Keeper {
+            name: "a".into(),
+            at: server.at.clone(),
+        }],
+        memory: image.memory_runs(),
+        disks: image.disks(),
+    };
+    let opens = || -> anyhow::Result<(TcpStream, Option<At>)> {
+        let mut stream = call(&server.at, &says(Kind::Open, 0, &open))?;
+        let (head, body) = receive(&mut stream)?;
+        assert_eq!(head.kind, Kind::Opened);
+        Ok((stream, said::<Opened>(&body)?.newest))
+    };
+    let number = |save| At { term: 4, save };
+    let copy = |stream: &mut TcpStream, image: &mut Image, save: u64, dice: &mut Dice| {
+        image.pieces(|piece| send(stream, &piece)).unwrap();
+        let frame = image.save(number(save), number(save - 1), 0, 3, 3, dice);
+        send(stream, &frame).unwrap();
+        send(stream, &frame_of_whole(number(save))).unwrap();
+        assert_eq!(receive(stream).unwrap().0.kind, Kind::Have);
+    };
+    let promises = |term| {
+        let promise = Ask::Promise {
+            machine: "m".into(),
+            token: "one".into(),
+            term,
+            to: "c".into(),
+            begin: false,
+            silent: false,
+        };
+        let (kind, body) = ask(&server.at, &promise);
+        (kind, said::<Answer>(&body).ok())
+    };
+    let (mut stream, _) = opens().unwrap();
+    copy(&mut stream, &mut image, 1, &mut dice);
+
+    // A save larger than a half has a file of its own, which cannot be made.
+    let in_the_way = server.dir.join("data/m/journal-large");
+    std::fs::create_dir(&in_the_way).unwrap();
+    let large = image.save(number(2), number(1), 0, 3000, 64, &mut dice);
+    send(&mut stream, &large).unwrap();
+    assert!(receive(&mut stream).is_err());
+    assert!(opens().is_err(), "it is left alone for a while");
+    assert!(matches!(promises(5), (_, Some(Answer::No { .. }))));
+    std::fs::remove_dir(&in_the_way).unwrap();
+
+    let start = Instant::now();
+    let (mut stream, newest) = loop {
+        match opens() {
+            Ok(opened) => break opened,
+            Err(_) => assert!(start.elapsed() < ms(15_000), "it never comes back"),
+        }
+        sleep(ms(50));
+    };
+    assert_eq!(newest, None);
+    let (_, answer) = promises(5);
+    let Some(Answer::No { why }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert!(why.contains("lost"), "{why}");
+    copy(&mut stream, &mut image, 3, &mut dice);
+    drop(stream);
+    assert_eq!(promises(4).0, Kind::Refused, "what it promised holds");
+    server.kill();
+    server.start();
+    server.wait();
+    assert_eq!(server.client().state().unwrap()[0].newest, Some(number(3)));
 }

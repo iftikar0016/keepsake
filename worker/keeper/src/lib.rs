@@ -13,6 +13,7 @@ pub mod client;
 pub mod disk;
 pub mod keeper;
 pub mod machine;
+pub mod proof;
 pub mod rules;
 pub mod store;
 pub mod wire;

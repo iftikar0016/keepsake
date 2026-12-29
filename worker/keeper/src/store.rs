@@ -22,13 +22,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::disk::{File, Place};
+use crate::disk::{Blocks, File, Place};
 use crate::rules::Promise;
 use crate::wire::{At, HEAD, Head, Keeper, Kind, Save, frame, said, says};
 pub use files::{Files, Shape};
 pub use journal::{Frame, Free, Journal, Written};
 
-/// Two files written in turn.
+/// Two files written in turn. Past the page cache, as the journal: what cannot be written is not found there afterwards as if it
+/// was on the disk.
 struct Slots {
     place: Arc<dyn Place>,
     names: [String; 2],
@@ -41,7 +42,7 @@ impl Slots {
     fn open(place: &Arc<dyn Place>, name: &str) -> io::Result<Self> {
         let names = [format!("{name}-0"), format!("{name}-1")];
         Ok(Self {
-            files: [place.open(&names[0], false)?, place.open(&names[1], false)?],
+            files: [place.open(&names[0], true)?, place.open(&names[1], true)?],
             place: place.clone(),
             names,
             next: 0,
@@ -53,17 +54,14 @@ impl Slots {
         let Some(file) = &self.files[slot] else {
             return Ok(None);
         };
-        let mut head = [0; HEAD];
-        file.read_at(0, &mut head)?;
-        let Ok(head) = Head::read(&head) else {
+        let mut all = Blocks::new(file.size()? as usize);
+        file.read_at(0, &mut all)?;
+        let Some(Ok(head)) = all.first_chunk().map(Head::read) else {
             return Ok(None);
         };
-        if head.length > file.size()? {
-            return Ok(None);
-        }
-        let mut body = vec![0; head.length as usize];
-        file.read_at(HEAD as u64, &mut body)?;
-        Ok(head.holds(&body).is_ok().then_some((head, body)))
+        let body = all[HEAD..].get(..head.length as usize);
+        let body = body.filter(|body| head.holds(body).is_ok());
+        Ok(body.map(|body| (head, body.to_vec())))
     }
 
     fn is_empty(&self, slot: usize) -> io::Result<bool> {
@@ -76,11 +74,12 @@ impl Slots {
     fn write(&mut self, frame: &[u8]) -> io::Result<()> {
         let file = match &self.files[self.next] {
             Some(file) => file.clone(),
-            None => self.place.create(&self.names[self.next], 0, false)?,
+            None => self.place.create(&self.names[self.next], 0, true)?,
         };
         self.files[self.next] = Some(file.clone());
-        file.write_at(0, frame)?;
-        file.sync()
+        let mut blocks = Blocks::new(frame.len());
+        blocks[..frame.len()].copy_from_slice(frame);
+        file.write_through(0, &blocks)
     }
 
     fn turn(&mut self) {
@@ -129,7 +128,41 @@ pub struct Past {
     pub left: Vec<String>,
 }
 
+/// How many of them are remembered.
+const PASTS: usize = 16;
+
+impl Past {
+    /// Notes one more, and lets old ones go. Two keepers noted every token that was ever in use, so that nothing goes on
+    /// under one that this keeper no longer knows. What is still needed is what a keeper that is away has to be told before it
+    /// can join again: that the token it has is over. That is the oldest one it was not told of, since it got none after it.
+    fn note(all: &mut Vec<Self>, one: Self) {
+        all.push(one);
+        while all.len() > PASTS {
+            let told_before = |at: usize| {
+                let left = &all[at].left;
+                left.iter()
+                    .all(|to| all[..at].iter().any(|before| before.left.contains(to)))
+            };
+            let Some(at) = (0..all.len()).find(|at| told_before(*at)) else {
+                break;
+            };
+            all.remove(at);
+        }
+    }
+}
+
 impl About {
+    /// The machine begins to be kept again, under another token.
+    pub fn begin_again(&mut self, token: &str, keepers: &[Keeper]) {
+        let token = std::mem::replace(&mut self.token, token.to_owned());
+        let left = std::mem::take(&mut self.left);
+        Past::note(&mut self.past, Past { token, left });
+        self.keepers = keepers.to_vec();
+        (self.term, self.to) = (0, String::new());
+        self.ended = false;
+        self.forgotten = None;
+    }
+
     #[must_use]
     pub fn promise(&self) -> Promise {
         Promise {
@@ -398,6 +431,15 @@ impl Store {
         Ok(Some(store))
     }
 
+    /// Reads a machine back whose files failed. What is in them does not count until there is a whole copy: that is written down
+    /// first, so a disk that takes nothing is found out here.
+    pub fn read_lost(place: Arc<dyn Place>) -> anyhow::Result<Self> {
+        let known = Known::read(Slots::open(&place, "about")?)?;
+        let known = known.ok_or_else(|| anyhow::anyhow!("nothing is known of it"))?;
+        known.change(|about| about.lost = true)?;
+        Self::read(place)?.ok_or_else(|| anyhow::anyhow!("it cannot be read back"))
+    }
+
     fn read_back(&mut self, about: &About, laid: At) -> anyhow::Result<()> {
         let mut files = Files::open(&*self.back.place, about.turn, about.shape.clone())?;
         let mut state = None;
@@ -448,4 +490,32 @@ impl Store {
 #[must_use]
 pub fn word(kind: Kind, number: u64) -> Vec<u8> {
     frame(kind, number, &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Past;
+
+    #[test]
+    fn what_a_keeper_that_is_away_has_to_be_told_is_never_let_go() {
+        let mut all = Vec::new();
+        for number in 0..1000 {
+            let left = match number {
+                0..10 => vec![],
+                10..50 => vec!["b".to_owned()],
+                50..60 => vec!["b".to_owned(), "c".to_owned()],
+                _ => vec!["c".to_owned()],
+            };
+            let token = number.to_string();
+            Past::note(&mut all, Past { token, left });
+            assert!(all.len() <= 16);
+        }
+        let first = |of: &str| {
+            let mut left = all
+                .iter()
+                .filter(|past| past.left.iter().any(|to| to == of));
+            left.next().map(|past| past.token.as_str())
+        };
+        assert_eq!((first("b"), first("c")), (Some("10"), Some("50")));
+    }
 }

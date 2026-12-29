@@ -352,6 +352,7 @@ impl Try {
                 from: claimed.dir.display().to_string(),
             }),
             pace: None,
+            node_key: None,
         }
     }
 
