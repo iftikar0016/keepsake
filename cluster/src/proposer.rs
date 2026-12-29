@@ -443,8 +443,17 @@ impl Proposer {
     /// nothing from the new one goes on waiting for the other end, the
     /// leader unheard for [`crate::heard::LEADER_LOST_AFTER`].
     async fn gone(&self, node: u64, term: Option<u64>) {
+        let Some(raft) = self.raft.as_ref() else {
+            return;
+        };
+        let mut metrics = raft.metrics();
         while self.leader() == Some(node) && self.term() <= term {
-            tokio::time::sleep(crate::heard::LEADER_LOST_AFTER / 8).await;
+            // This node's raft says at once that it follows another one; only a leader's silence has to be looked for.
+            let look = tokio::time::sleep(crate::heard::LEADER_LOST_AFTER / 8);
+            tokio::select! {
+                Ok(()) = metrics.changed() => {}
+                () = look => {}
+            }
         }
     }
 

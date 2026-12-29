@@ -24,12 +24,16 @@ fn at(d: u8) -> Ipv4Addr {
 
 /// Three control nodes known at `first` and the two addresses after it.
 fn common(first: u8) -> Common {
+    common_where(first, "")
+}
+
+fn common_where(first: u8, more: &str) -> Common {
     let controls = (0..3)
         .map(|n| format!("{{ name = \"ctl-{n}\", at = \"{}\" }}", at(first + n)))
         .collect::<Vec<_>>()
         .join(", ");
     toml::from_str(&format!(
-        "controls = [{controls}]\nkek = \"kek\"\nnode_key = \"node key\""
+        "controls = [{controls}]\nkek = \"kek\"\nnode_key = \"node key\"\n{more}"
     ))
     .expect("the configuration reads")
 }
@@ -808,4 +812,114 @@ async fn a_report_caught_across_a_restart_of_the_one_control_node_is_proposed_ag
     worker_stop.cancel();
     worker.stop().await;
     control.stop().await;
+}
+
+/// The leader takes a change and is gone before it answers, its connection
+/// left open, as a server without power leaves it. The change is given up as
+/// soon as its asker hears of another leader, and can be asked again there:
+/// a machine whose server led the cluster goes on elsewhere without a wait
+/// for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_a_lost_leader_never_answers_is_given_up_the_moment_another_leads() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let common = common_where(100, "elect_after = 0.1");
+    let stop = CancellationToken::new();
+    let (mut controls, mut holds, mut replicas) = (Vec::new(), Vec::new(), Vec::new());
+    for (n, control) in common.controls.iter().enumerate() {
+        let address: IpAddr = control.at.as_str().parse().expect("an IP address");
+        let cluster = Arc::new(
+            Cluster::start(
+                Node::Control(control.clone()),
+                common.clone(),
+                &keep.path().join(control.name.as_str()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("control node {n} does not start: {error}")),
+        );
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let replica = CancellationToken::new();
+        tokio::spawn(virtax_program::serve_tcp(
+            Server::builder().add_service(cluster.replica()),
+            SocketAddr::new(address, ports::REPLICA),
+            replica.clone(),
+        ));
+        tokio::spawn(virtax_program::serve_tcp(
+            Server::builder().add_service(Holding {
+                inner: cluster.nodes(),
+                hold: Arc::clone(&hold),
+            }),
+            SocketAddr::new(address, ports::NODES),
+            stop.clone(),
+        ));
+        controls.push(cluster);
+        holds.push(hold);
+        replicas.push(replica);
+    }
+    let leader = leading(&controls.iter().collect::<Vec<_>>()).await;
+    let worker = learner(&common, at(104), keep.path(), &stop).await;
+    tokio::time::timeout(PATIENCE, async {
+        while leader.learns(&worker_at(at(104))).await.is_err() || worker.leader().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the learner learns from the leader");
+    let led = controls
+        .iter()
+        .position(|cluster| Arc::ptr_eq(cluster, &leader))
+        .expect("the leader is one of them");
+
+    holds[led].store(true, std::sync::atomic::Ordering::SeqCst);
+    let proposing = {
+        let worker = Arc::clone(&worker);
+        tokio::spawn(async move {
+            let answered = worker.proposer().propose(network("net-lost")).await;
+            (Instant::now(), answered)
+        })
+    };
+    tokio::time::timeout(PATIENCE, async {
+        while holds[led].load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the change reaches the leader, which never answers it");
+    replicas[led].cancel();
+    leader.stop().await;
+    let old = &common.controls[led].name;
+    let known = tokio::time::timeout(PATIENCE, async {
+        while worker.leader().is_none_or(|now| now.name == *old) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Instant::now()
+    })
+    .await
+    .expect("the learner hears of another leader");
+
+    let (given_up, answered) = tokio::time::timeout(PATIENCE, proposing)
+        .await
+        .expect("the change is answered")
+        .expect("the proposing ends");
+    assert!(
+        matches!(answered, Err(virtax_cluster::NotProposed::Unknown(_))),
+        "it may have been made: {answered:?}"
+    );
+    let late = given_up.saturating_duration_since(known);
+    assert!(
+        late < Duration::from_millis(50),
+        "given up {late:?} after another leader was known"
+    );
+    tokio::time::timeout(PATIENCE, worker.proposer().propose(network("net-again")))
+        .await
+        .expect("the new leader answers")
+        .expect("the new leader takes a change");
+
+    stop.cancel();
+    for (n, control) in controls.iter().enumerate() {
+        replicas[n].cancel();
+        if n != led {
+            control.stop().await;
+        }
+    }
+    worker.stop().await;
 }
