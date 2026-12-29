@@ -1,0 +1,225 @@
+//! One machine on a real directory, whose disk fails when it is told to.
+
+#![allow(clippy::unwrap_used)]
+
+use std::io;
+use std::net::TcpListener;
+use std::path::Path;
+
+use super::*;
+use crate::disk::{Dir, File};
+use crate::store::About;
+use crate::wire::{PAGE, PageHead, Run, SaveHead, frame, save};
+
+/// Once it is told to, writes to the memory of the first copy take a while, and fail.
+struct Failing(Dir, Arc<AtomicBool>);
+struct FailingFile(Arc<dyn File>, Arc<AtomicBool>);
+
+impl Failing {
+    fn file(&self, name: &str, file: Arc<dyn File>) -> Arc<dyn File> {
+        if name == "memory.1" {
+            Arc::new(FailingFile(file, self.1.clone()))
+        } else {
+            file
+        }
+    }
+}
+
+impl Place for Failing {
+    fn open(&self, name: &str, through: bool) -> io::Result<Option<Arc<dyn File>>> {
+        let file = self.0.open(name, through)?;
+        Ok(file.map(|file| self.file(name, file)))
+    }
+    fn create(&self, name: &str, size: u64, through: bool) -> io::Result<Arc<dyn File>> {
+        Ok(self.file(name, self.0.create(name, size, through)?))
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+    fn names(&self) -> io::Result<Vec<String>> {
+        self.0.names()
+    }
+    fn hand_out(
+        &self,
+        to: &str,
+        links: &[(String, String)],
+        files: &[(String, Vec<u8>)],
+    ) -> io::Result<PathBuf> {
+        self.0.hand_out(to, links, files)
+    }
+}
+
+impl File for FailingFile {
+    fn read_at(&self, at: u64, into: &mut [u8]) -> io::Result<()> {
+        self.0.read_at(at, into)
+    }
+    fn write_at(&self, at: u64, data: &[u8]) -> io::Result<()> {
+        if self.1.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(500));
+            return Err(io::Error::other("the disk is broken"));
+        }
+        self.0.write_at(at, data)
+    }
+    fn write_through(&self, at: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write_through(at, data)
+    }
+    fn wipe(&self) -> io::Result<()> {
+        self.0.wipe()
+    }
+    fn ahead(&self, at: u64, length: u64) -> io::Result<()> {
+        self.0.ahead(at, length)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync()
+    }
+    fn size(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+}
+
+fn shape() -> Shape {
+    Shape {
+        memory: vec![Run {
+            at: 0,
+            size: 4 * PAGE as u64,
+        }],
+        disks: Vec::new(),
+    }
+}
+
+fn a_machine(dir: &Path, fails: &Arc<AtomicBool>) -> Arc<Machine> {
+    let place = Arc::new(Failing(Dir::new(dir.to_owned()).unwrap(), fails.clone()));
+    let store = Store::read(place.clone()).unwrap().unwrap_or_else(|| {
+        let about = serde_json::json!({
+            "machine": "m", "token": "t", "keepers": [], "term": 1, "to": "a", "ended": false,
+            "said": Shape::default(), "shape": Shape::default(), "turn": 0, "laid": null,
+        });
+        let about: About = serde_json::from_value(about).unwrap();
+        Store::begin(place.clone(), about).unwrap()
+    });
+    Machine::new("m", place, store, 1 << 20)
+}
+
+/// A connection of the monitor of term 1.
+fn open(machine: &Machine) -> From {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let open = Open {
+        machine: "m".into(),
+        token: "t".into(),
+        term: 1,
+        on: "a".into(),
+        keepers: Vec::new(),
+        memory: shape().memory,
+        disks: Vec::new(),
+    };
+    From::Monitor(machine.open(&open, &stream).ok().unwrap().0)
+}
+
+fn at(save: u64) -> At {
+    At {
+        term: u64::from(save > 0),
+        save,
+    }
+}
+
+fn a_save(number: u64) -> Vec<u8> {
+    let head = SaveHead {
+        term: 1,
+        after: at(number - 1),
+        ..SaveHead::default()
+    };
+    let page = [PageHead { page: 0, chunks: 1 }];
+    save(number, &head, b"state", &[&page], &[&[7; 64]], &[], &[])
+}
+
+fn take(intake: &mut Intake<'_>, bytes: &[u8]) -> Result<Option<Kind>> {
+    let (head, blocks) = read(&mut &*bytes, crate::wire::MOST, || ())?;
+    intake.take(&head, blocks)
+}
+
+/// A full copy as of this save.
+fn copy(intake: &mut Intake<'_>, number: u64) -> Result<Option<Kind>> {
+    let piece = Piece {
+        disk: 0,
+        first: 0,
+        count: 4,
+        data: Some(&[5; 4 * PAGE]),
+    };
+    take(intake, &piece.frame(Kind::Pages))?;
+    take(intake, &a_save(number))?;
+    take(intake, &frame(Kind::Whole, number, &[]))
+}
+
+/// The thread that finds out must not wait for the machine while whoever holds it waits for that thread.
+#[test]
+fn a_disk_that_fails_while_a_copy_gets_whole_holds_nobody_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let fails = Arc::<AtomicBool>::default();
+    let machine = a_machine(dir.path(), &fails);
+    let mut intake = Intake::new(&machine, open(&machine), 1, shape());
+    copy(&mut intake, 1).unwrap();
+    fails.store(true, Ordering::Release);
+    take(&mut intake, &a_save(2)).unwrap();
+    drop(intake);
+
+    let (tell, told) = channel();
+    let of = machine.clone();
+    std::thread::spawn(move || {
+        let mut intake = Intake::new(&of, open(&of), 1, shape());
+        let _ = tell.send(copy(&mut intake, 3).is_err());
+    });
+    let failed = told.recv_timeout(Duration::from_secs(10));
+    assert_eq!(failed, Ok(true), "it waits forever");
+    let start = Instant::now();
+    while !machine.is_given_up() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What a claim fetches may be of the very save that this keeper's damaged files were laid up to.
+#[test]
+fn a_copy_of_the_same_save_takes_the_place_of_damaged_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let never = Arc::default();
+    let machine = a_machine(dir.path(), &never);
+    let mut intake = Intake::new(&machine, open(&machine), 1, shape());
+    copy(&mut intake, 1).unwrap();
+    drop(intake);
+    drop(machine);
+    let state = dir.path().join("state-0");
+    let mut bytes = std::fs::read(&state).unwrap();
+    bytes[40] ^= 1;
+    std::fs::write(&state, bytes).unwrap();
+
+    let machine = a_machine(dir.path(), &never);
+    assert!(machine.is_damaged());
+    machine.promise(2, "b", For::Itself).ok().unwrap();
+    let mut intake = Intake::new(&machine, From::Claim, 2, shape());
+    copy(&mut intake, 1).unwrap();
+    machine.hand_out(2).unwrap();
+    drop(intake);
+    drop(machine);
+    assert!(!a_machine(dir.path(), &never).is_damaged());
+}
+
+/// A copy whose connection was replaced before it was whole leaves nothing on the disk.
+#[test]
+fn a_copy_that_is_whole_too_late_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = a_machine(dir.path(), &Arc::default());
+    let mut intake = Intake::new(&machine, open(&machine), 1, shape());
+    let piece = Piece {
+        disk: 0,
+        first: 0,
+        count: 1,
+        data: None,
+    };
+    take(&mut intake, &piece.frame(Kind::Pages)).unwrap();
+    take(&mut intake, &a_save(1)).unwrap();
+    open(&machine);
+    assert!(take(&mut intake, &frame(Kind::Whole, 1, &[])).is_err());
+    drop(intake);
+    assert!(!dir.path().join("memory.1").exists());
+}

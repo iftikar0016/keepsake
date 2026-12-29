@@ -1,5 +1,8 @@
 //! One machine as its keeper has it while it runs: who may speak for it, its newest save, and since when it is silent.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -319,11 +322,10 @@ impl Machine {
         let of = Arc::downgrade(&machine);
         let free = back.free.clone();
         let settler = std::thread::spawn(move || {
-            for settling in settling {
-                if let Err(error) = settling.run() {
-                    give_up(&of, &free, &error.into());
-                    return;
-                }
+            // What still waits is let go before anything else: whoever waits for that may hold the machine.
+            let failed = settling.into_iter().find_map(|it| it.run().err());
+            if let Some(error) = failed {
+                give_up(&of, &free, &error.into());
             }
         });
         let of = Arc::downgrade(&machine);
@@ -339,11 +341,9 @@ impl Machine {
                 }
                 Ok(())
             };
-            for order in work {
-                if let Err(error) = follow(order) {
-                    give_up(&of, &free, &error);
-                    break;
-                }
+            let failed = work.into_iter().find_map(|order| follow(order).err());
+            if let Some(error) = failed {
+                give_up(&of, &free, &error);
             }
             drop(follow);
             let _ = settler.join();
@@ -410,7 +410,10 @@ impl Machine {
         }
         let about = self.known.now();
         let opens = rules::may_open(&about.promise(), open.term, &open.on);
-        let over = about.forgotten.is_some_and(|at| at.save == u64::MAX);
+        // A claim that found it over speaks for its term: in a later one it was asked again, and goes on.
+        let over = about
+            .forgotten
+            .is_some_and(|at| at.save == u64::MAX && at.term >= open.term);
         if opens == Opens::Refused || over {
             return Err(NotOpened::Refused(Refused {
                 why: if over {
@@ -650,7 +653,13 @@ impl Machine {
     /// The journal is made while the first full copy comes in, not when the first save waits for it.
     fn make_journal(&self) -> Result<()> {
         let _one = lock(&self.making);
-        if lock(&self.held).journal.is_none() {
+        let mut held = lock(&self.held);
+        if held.journal.is_none() {
+            if held.damaged.is_some() && !self.known.now().lost {
+                // The damage may have been in the journal alone, and a new one shows nothing of it.
+                self.change(&mut held, |about| about.lost = true)?;
+            }
+            drop(held);
             let token = self.known.now().token;
             let journal = Journal::new(self.place.clone(), &token, self.half, self.free.clone())
                 .context("the journal cannot be made")?;
@@ -659,12 +668,8 @@ impl Machine {
         Ok(())
     }
 
-    /// A full copy is all there: it takes the place of what was here before.
-    fn replace(&self, from: From, term: u64, files: Files) -> Result<()> {
-        files.sync()?;
-        let at = files.at;
-        let mut held = lock(&self.held);
-        self.may_write(&held, from)?;
+    fn may_replace(&self, held: &Held, from: From, term: u64, at: At) -> Result<()> {
+        self.may_write(held, from)?;
         let about = self.known.now();
         // Where what was here is lost, a claim goes on from what both other keepers have. If a save is not among that, only
         // this keeper had it, so it was never confirmed.
@@ -676,6 +681,21 @@ impl Machine {
             rules::may_replace(&about.promise(), term, newest, at),
             "a copy of save {at:?} would lead back from {newest:?}"
         );
+        Ok(())
+    }
+
+    /// A full copy is all there: it takes the place of what was here before.
+    fn replace(&self, from: From, term: u64, files: Files) -> Result<()> {
+        let synced = files.sync();
+        let mut held = lock(&self.held);
+        if let Err(error) = synced
+            .map_err(Into::into)
+            .and_then(|()| self.may_replace(&held, from, term, files.at))
+        {
+            let _ = files.remove(&*self.place);
+            return Err(error);
+        }
+        let at = files.at;
         let (done, wait) = channel();
         self.pace.hurry(Duration::from_secs(5));
         self.order(Order::Whole(Box::new(files), done))?;
@@ -858,9 +878,13 @@ impl Machine {
         }
         self.known
             .change(|about| {
-                about.forgotten = about.forgotten.max(Some(at));
                 about.laid = None;
-                about.left = left;
+                about.lost = false;
+                // A late word of less changes nothing about who is still to be told.
+                if about.forgotten < Some(at) {
+                    about.forgotten = Some(at);
+                    about.left = left;
+                }
             })
             .map_err(failed)?;
         self.place.close();
