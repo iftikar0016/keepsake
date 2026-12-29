@@ -13,6 +13,8 @@ const NODES: [&str; 3] = ["worker-0", "worker-1", "worker-2"];
 struct Kept3 {
     machines: BTreeMap<String, Saves>,
     asked: Vec<(String, Ask)>,
+    /// The machines it forgot, and how many disks each worker had let go when it was asked to.
+    forgot: BTreeMap<String, usize>,
     /// Why every claim is refused, while it is.
     no: Option<String>,
 }
@@ -32,6 +34,7 @@ struct Keepers {
     has: Arc<Mutex<Kept3>>,
     gone: Arc<Mutex<BTreeMap<String, Vec<mpsc::UnboundedSender<Answer>>>>>,
     dir: PathBuf,
+    disks: Arc<Mutex<Vec<Arc<Mutex<Here>>>>>,
 }
 
 impl Keepers {
@@ -90,6 +93,7 @@ impl Keepers {
             },
             Ask::Claim { machine, begin } => {
                 if let Some(begin) = begin {
+                    has.forgot.remove(&machine);
                     has.machines.insert(
                         machine.clone(),
                         Saves {
@@ -100,6 +104,9 @@ impl Keepers {
                         },
                     );
                     return self.claimed(&has.machines[&machine], At::default());
+                }
+                if has.forgot.contains_key(&machine) {
+                    return Answer::Dropped;
                 }
                 let Some(saves) = has
                     .machines
@@ -122,6 +129,14 @@ impl Keepers {
             }
             Ask::Drop { machine } => {
                 has.machines.remove(&machine);
+                let let_go = self
+                    .disks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|here| here.lock().unwrap().dropped.len())
+                    .sum();
+                has.forgot.insert(machine, let_go);
                 Answer::Dropped
             }
             Ask::State => Answer::State {
@@ -333,6 +348,7 @@ impl Three {
                 _ => Arc::new(local.beside(node.into())),
             };
             let here: Arc<Mutex<Here>> = Arc::default();
+            keepers.disks.lock().unwrap().push(here.clone());
             let mut side = Side {
                 storage: FakeStorage {
                     cluster: local.clone(),
@@ -617,7 +633,7 @@ async fn a_silent_servers_machine_goes_on_at_the_keeper_that_claimed_it_and_ends
         "its disk is opened there as one that takes no write"
     );
     assert_eq!(
-        redirect::flips::tapped("worker-2", "m").len(),
+        crate::work::redirect::flips::tapped("worker-2", "m").len(),
         1,
         "what is sent to it goes to its tap there, before it runs"
     );
@@ -696,6 +712,11 @@ async fn stopped(three: &Three) {
         "its disk takes writes again before: {orders:?}"
     );
     assert!(three.sides[0].drops() > 0, "and it is let go after");
+    assert_eq!(
+        three.keepers.has.lock().unwrap().forgot["m"],
+        0,
+        "its keepers forget it before anybody else may write its disk"
+    );
     assert_eq!(three.term(), 0, "nobody opens it from its old end");
 }
 
@@ -817,5 +838,69 @@ async fn a_machine_that_ended_before_its_keepers_had_it_whole_boots() {
         .until("it is protected anew", |three| three.term() == 1)
         .await;
     assert_eq!(three.sides[0].vmms("m")[0].as_ref().unwrap().goes_on, None);
+    three.end().await;
+}
+
+/// What the keepers forgot is all in the volumes: the one case besides a machine never whole in which one that was protected
+/// boots, and nothing is written over its volumes.
+#[tokio::test]
+async fn a_machine_its_keepers_forgot_boots_or_has_its_disks_let_go_and_nothing_is_written_back() {
+    for wanted in [Phase::Running, Phase::Stopped] {
+        let mut three = Three::protected().await;
+        three.sides[0].stop().await;
+        three.sides[0].vmm_dies("m");
+        three.keepers.answer(
+            "worker-0",
+            Ask::Drop {
+                machine: String::from("m"),
+            },
+        );
+        three.change(|m| m.wanted = wanted);
+        three.sides[0].start().await;
+        match wanted {
+            Phase::Running => {
+                three
+                    .until("it is protected anew", |three| {
+                        three.term() == 1
+                            && three.sides[0]
+                                .vmms("m")
+                                .iter()
+                                .flatten()
+                                .any(|kept| kept.goes_on.is_none())
+                    })
+                    .await;
+            }
+            _ => {
+                three
+                    .until("it is stopped", |three| three.m().phase == Phase::Stopped)
+                    .await;
+                assert!(three.sides[0].drops() > 0);
+            }
+        }
+        assert!(three.sides[0].processes.settled.lock().unwrap().is_empty());
+        three.end().await;
+    }
+}
+
+#[tokio::test]
+async fn a_keeper_forgets_a_machine_the_cluster_does_not_have_it_keep_and_no_other() {
+    let three = Three::protected().await;
+    {
+        let mut has = three.keepers.has.lock().unwrap();
+        has.machines.insert(
+            String::from("m-removed"),
+            Saves {
+                term: 4,
+                to: String::from("worker-1"),
+                ..Default::default()
+            },
+        );
+    }
+    three
+        .until("the one that was removed is forgotten", |three| {
+            !three.keepers.has("m-removed")
+        })
+        .await;
+    assert!(three.keepers.has("m"));
     three.end().await;
 }

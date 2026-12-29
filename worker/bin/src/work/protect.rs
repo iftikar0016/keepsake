@@ -24,6 +24,8 @@ use crate::waiting;
 const HOLDING: Duration = Duration::from_secs(30);
 /// How often it is looked whether a protected machine's vmm is still there.
 const LISTENED: Duration = Duration::from_millis(50);
+/// How often the keeper is asked whether it has a machine it is to keep no more.
+const SWEPT_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How soon a machine that waits for its keepers is looked at again.
 const AGAIN: Duration = Duration::from_millis(300);
 /// The longest a takeover waits for a cluster without a leader.
@@ -217,8 +219,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Puts what was kept of a machine that ended into its volumes, before they are let go. Done again from its beginning
-    /// when it was cut off: writing the same twice changes nothing.
+    /// The end of being kept, of a machine that ended: everything kept is written to its volumes, then its keepers forget
+    /// it, and only then may its disks be let go to others. Cut off anywhere, it is done again from its beginning. Writing
+    /// the same twice changes nothing, and once the keepers forgot the machine nothing is ever written again.
     pub(super) async fn write_back_kept(
         self: &Arc<Self>,
         id: &MachineId,
@@ -229,15 +232,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             (None, Some(kept)) if kept.term > 0 => true,
             (None, _) => return Ok(()),
         };
-        let volumes = volumes_of(wanted);
-        let let_go = self
-            .parts
-            .link
-            .heard
-            .read(|heard| volumes.iter().all(|volume| heard.dropped.contains(volume)));
-        if let_go {
-            return Ok(());
-        }
         self.stands_still_no_more(id, wanted).await?;
         let claim = Ask::Claim {
             machine: id.0.clone(),
@@ -245,9 +239,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         };
         let dir = match self.keeper(&claim).await? {
             Answer::Claimed { dir, at, .. } if at.save > 0 => PathBuf::from(dir),
+            // It is all in its volumes already.
+            Answer::Dropped => {
+                self.resume_kept(wanted).await?;
+                return self.forget_kept(id).await;
+            }
             _ if !promised && !self.has_whole(id).await? => {
                 tracing::warn!(%id, "the machine ended before its keepers had it whole: what it wrote since it began to be saved is lost, as at a power cut");
-                return Ok(());
+                self.resume_kept(wanted).await?;
+                return self.forget_kept(id).await;
             }
             Answer::No { why } => {
                 self.look_again(id, AGAIN);
@@ -274,14 +274,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 })?;
         }
         tracing::info!(%id, disks = wanted.disks.len(), took_ms = started.elapsed().as_millis(), "what was kept of the machine's disks is written to them");
-        Ok(())
-    }
-
-    /// [`Self::write_back_kept`] and the letting go of the disks are done: nothing kept is needed any more.
-    pub(super) async fn written_back_kept(&self, id: &MachineId) -> anyhow::Result<()> {
-        self.forget_kept(id)
-            .await
-            .context("its disks are whole, and what was kept of it is not let go yet")
+        self.forget_kept(id).await.context(
+            "its disks have everything, and are let go once its keepers forgot what they kept",
+        )
     }
 
     /// Goes on with a machine whose server fell silent, once the cluster agrees.
@@ -371,6 +366,47 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .is_none_or(|machine| machine.on.as_ref() != Some(&node))
             {
                 self.unfollow_coming(id);
+            }
+        }
+    }
+
+    /// Has this worker's keeper forget each machine it still has that the cluster does not have it keep: one removed while
+    /// this worker was away, say.
+    async fn sweep_keeper(&self) {
+        let Ok(Answer::State { machines }) = self.keeper(&Ask::State).await else {
+            return;
+        };
+        let node = self.node();
+        let stray = |state: &State| -> Vec<MachineId> {
+            machines
+                .iter()
+                .map(|kept| MachineId::from(kept.machine.as_str()))
+                .filter(|id| {
+                    !self.is_kept_here(id)
+                        && !state.machines.get(id).is_some_and(|machine| {
+                            machine
+                                .protected
+                                .as_ref()
+                                .is_some_and(|kept| kept.keepers.contains(&node))
+                        })
+                })
+                .collect()
+        };
+        // Judged by everything the cluster agreed before the keeper was asked, never by a view behind that: a machine is
+        // given its keepers first, and kept only then.
+        if stray(&self.parts.cluster.state()).is_empty() || !self.parts.cluster.seen_agreed().await
+        {
+            return;
+        }
+        for id in stray(&self.parts.cluster.state()) {
+            let machine = id.0.clone();
+            match self.keeper(&Ask::Drop { machine }).await {
+                Ok(_) => {
+                    tracing::info!(%id, "a machine that is kept here no more is forgotten by this worker's keeper")
+                }
+                Err(error) => {
+                    tracing::warn!(%id, "a machine that is kept here no more stays with the keeper: {error:#}")
+                }
             }
         }
     }
@@ -685,6 +721,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .map_err(refused("write what it kept to the machine's disks"))?;
         }
+        // The vmm had the keepers forget it before it wrote to the disks itself: this tidies up here.
         self.shared.forget_kept(id).await?;
         self.parts
             .cluster
@@ -780,17 +817,28 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     state: Saved(state),
                 })));
             }
+            Ok(Answer::Dropped) => {
+                tracing::info!(%id, "everything that was kept of the machine is in its volumes: it boots from them");
+                return self.boots_again(id, wanted).await;
+            }
             Ok(Answer::No { why }) => why,
             Ok(other) => format!("its keeper has no save of it: {other:?}"),
             Err(error) => format!("{error:#}"),
         };
         if !promised && matches!(self.shared.has_whole(id).await, Ok(false)) {
             tracing::warn!(%id, "the machine ended before its keepers had it whole: it boots, and what it wrote since it began to be saved is lost, as at a power cut");
-            self.shared.forget_kept(id).await?;
-            return Ok(Begins::Booted);
+            return self.boots_again(id, wanted).await;
         }
         self.wait_for_keepers(id, &why);
         Ok(Begins::Waits)
+    }
+
+    /// A machine that was protected boots from its volumes, which take writes from here on.
+    async fn boots_again(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<Begins> {
+        self.shared.stands_still_no_more(id, wanted).await?;
+        self.shared.resume_kept(wanted).await?;
+        self.shared.forget_kept(id).await?;
+        Ok(Begins::Booted)
     }
 
     fn wait_for_keepers(&self, id: &MachineId, why: &str) {
@@ -851,15 +899,23 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
         let Some(at) = self.shared.keeper.clone() else {
             return;
         };
-        let (gone, flows, stop) = (
+        let (gone, flows, swept, stop) = (
+            Arc::clone(&self.shared),
             Arc::clone(&self.shared),
             Arc::clone(&self.shared),
             stop.clone(),
         );
+        let sweeping = async move {
+            loop {
+                tokio::time::sleep(SWEPT_EVERY).await;
+                swept.sweep_keeper().await;
+            }
+        };
         tokio::spawn(async move {
             tokio::select! {
                 () = crate::keeper::watch(at, |answer| gone.gone(answer)) => {}
                 () = flows.tell_flows() => {}
+                () = sweeping => {}
                 () = stop.cancelled() => {}
             }
         });

@@ -7781,7 +7781,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             entry.volumes.retain(|volume| kept.contains(volume));
         }
         self.keep_held(durable::Keeping::Synced);
-        self.written_back_kept(id).await
+        Ok(())
     }
 
     async fn fetch(&self, point: &PointId) -> anyhow::Result<Saved> {
