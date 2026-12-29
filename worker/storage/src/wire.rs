@@ -537,7 +537,10 @@ pub enum Order {
         store: String,
         volumes: Vec<VolumeName>,
     },
-    Release(VolumeName),
+    Release {
+        volume: VolumeName,
+        still_read: bool,
+    },
     Resume(VolumeName),
     GiveUp(VolumeName),
     /// A volume served here whose record is gone, and those of its layers
@@ -626,7 +629,8 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             size: grow.size,
         }),
         Some(crate::ordered::Order::Release(release)) => {
-            volume_name(release.volume).map(Order::Release)
+            let still_read = release.still_read;
+            volume_name(release.volume).map(|volume| Order::Release { volume, still_read })
         }
         Some(crate::ordered::Order::Resume(resume)) => {
             volume_name(resume.volume).map(Order::Resume)

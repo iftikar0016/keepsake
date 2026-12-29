@@ -88,7 +88,10 @@ enum Job {
         store: String,
         volumes: Vec<VolumeName>,
     },
-    Release(VolumeName),
+    Release {
+        volume: VolumeName,
+        still_read: bool,
+    },
     Resume(VolumeName),
     GiveUp(VolumeName),
     LetGo {
@@ -130,7 +133,7 @@ impl Job {
             | Self::Unchain { volume, .. }
             | Self::Drop { volume, .. }
             | Self::Grow { volume, .. }
-            | Self::Release(volume)
+            | Self::Release { volume, .. }
             | Self::Resume(volume)
             | Self::GiveUp(volume)
             | Self::LetGo { volume, .. }
@@ -210,9 +213,12 @@ impl Job {
                             .collect(),
                     })
                 }
-                Self::Release(volume) => crate::ordered::Order::Release(crate::OrderRelease {
-                    volume: volume.as_str().to_owned(),
-                }),
+                Self::Release { volume, still_read } => {
+                    crate::ordered::Order::Release(crate::OrderRelease {
+                        volume: volume.as_str().to_owned(),
+                        still_read: *still_read,
+                    })
+                }
                 Self::Resume(volume) => crate::ordered::Order::Resume(crate::OrderResume {
                     volume: volume.as_str().to_owned(),
                 }),
@@ -290,7 +296,7 @@ impl Job {
             Self::Grow { .. } => Some("grow"),
             Self::Forget(_) => Some("forget"),
             Self::Local | Self::KnownStore { .. } => None,
-            Self::Release(_) => Some("release"),
+            Self::Release { .. } => Some("release"),
             Self::Resume(_) => Some("resume"),
             Self::GiveUp(_) => Some("give up"),
             Self::LetGo { .. } => Some("let go"),
@@ -456,7 +462,9 @@ impl Orders {
                 vec![Job::Local]
             }
             Order::KnownStore { store, volumes } => vec![Job::KnownStore { store, volumes }],
-            Order::Release(volume) => vec![Job::Release(volume)],
+            Order::Release { volume, still_read } => {
+                vec![Job::Release { volume, still_read }]
+            }
             Order::Resume(volume) => vec![Job::Resume(volume)],
             Order::GiveUp(volume) => vec![Job::GiveUp(volume)],
             Order::LetGo { volume, layers } => vec![Job::LetGo { volume, layers }],
@@ -698,9 +706,10 @@ impl Orders {
                     layers: layers.clone(),
                 });
             }
-            Job::Release(volume) => {
+            Job::Release { volume, still_read } => {
                 let serving = || -> Result<(), Failed> {
                     match self.blocks.rings(volume) {
+                        _ if *still_read => Ok(()),
                         0 => Ok(()),
                         rings => Err(Failed::Serving {
                             volume: volume.clone(),
