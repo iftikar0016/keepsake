@@ -350,10 +350,18 @@ impl Vm {
         let over = kept
             .last()
             .context("the machine's last save is not confirmed")
-            .and_then(|()| lock(&self.root).settle())
+            .and_then(|()| {
+                // First, as for whoever touches the devices from outside: a save that is under way has them, and wants the
+                // root.
+                let _inside = self.maker.beside.enter();
+                lock(&self.root).settle()
+            })
             .and_then(|()| kept.forget());
         if let Err(error) = over {
-            lock(&self.root).thaw();
+            {
+                let _inside = self.maker.beside.enter();
+                lock(&self.root).thaw();
+            }
             self.processors.resume();
             return Err(error.context("the machine goes on protected"));
         }

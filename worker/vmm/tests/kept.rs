@@ -543,6 +543,10 @@ impl Try {
     }
 
     async fn protect(&self, monitor: &mut Monitor, on: usize) -> KeptNow {
+        self.protect_at(monitor, on, None).await
+    }
+
+    async fn protect_at(&self, monitor: &mut Monitor, on: usize, pace: Option<Pace>) -> KeptNow {
         static BEGUN: AtomicU32 = AtomicU32::new(0);
         let begin = wire::Begin {
             token: format!("token-{}", BEGUN.fetch_add(1, Ordering::SeqCst)),
@@ -552,7 +556,10 @@ impl Try {
         monitor
             .client
             .protect(ProtectRequest {
-                kept: Some(self.kept(&claimed, on)),
+                kept: Some(Kept {
+                    pace,
+                    ..self.kept(&claimed, on)
+                }),
             })
             .await
             .unwrap_or_else(|error| panic!("{error}\n{}", self.logs()))
@@ -592,6 +599,33 @@ async fn a_machine_is_protected_and_no_more_again_and_again_while_it_runs() {
         "virtax-try: one connection through all of it, questions answered and the longest wait: {:?}",
         connection.close()
     );
+    drop(monitor.program);
+}
+
+/// Its saves follow each other as closely as they can, so that one is always near as what its disk wrote is put into the volume.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn protection_ends_though_a_save_is_under_way() {
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    let pace = Pace {
+        least_us: 100,
+        most_us: 100,
+        still: 1000,
+    };
+    for round in 0..60 {
+        trial.protect_at(&mut monitor, round % 3, Some(pace)).await;
+        let ended = monitor.client.unprotect(UnprotectRequest {});
+        tokio::time::timeout(WITHIN, ended)
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: it hangs\n{}", trial.logs()))
+            .unwrap_or_else(|error| panic!("round {round}: {error}\n{}", trial.logs()));
+        trial
+            .goes_on(&format!("the end of protection {round}"))
+            .await;
+        trial.keeper(round % 3).forget(NAME).unwrap();
+    }
     drop(monitor.program);
 }
 
