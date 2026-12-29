@@ -596,9 +596,9 @@ async fn a_machine_is_protected_and_no_more_again_and_again_while_it_runs() {
         connection.goes_on("the end of protection").await;
         trial.keeper(round % 3).forget(NAME).unwrap();
     }
+    let (answered, longest) = connection.close();
     println!(
-        "virtax-try: one connection through all of it, questions answered and the longest wait: {:?}",
-        connection.close()
+        "virtax-try: one connection was open through all of it: {answered} questions answered, the longest wait {longest:.0?}"
     );
     drop(monitor.program);
 }
@@ -779,7 +779,7 @@ async fn what_its_saves_say_is_what_a_full_copy_finds() {
         monitor = trial.up(Some(trial.kept(&claimed, on))).await;
         trial.goes_on("the comparison").await;
     }
-    println!("virtax-try: six times three keepers had the same, page by page");
+    println!("virtax-try: six times all three keepers had the same, page by page");
     drop(monitor.program);
 }
 
@@ -932,7 +932,7 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
 
     let began = Instant::now();
     let now = trial.protect(&mut monitor, 0).await;
-    println!("virtax-try: protected in {:?}: {now:?}", began.elapsed());
+    println!("virtax-try: protected in {:.0?}", began.elapsed());
     assert!(now.confirmed > 0 && now.whole.len() >= 2);
     trial.goes_on("it was protected").await;
     connection.goes_on("it was protected").await;
@@ -984,19 +984,19 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
     }
     gaps.sort_by_key(|gap| gap.1);
     println!(
-        "virtax-try: 30 kills; from the kill to the claim's answer and until the machine runs again: half {:?}, most {:?}",
-        gaps[15], gaps[29]
+        "virtax-try: 30 kills: the machine ran again after {:.0?} (half of the times), {:.0?} at most",
+        gaps[15].1, gaps[29].1
     );
+    let (answered, longest) = connection.close();
     println!(
-        "virtax-try: one connection through all of it, questions answered and the longest wait: {:?}",
-        connection.close()
+        "virtax-try: one connection was open through all of it: {answered} questions answered, the longest wait {longest:.0?}"
     );
 
     // Its guest starts again: it stays protected, and what goes on after that is the new run.
     let began = Instant::now();
     trial.guest_starts_again(&monitor).await;
     println!(
-        "virtax-try: its guest is up again after {:?}",
+        "virtax-try: its guest started again, was protected all the while, and was up after {:.1?}",
         began.elapsed()
     );
     trial.goes_on("its guest started again").await;
@@ -1021,7 +1021,10 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
         .await
         .unwrap_or_else(|error| panic!("{error}\n{}", trial.logs()))
         .into_inner();
-    println!("virtax-try: protected no more in {:?}", began.elapsed());
+    println!(
+        "virtax-try: protected no more after {:.0?}, with all it wrote in its volume",
+        began.elapsed()
+    );
     assert!(busy.kept.is_none());
     trial.goes_on("it was protected no more").await;
     trial.keeper(0).forget(NAME).unwrap();
@@ -1200,7 +1203,7 @@ async fn taken_over(trial: &mut Try, mut monitor: Monitor, rounds: usize) -> Mon
     alone.sort();
     all.sort();
     println!(
-        "virtax-try: {rounds} takeovers by a monitor that stood by, {looked} of them compared: it takes half {:?}, most {:?}; with the claim half {:?}, most {:?}",
+        "virtax-try: {rounds} takeovers: it went on in {:.1?} (half of the times), {:.1?} at most; with the keepers' claim before that {:.1?} and {:.1?}; {looked} copies were compared, all exact",
         alone[rounds / 2],
         alone[rounds - 1],
         all[rounds / 2],
