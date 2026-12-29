@@ -1474,7 +1474,6 @@ impl Function for Transport {
         Self::thaw(self);
     }
 
-
     fn save(&mut self) -> anyhow::Result<saved::Device> {
         Self::save(self)
     }

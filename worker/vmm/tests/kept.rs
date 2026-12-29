@@ -3,15 +3,17 @@
 //! and it ends. The machine is the one of tests/goes_on.rs, which checks itself all the time.
 
 #![cfg(target_arch = "x86_64")]
+#![allow(clippy::unwrap_used)]
 
 #[path = "goes_on/parts.rs"]
 mod parts;
 
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parts::{COMMAND_LINE, DISK, Heard, Served, guest, kernel};
@@ -65,7 +67,116 @@ struct Monitor {
     typing: mpsc::Sender<ConsoleRequest>,
 }
 
+/// A tap as the worker sets one up, gone with the test.
+struct Net;
+
+const TAP: &str = "vxkept0";
+
+fn ip(arguments: &str) -> bool {
+    let done = Command::new("ip").args(arguments.split(' ')).output();
+    done.expect("ip runs").status.success()
+}
+
+impl Net {
+    fn new() -> Self {
+        let _ = ip(&format!("link del {TAP}"));
+        let made = ip(&format!(
+            "tuntap add dev {TAP} mode tap multi_queue vnet_hdr"
+        ));
+        assert!(made, "a tap is made by root only");
+        assert!(ip(&format!("addr add 10.98.0.1/24 dev {TAP}")));
+        assert!(ip(&format!("link set {TAP} up")));
+        Self
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        let _ = ip(&format!("link del {TAP}"));
+    }
+}
+
+/// One connection to the machine, held open through everything: each number sent is answered with the sum of all so far.
+struct Connection {
+    over: Arc<AtomicBool>,
+    asked: Arc<AtomicU64>,
+    speaking: std::thread::JoinHandle<Result<Duration, String>>,
+}
+
+impl Connection {
+    fn open() -> Self {
+        let (over, asked) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let (ends, asks) = (over.clone(), asked.clone());
+        let speaking = std::thread::spawn(move || {
+            let at = "10.98.0.2:7000".parse().unwrap();
+            // It may listen only a little later.
+            let began = Instant::now();
+            let mut stream = loop {
+                match std::net::TcpStream::connect_timeout(&at, WITHIN) {
+                    Ok(stream) => break stream,
+                    Err(error) if began.elapsed() > WITHIN => {
+                        return Err(format!("no connection: {error}"));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            };
+            stream.set_nodelay(true).unwrap();
+            stream.set_read_timeout(Some(WITHIN)).unwrap();
+            let (mut sum, mut longest) = (0u64, Duration::ZERO);
+            for number in 1u64.. {
+                if ends.load(Ordering::SeqCst) {
+                    break;
+                }
+                let began = Instant::now();
+                let mut answer = [0; 8];
+                stream
+                    .write_all(&number.to_le_bytes())
+                    .and_then(|()| stream.read_exact(&mut answer))
+                    .map_err(|error| format!("question {number}: {error}"))?;
+                sum += number;
+                let answer = u64::from_le_bytes(answer);
+                if answer != sum {
+                    return Err(format!(
+                        "question {number} is answered with {answer}, not {sum}"
+                    ));
+                }
+                longest = longest.max(began.elapsed());
+                asks.store(number, Ordering::SeqCst);
+            }
+            Ok(longest)
+        });
+        Self {
+            over,
+            asked,
+            speaking,
+        }
+    }
+
+    /// Waits until it was answered again, and more than once.
+    async fn goes_on(&self, after: &str) {
+        let (from, began) = (self.asked.load(Ordering::SeqCst), Instant::now());
+        while self.asked.load(Ordering::SeqCst) < from + 3 {
+            assert!(
+                began.elapsed() < WITHIN && !self.speaking.is_finished(),
+                "after {after} the connection does not go on"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// How many questions were answered, and the longest wait for an answer.
+    fn close(self) -> (u64, Duration) {
+        self.over.store(true, Ordering::SeqCst);
+        let longest = self.speaking.join().unwrap().unwrap();
+        (self.asked.load(Ordering::SeqCst), longest)
+    }
+}
+
 struct Try {
+    net: Net,
     dir: tempfile::TempDir,
     blocks: PathBuf,
     archive: PathBuf,
@@ -88,7 +199,9 @@ impl Try {
         let mut keepers = Vec::new();
         for number in 0..3 {
             let name = format!("server-{number}");
-            let at = format!("127.0.0.1:{}", 17410 + number);
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = free.local_addr().unwrap().to_string();
+            drop(free);
             let home = dir.path().join(&name);
             std::fs::create_dir(&home).unwrap();
             let arguments = [
@@ -122,6 +235,7 @@ impl Try {
             monitors: 0,
             memory,
             dir,
+            net: Net::new(),
         };
         let began = Instant::now();
         for number in 0..3 {
@@ -221,7 +335,10 @@ impl Try {
                         by: machine::boot::By::Kernel.into(),
                         block: "root".into(),
                     }),
-                    nets: Vec::new(),
+                    nets: vec![machine::Net {
+                        name: "eth0".into(),
+                        address: "10.98.0.2".into(),
+                    }],
                 }),
                 fittings: Some(Fittings {
                     boot: Some(fittings::Boot::Kernel(KernelBoot {
@@ -229,6 +346,11 @@ impl Try {
                         command_line: COMMAND_LINE.into(),
                         initramfs: Some(self.archive.display().to_string()),
                     })),
+                    taps: vec![Tap {
+                        net: "eth0".into(),
+                        tap: TAP.into(),
+                        largest: None,
+                    }],
                     kept,
                     ..Default::default()
                 }),
@@ -274,7 +396,7 @@ impl Try {
             }
             assert!(
                 began.elapsed() < WITHIN,
-                "after {after}: nothing heard, or {idle:?} stands still\n{}",
+                "after {after}: {heard:?} until it was heard; before {before:?}, now {now:?}\n{}",
                 self.logs()
             );
             tokio::time::sleep(Duration::from_micros(500)).await;
@@ -308,6 +430,7 @@ async fn a_machine_is_protected_and_no_more_again_and_again_while_it_runs() {
     let mut trial = Try::new(128 << 20);
     let mut monitor = trial.up(None).await;
     trial.goes_on("its boot").await;
+    let connection = Connection::open();
     for round in 0..20 {
         trial.protect(&mut monitor, round % 3).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -323,8 +446,13 @@ async fn a_machine_is_protected_and_no_more_again_and_again_while_it_runs() {
         trial
             .goes_on(&format!("the end of protection {round}"))
             .await;
+        connection.goes_on("the end of protection").await;
         trial.keeper(round % 3).forget(NAME).unwrap();
     }
+    println!(
+        "virtax-try: one connection through all of it, questions answered and the longest wait: {:?}",
+        connection.close()
+    );
     drop(monitor.program);
 }
 
@@ -336,12 +464,15 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
     let mut trial = Try::new(memory << 20);
     let mut monitor = trial.up(None).await;
     trial.goes_on("its boot").await;
+    let connection = Connection::open();
+    connection.goes_on("its boot").await;
 
     let began = Instant::now();
     let now = trial.protect(&mut monitor, 0).await;
     println!("virtax-try: protected in {:?}: {now:?}", began.elapsed());
     assert!(now.confirmed > 0 && now.whole.len() >= 2);
     trial.goes_on("it was protected").await;
+    connection.goes_on("it was protected").await;
 
     // What its saves could not follow is refused, in words that say why.
     let client = &mut monitor.client;
@@ -385,12 +516,17 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
         monitor = trial.up(Some(kept)).await;
         let up = died.elapsed();
         trial.goes_on(&format!("kill {round}")).await;
+        connection.goes_on(&format!("kill {round}")).await;
         gaps.push((took, up));
     }
     gaps.sort_by_key(|gap| gap.1);
     println!(
         "virtax-try: 30 kills; from the kill to the claim's answer and until the machine runs again: half {:?}, most {:?}",
         gaps[15], gaps[29]
+    );
+    println!(
+        "virtax-try: one connection through all of it, questions answered and the longest wait: {:?}",
+        connection.close()
     );
 
     // Its guest starts again: it stays protected, and what goes on after that is the new run.
@@ -453,5 +589,5 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
     // Its last save is with its keepers, for what its disk was told.
     let claimed = trial.keeper(2).claim(NAME, None, WITHIN).unwrap();
     assert!(claimed.at.save > 0);
-    drop(trial.keepers);
+    drop((trial.keepers, trial.net));
 }

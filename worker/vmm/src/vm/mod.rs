@@ -1542,15 +1542,6 @@ impl Built {
         if !arch::CHIPS_BEFORE_DEVICES {
             arch::restore_chips(&self.vm, &self.irqchip, chips)?;
         }
-        let port = serial::Port::restore(
-            legacy
-                .serial
-                .as_ref()
-                .context("the state has no serial port")?,
-            self.interrupt.try_clone()?,
-            self.out.clone(),
-        )?;
-        *lock(&self.serial) = port;
         let saved: Vec<_> = self::present(state)
             .into_iter()
             .zip(&state.processors)
@@ -1577,6 +1568,17 @@ impl Built {
                 },
             }
         }
+        // After the processors: it raises again what its driver has not seen, and that would be gone from a processor whose
+        // local interrupt controller is set after it.
+        let port = serial::Port::restore(
+            legacy
+                .serial
+                .as_ref()
+                .context("the state has no serial port")?,
+            self.interrupt.try_clone()?,
+            self.out.clone(),
+        )?;
+        *lock(&self.serial) = port;
         lock(&self.root).announce();
         self.steps.mark("set");
         Ok(())

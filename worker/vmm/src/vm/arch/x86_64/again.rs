@@ -196,7 +196,9 @@ mod tests {
         time("events", &mut || {
             let _ = vcpu.get_vcpu_events();
         });
-        time("clock", &mut || drop(vm.get_clock()));
+        time("clock", &mut || {
+            let _ = vm.get_clock();
+        });
         time("chips", &mut || {
             drop(super::super::chips_early(&vm, &super::super::Irqchip))
         });
@@ -211,7 +213,9 @@ mod tests {
                 }])
                 .expect("an MSR");
                 let began = Instant::now();
-                (0..200).for_each(|_| drop(vcpu.get_msrs(&mut one)));
+                for _ in 0..200 {
+                    let _ = vcpu.get_msrs(&mut one);
+                }
                 (began.elapsed().as_secs_f64() * 1e6 / 200.0, msr.index)
             })
             .collect();

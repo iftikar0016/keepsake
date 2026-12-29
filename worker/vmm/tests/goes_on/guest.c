@@ -3,12 +3,16 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <arpa/inet.h>
 #include <linux/vm_sockets.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -22,7 +26,7 @@
 
 enum { MEMORY, TIMER, FLOATS, CALLS, DISK, DISKS_TOO, SOCKET, WORKERS };
 static const char *names[] = {"memory", "timer", "floats", "calls", "disk", "disk2", "socket"};
-struct shared { _Atomic uint64_t done[WORKERS]; _Atomic uint64_t said; _Atomic int broken; };
+struct shared { _Atomic uint64_t done[WORKERS]; _Atomic uint64_t said; _Atomic int broken, told; char what[200]; };
 static struct shared *shared;
 static int console;
 
@@ -40,8 +44,12 @@ static void say(const char *format, ...) {
 }
 
 static void broken(const char *what, uint64_t a, uint64_t b) {
-    if (!shared->broken++) say("broken %s %llx %llx errno %d", what, (long long)a, (long long)b, errno);
-    pause();
+    // Said with every beat from now on: whoever listens may miss one.
+    if (!shared->broken++) {
+        snprintf(shared->what, sizeof shared->what, "broken %s %llx %llx errno %d", what, (long long)a, (long long)b, errno);
+        shared->told = 1;
+    }
+    for (;;) pause();
 }
 
 static uint64_t mix(uint64_t x) {
@@ -158,6 +166,30 @@ static void talk(void) {
     }
 }
 
+// Where there is a net: answers each number it is sent over a connection with the sum of all it was sent there.
+static void sums(void) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct ifreq net = {.ifr_name = "eth0"};
+    struct sockaddr_in *at = (void *)&net.ifr_addr;
+    *at = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = inet_addr("10.98.0.2")};
+    if (ioctl(listener, SIOCSIFADDR, &net)) return;
+    at->sin_addr.s_addr = inet_addr("255.255.255.0");
+    ioctl(listener, SIOCSIFNETMASK, &net);
+    net.ifr_flags = IFF_UP | IFF_RUNNING;
+    if (ioctl(listener, SIOCSIFFLAGS, &net)) broken("net", 0, 0);
+    struct sockaddr_in any = {.sin_family = AF_INET, .sin_port = htons(7000)};
+    if (bind(listener, (void *)&any, sizeof any) || listen(listener, 8)) broken("port", 0, 0);
+    for (;;) {
+        int with = accept(listener, 0, 0);
+        uint64_t sum = 0, number;
+        while (recv(with, &number, 8, MSG_WAITALL) == 8) {
+            sum += number;
+            if (send(with, &sum, 8, MSG_NOSIGNAL) != 8) break;
+        }
+        close(with);
+    }
+}
+
 int main(int count, char **words) {
     mkdir("/dev", 0755);
     mkdir("/proc", 0755);
@@ -181,6 +213,10 @@ int main(int count, char **words) {
         default: disk(worker - DISK);
         }
     }
+    if (!fork()) {
+        sums();
+        return 0;
+    }
     fcntl(console, F_SETFL, O_NONBLOCK);
     for (;;) {
         char order;
@@ -188,6 +224,7 @@ int main(int count, char **words) {
         if (order == 'o') reboot(RB_POWER_OFF);
         order = 0;
         uint64_t beat = ++shared->said;
+        if (shared->told) say("%s", shared->what);
         uint64_t done[WORKERS];
         for (int worker = 0; worker < WORKERS; worker++) done[worker] = shared->done[worker];
         fcntl(console, F_SETFL, 0);
@@ -197,6 +234,7 @@ int main(int count, char **words) {
             names[1], (long long)done[1], names[2], (long long)done[2], names[3], (long long)done[3], names[4], (long long)done[4],
             names[5], (long long)done[5], names[6], (long long)done[6]);
         fcntl(console, F_SETFL, O_NONBLOCK);
-        usleep(1000);
+        // No faster: each byte takes the machine out to its monitor, and the processor that does it does nothing else.
+        usleep(10000);
     }
 }

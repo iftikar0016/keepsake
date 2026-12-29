@@ -21,7 +21,7 @@ use crate::vm::bus::lock;
 use crate::vm::virtio::tap::Queues;
 use crate::vm::virtio::vhost_user::VhostUserBlock;
 use crate::vm::virtio::{Backend, Ending, Label, net};
-use crate::vm::{arch, Built, How, Setup, Shape, Vm, Wanted, comeback, fits_here};
+use crate::vm::{Built, How, Setup, Shape, Vm, Wanted, arch, comeback, fits_here};
 
 fn block_label(block: &Block) -> Label {
     Label {
@@ -153,6 +153,8 @@ impl Vm {
                 }
             }
         }
+        // What waits for the first save is not to wait long.
+        built.bell.ring();
         tracing::info!(memory = bytes, set_on_by = ?gap, "the machine goes on from a save");
         built.finish(Wanted::Pause, How::WentOn)
     }

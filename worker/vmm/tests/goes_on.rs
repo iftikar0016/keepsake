@@ -5,6 +5,7 @@
 //! So it can leave a save out, or break a rule, and see that the machine or the listener notices.
 
 #![cfg(target_arch = "x86_64")]
+#![allow(clippy::unwrap_used)]
 
 #[path = "goes_on/parts.rs"]
 mod parts;
@@ -311,7 +312,8 @@ impl Try {
         start: impl FnOnce(Setup<'_>) -> anyhow::Result<Vm>,
     ) -> anyhow::Result<(Vm, mpsc::UnboundedReceiver<Ending>)> {
         let (out, written) = virtax_vmm::vm::serial::output();
-        if let Some(before) = self.heard.reads.lock().unwrap().take() {
+        let before = self.heard.reads.lock().unwrap().take();
+        if let Some(before) = before {
             before.join().unwrap();
         }
         let reads = self.heard.clone().console(written);
@@ -364,6 +366,31 @@ fn middle(name: &str, mut all: Vec<u64>) -> String {
     format!("{name} {}/{}/{}", at(50), at(90), at(99))
 }
 
+/// Says where each processor is, for whoever looks for what went wrong.
+fn look_inside(state: &virtax_vmm::proto::saved::State) {
+    for cpu in &state.processors {
+        let word =
+            |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let msr = |index: u32| {
+            let found = cpu.msrs.iter().find(|msr| msr.index == index);
+            found.map_or(0, |msr| msr.data)
+        };
+        let apic = |at: usize| u32::from_le_bytes(cpu.lapic[at..at + 4].try_into().unwrap());
+        let bits = |at: usize| (0..8).map(|i| apic(at + i * 16)).collect::<Vec<_>>();
+        println!(
+            "virtax-try: rip {:x} flags {:x} tsc {:x} deadline {:x} timer {:x} asked {:x?} served {:x?} state {:?}",
+            word(&cpu.regs, 16 * 8),
+            word(&cpu.regs, 17 * 8),
+            msr(0x10),
+            msr(0x6e0),
+            apic(0x320),
+            bits(0x200),
+            bits(0x100),
+            cpu.mp_state
+        );
+    }
+}
+
 /// Tests share the one switch that leaves accesses half done.
 static ALONE: Mutex<()> = Mutex::new(());
 
@@ -398,12 +425,25 @@ fn goes_on(cpus: u32, runs: u32, broken: Broken) -> Result<(), String> {
     let (mut stop_us, mut shut_us, mut state_us, mut held_us) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let began = Instant::now();
-    let mut stood: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut newest = std::collections::VecDeque::new();
     let mut run = 0;
     let outcome = loop {
         // The saves of one run. A keeper has each only a little later, and the last ones never.
         let mut on_the_way = std::collections::VecDeque::new();
-        for _ in 0..2 + random(6) {
+        // Every third run lasts until each worker did something: one that hangs is not woken by the next run then.
+        let before = trial.heard.workers.lock().unwrap().clone();
+        let stands = || {
+            let workers = trial.heard.workers.lock().unwrap();
+            let still = |name: &&String| *name != "socket" && workers[*name] == before[*name];
+            workers.keys().find(still).cloned()
+        };
+        let (lasts, since) = (run % 3 == 2, Instant::now());
+        let mut left = 2 + random(6);
+        while left > 0 || (lasts && stands().is_some()) {
+            left = left.saturating_sub(1);
+            if since.elapsed() > Duration::from_secs(5) {
+                break;
+            }
             std::thread::sleep(Duration::from_micros(500 + random(6000)));
             let mut save = match saver.take(false) {
                 Ok(save) => save,
@@ -418,6 +458,10 @@ fn goes_on(cpus: u32, runs: u32, broken: Broken) -> Result<(), String> {
             }
             if broken == Broken::Hold {
                 saver.let_go(saver.number);
+            }
+            newest.push_back(save.state.clone());
+            if newest.len() > 6 {
+                newest.pop_front();
             }
             on_the_way.push_back((saver.number, save));
             if on_the_way.len() > random(3) as usize
@@ -441,19 +485,18 @@ fn goes_on(cpus: u32, runs: u32, broken: Broken) -> Result<(), String> {
         if let Some(vm) = vm.take() {
             vm.going();
         }
-        if let Some(wrong) = trial.heard.wrong.lock().unwrap().take() {
-            break Err(format!("in run {run}: {wrong}"));
-        }
-        for (name, done) in &*trial.heard.workers.lock().unwrap() {
-            let stands = stood.entry(name.clone()).or_insert((0, run));
-            if *done > stands.0 {
-                *stands = (*done, run);
+        if let (true, Some(name)) = (lasts, stands()) {
+            for save in &newest {
+                look_inside(save);
             }
-        }
-        if let Some((name, (done, since))) = stood.iter().find(|(_, (_, since))| run > since + 40) {
             break Err(format!(
-                "{name} stands still at {done} since run {since}, and this is run {run}"
+                "{name} stands still in run {run}: {before:?}, {:?}",
+                trial.heard.workers.lock().unwrap()
             ));
+        }
+        let wrong = trial.heard.wrong.lock().unwrap().take();
+        if let Some(wrong) = wrong {
+            break Err(format!("in run {run}: {wrong}"));
         }
         if run == runs {
             break Ok(());
