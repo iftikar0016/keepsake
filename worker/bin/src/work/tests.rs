@@ -489,6 +489,7 @@ mod overtaken;
 mod own_points;
 mod pages;
 mod pool;
+mod protect;
 mod reaching;
 mod rebooted;
 mod redirect;
@@ -1086,6 +1087,8 @@ struct Held {
     pauses: usize,
     /// Why its machine's last run ended by a fault, as it says.
     why_ended: Option<String>,
+    /// How it keeps its machine, while it does.
+    kept: Option<vmm::Kept>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1350,6 +1353,10 @@ impl FakeVmm {
                 && !self.9.load(std::sync::atomic::Ordering::SeqCst),
             why_ended: held.why_ended.clone(),
             faulted: held.why_ended.is_some(),
+            kept: held.kept.as_ref().map(|kept| vmm::KeptNow {
+                term: kept.term,
+                ..Default::default()
+            }),
         }))
     }
 
@@ -1474,6 +1481,10 @@ impl Vmm for FakeVmm {
                 .as_ref()
                 .and_then(|fittings| fittings.state.as_ref())
                 .map(|state| state.bytes.clone());
+            held.kept = request
+                .fittings
+                .as_ref()
+                .and_then(|fittings| fittings.kept.clone());
             let machine = request
                 .machine
                 .as_ref()
@@ -1637,6 +1648,22 @@ impl Vmm for FakeVmm {
                 self.to(machine::Phase::Running)
             }
         }
+    }
+
+    async fn protect(
+        &self,
+        request: Request<vmm::ProtectRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        self.0.lock().unwrap().kept = request.into_inner().kept;
+        self.busy()
+    }
+
+    async fn unprotect(
+        &self,
+        _: Request<vmm::UnprotectRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        self.0.lock().unwrap().kept = None;
+        self.busy()
     }
 
     async fn start(
@@ -2147,6 +2174,9 @@ struct FakeProcesses {
     /// How each of its vmms says its machine is built, as a vmm that can
     /// hand its machine over straight does; none says when none.
     says_built: Option<vmm::AsBuilt>,
+    /// The disks it was asked to write what was kept of into.
+    settled: Arc<Mutex<Vec<crate::vmm::Settles>>>,
+    settles_fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeProcesses {
@@ -2234,6 +2264,14 @@ impl FakeProcesses {
 }
 
 impl Processes for FakeProcesses {
+    async fn settle(&self, settles: &crate::vmm::Settles) -> anyhow::Result<()> {
+        self.settled.lock().unwrap().push(settles.clone());
+        match self.settles_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            true => anyhow::bail!("the disk cannot be written now"),
+            false => Ok(()),
+        }
+    }
+
     fn assets(&self) -> PathBuf {
         self.assets
             .cache
@@ -4603,6 +4641,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                 "n".into(),
                 Machine {
                     interrupt_controller: crate::state::InterruptController::GicV3,
+                    protected: None,
                     most: None,
                     shape: Shape {
                         nets: eth0("10.64.0.4"),
@@ -4855,6 +4894,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
     let mut state = State::new(64 * MIB, Vec::new());
     let machine = |on: Option<&str>, wanted: Phase| Machine {
         interrupt_controller: crate::state::InterruptController::GicV3,
+        protected: None,
         most: None,
         shape: Shape {
             cpus: 1,
@@ -7581,6 +7621,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         fresh: 0,
         why_ended: None,
         faulted: false,
+        gone: false,
         ended: None,
         forget_again: None,
     };
@@ -8167,6 +8208,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
     };
     let machine = Machine {
         interrupt_controller: crate::state::InterruptController::GicV3,
+        protected: None,
         most: None,
         shape: Shape {
             cpus: 1,
@@ -9116,6 +9158,7 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
         "m".into(),
         Machine {
             interrupt_controller: crate::state::InterruptController::GicV3,
+            protected: None,
             most: None,
             shape: Shape {
                 cpus: 1,

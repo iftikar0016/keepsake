@@ -269,6 +269,32 @@ pub struct Machine {
     /// gic-v3 for an x86-64 machine, whose vmm takes no other.
     #[serde(default)]
     pub interrupt_controller: InterruptController,
+    /// There while the machine is protected, or is to be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<Protected>,
+}
+
+/// How a machine is protected, as the cluster has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Protected {
+    /// The workers whose keepers keep it, the one it is on among them; none
+    /// while no two others can.
+    pub keepers: Vec<NodeName>,
+    /// The term its worker last said it runs in: 0 until it is protected.
+    pub term: u64,
+    /// Where each of its volumes' live layers ends, while it is protected.
+    pub volumes: Vec<(VolumeName, LiveLeft)>,
+    /// It is to be protected no more.
+    pub ending: bool,
+}
+
+/// A protected machine goes on on `to`, whose keeper claimed it in `term`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeOver {
+    pub machine: MachineId,
+    pub from: NodeName,
+    pub to: NodeName,
+    pub term: u64,
 }
 
 /// An arm64 machine's interrupt controller, fixed for its life.
@@ -724,9 +750,55 @@ pub enum Change {
         asked: u64,
         memory: u64,
     },
+    /// From the fifteenth rules: the machine is protected in `term`, and its
+    /// volumes end where `volumes` says; with term 0, it is not for now, as
+    /// what was kept of its volumes is about to be written to them.
+    Protected {
+        machine: MachineId,
+        term: u64,
+        volumes: Vec<(VolumeName, LiveLeft)>,
+    },
+    /// From the fifteenth rules: the machine is protected no more.
+    Unprotected {
+        machine: MachineId,
+    },
 }
 
 impl State {
+    /// Applies `over` as the cluster does: the machine is on the keeper that
+    /// claimed it, and each of its volumes is open there from its end.
+    pub fn take_over(&mut self, over: &TakeOver) -> Result<(), Refused> {
+        let found = self
+            .machines
+            .get_mut(&over.machine)
+            .ok_or_else(|| Refused::NoSuchMachine(over.machine.clone()))?;
+        let as_expected = found.on.as_ref() == Some(&over.from)
+            && (found.phase, found.wanted) == (Phase::Running, Phase::Running);
+        let Some(kept) = found.protected.as_mut().filter(|kept| {
+            as_expected
+                && !kept.ending
+                && kept.term > 0
+                && kept.term < over.term
+                && kept.keepers.contains(&over.to)
+        }) else {
+            return Err(Refused::Wrong(String::from(
+                "the machine cannot be taken over as the cluster is",
+            )));
+        };
+        kept.term = over.term;
+        for (name, left) in &kept.volumes {
+            if let Some(volume) = self.volumes.get_mut(name) {
+                volume.open = Some(over.to.clone());
+                volume.held = Some(over.to.clone());
+                volume.left = Some(left.clone());
+            }
+        }
+        found.on = Some(over.to.clone());
+        found.regions.clear();
+        self.forget_unreferenced_memory();
+        Ok(())
+    }
+
     /// Applies `switch` as the cluster does: the machine is on the worker
     /// it moves to, as it was there, and each of its volumes is open there.
     pub fn switch(&mut self, switch: &Switch) -> Result<(), Refused> {
@@ -1837,6 +1909,36 @@ impl State {
                 }
                 Ok(())
             }
+            Change::Protected {
+                machine,
+                term,
+                volumes,
+            } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                match &mut found.protected {
+                    Some(kept) if *term == 0 || !kept.ending => {
+                        kept.term = *term;
+                        kept.volumes.clone_from(volumes);
+                        Ok(())
+                    }
+                    _ => Err(Refused::Wrong(String::from(
+                        "the machine is not to be protected",
+                    ))),
+                }
+            }
+            Change::Unprotected { machine } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if found.protected.as_ref().is_some_and(|kept| kept.ending) {
+                    found.protected = None;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2432,6 +2534,7 @@ mod tests {
     fn machine(disks: Vec<Disk>) -> Machine {
         Machine {
             interrupt_controller: crate::state::InterruptController::GicV3,
+            protected: None,
             most: None,
             shape: Shape {
                 cpus: 1,

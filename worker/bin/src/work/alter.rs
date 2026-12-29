@@ -973,6 +973,7 @@ mod moving_tests {
     fn a_machine_that_moves_is_not_resized_until_its_move_is_over() {
         let mut machine = Machine {
             interrupt_controller: crate::state::InterruptController::GicV3,
+            protected: None,
             most: None,
             shape: crate::state::Shape {
                 cpus: 2,

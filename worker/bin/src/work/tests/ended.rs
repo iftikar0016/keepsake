@@ -304,6 +304,7 @@ fn an_end_and_the_machine_stopping_in_either_order_end_as_the_record_has_it() {
                     "m".into(),
                     Machine {
                         interrupt_controller: crate::state::InterruptController::GicV3,
+                        protected: None,
                         most: None,
                         shape: Shape {
                             cpus: 1,

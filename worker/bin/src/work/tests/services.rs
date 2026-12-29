@@ -424,6 +424,10 @@ impl ServicesProcesses {
 }
 
 impl Processes for ServicesProcesses {
+    async fn settle(&self, _: &crate::vmm::Settles) -> anyhow::Result<()> {
+        anyhow::bail!("nothing is kept here")
+    }
+
     fn make_tap(&self, _: &str) -> anyhow::Result<()> {
         Ok(())
     }

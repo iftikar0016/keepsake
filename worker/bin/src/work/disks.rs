@@ -468,6 +468,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     .collect()
             })
             .unwrap_or_default();
+        // A protected machine's stand still for as long as it is.
+        if self.is_kept_here(id) {
+            return;
+        }
         let held: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
             volumes
                 .into_iter()
