@@ -54,6 +54,23 @@ const PROGRAM: [u8; 73] = [
     0xeb, 0xb7,                         // jmp the start
 ];
 
+/// Writes one random word somewhere in 4 MiB, waits for some microseconds, and does it again.
+#[rustfmt::skip]
+const SELDOM: [u8; 38] = [
+    0x69, 0xc0, 0x0d, 0x66, 0x19, 0x00, // imul eax, eax, 0x19660d
+    0x05, 0x5f, 0xf3, 0x6e, 0x3c,       // add eax, 0x3c6ef35f
+    0x89, 0xc3,                         // mov ebx, eax
+    0xc1, 0xeb, 0x08,                   // shr ebx, 8
+    0x81, 0xe3, 0xfc, 0xff, 0x3f, 0x00, // and ebx, 0x3ffffc
+    0x01, 0xeb,                         // add ebx, ebp
+    0x89, 0x03,                         // mov [ebx], eax
+    0xb9, 0xd0, 0x07, 0x00, 0x00,       // mov ecx, 2000
+    0xf3, 0x90,                         // pause
+    0x49,                               // dec ecx
+    0x75, 0xfb,                         // jnz the pause
+    0xeb, 0xda,                         // jmp the start
+];
+
 struct Machine {
     vm: Arc<VmFd>,
     guest: GuestMemoryMmap,
@@ -93,7 +110,7 @@ fn processor(vm: &VmFd, id: u32) -> VcpuFd {
 }
 
 /// Held until its gate lets it run. Its memory is zeros but for the program, or what `from` has.
-fn machine(from: Option<&std::fs::File>) -> Machine {
+fn machine(program: &[u8], from: Option<&std::fs::File>) -> Machine {
     let vm = Arc::new(Kvm::new().expect("KVM").create_vm().expect("a VM"));
     let guest = memory::make(&Backing::Plain, SIZE, mem::BLOCK)
         .expect("memory")
@@ -116,7 +133,7 @@ fn machine(from: Option<&std::fs::File>) -> Machine {
         }
     } else {
         guest
-            .write_slice(&PROGRAM, GuestAddress(CODE))
+            .write_slice(program, GuestAddress(CODE))
             .expect("written");
     }
     let vcpus = (0..2).map(|id| processor(&vm, id)).collect();
@@ -349,7 +366,7 @@ impl Running {
         outside: &Arc<Outside>,
         seed: u64,
     ) -> (Self, Subject) {
-        let machine = machine(from);
+        let machine = machine(&PROGRAM, from);
         let (devices, bell) = match before {
             Some(before) => (before.devices.clone(), before.bell.clone()),
             None => {
@@ -707,6 +724,49 @@ fn a_refused_vmm_ends_at_once() {
         .status()
         .expect("it runs");
     assert_eq!(ended.code(), Some(crate::vm::kept::SUPERSEDED));
+}
+
+/// A page is watched again while the machine runs. What it writes in just that moment is in no log, and must be found all the
+/// same: here the moment is made long, and every save is held against the memory it is of.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn what_is_written_as_a_page_is_watched_again_is_found() {
+    const LOOKED_AT: usize = 5 << 20;
+    let machine = machine(&SELDOM, None);
+    let memory = Arc::new(Memory::new(&machine.guest, 0).expect("room"));
+    let mut finder = Finder::start(machine.vm.clone(), memory.clone(), 2).expect("it starts");
+    let stopper = machine.processors.stopper();
+    let mut copy = memory_of(&machine.guest).concat();
+    machine.gate.set(Wanted::Run);
+    let mut faulted = 0;
+    for save in 1..=800 {
+        let turn = memory.take();
+        assert!(stopper.stop());
+        finder.compare().expect("asked");
+        faulted += finder.faulted;
+        for found in finder.changes() {
+            let mut left = &found.chunks[..];
+            for head in found.heads {
+                let (chunks, rest) = left.split_at(head.chunks.count_ones() as usize * wire::CHUNK);
+                left = rest;
+                let page = &mut copy.as_chunks_mut::<{ wire::PAGE }>().0[head.page as usize];
+                wire::lay(page, head.chunks, chunks);
+            }
+        }
+        assert!(
+            copy[..LOOKED_AT] == memory_of(&machine.guest)[0][..LOOKED_AT],
+            "save {save} lacks something"
+        );
+        stopper.go();
+        drop(turn);
+        std::thread::sleep(Duration::from_micros(200));
+        finder.watch().expect("watched");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(
+        faulted > 3_000,
+        "only {faulted} pages were watched and written"
+    );
 }
 
 #[test]

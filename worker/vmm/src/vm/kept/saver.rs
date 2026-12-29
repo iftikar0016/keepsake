@@ -4,6 +4,7 @@
 //! it was before (`pages`). While the machine stands still only what must be is done; the frame is put together and sent
 //! while it runs again.
 
+pub mod by_file;
 mod links;
 mod pages;
 #[cfg(test)]
