@@ -1208,12 +1208,15 @@ async fn a_copy_of_an_earlier_protection_is_never_gone_on_in() {
     assert_eq!(three.sides[1].standbys("m"), (0, false));
     three.end().await;
     // And once it has seen it, another copy stands by.
-    let three = Three::standing_by().await;
+    let mut three = Three::standing_by().await;
     let first = three.m().protected.unwrap().token;
+    // Its worker would say again which protection it is.
+    three.sides[0].stop().await;
     three.change(|m| m.protected.as_mut().unwrap().token = String::from("another one"));
     three
-        .until("the first copy is ended", |three| {
-            three.sides[1].processes.ended_within.lock().unwrap().len() == 1
+        .until("the first copy is ended and another one stands by", |three| {
+            let ended = three.sides[1].processes.ended_within.lock().unwrap().len();
+            ended == 1 && three.sides[1].standbys("m") == (1, false)
         })
         .await;
     assert_ne!(first, "another one");
@@ -1376,8 +1379,10 @@ async fn open_connections_told_before_a_takeover_are_known_before_the_machine_ru
         set(&starts.standby_fails, fails);
         set(&starts.refusing, refuses);
         let trying = async {
+            let since = Instant::now();
             if refuses {
-                while !starts
+                while since.elapsed() < Duration::from_secs(5)
+                    && !starts
                     .events
                     .lock()
                     .unwrap()
