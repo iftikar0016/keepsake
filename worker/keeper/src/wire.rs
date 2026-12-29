@@ -541,11 +541,15 @@ impl<'a> Save<'a> {
             .map(|page| page.chunks.count_ones() as usize * CHUNK)
             .sum();
         let sectors: usize = writes
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|write| u32_at(write, 8) as usize * SECTOR)
             .sum();
         let bytes: usize = packets
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|packet| u32_at(packet, 0) as usize)
             .sum();
         if changed != chunks.len() || sectors != written.len() || bytes != said.len() {
@@ -557,7 +561,7 @@ impl<'a> Save<'a> {
     }
 
     pub fn page_heads(&self) -> impl Iterator<Item = PageHead> + use<'a> {
-        self.pages.chunks_exact(16).map(|page| PageHead {
+        self.pages.as_chunks::<16>().0.iter().map(|page| PageHead {
             page: u64_at(page, 0),
             chunks: u64_at(page, 8),
         })
@@ -576,7 +580,7 @@ impl<'a> Save<'a> {
     /// Each write as disk, first sector and data, oldest first.
     pub fn writes(&self) -> impl Iterator<Item = (u16, u64, &'a [u8])> + use<'a> {
         let mut left = self.written;
-        self.writes.chunks_exact(16).map(move |write| {
+        self.writes.as_chunks::<16>().0.iter().map(move |write| {
             let (data, rest) = left.split_at(u32_at(write, 8) as usize * SECTOR);
             left = rest;
             (u16_at(write, 12), u64_at(write, 0), data)
@@ -586,7 +590,7 @@ impl<'a> Save<'a> {
     /// Each packet as net device and data, oldest first.
     pub fn packets(&self) -> impl Iterator<Item = (u16, &'a [u8])> + use<'a> {
         let mut left = self.said;
-        self.packets.chunks_exact(8).map(move |packet| {
+        self.packets.as_chunks::<8>().0.iter().map(move |packet| {
             let (data, rest) = left.split_at(u32_at(packet, 0) as usize);
             left = rest;
             (u16_at(packet, 4), data)
@@ -597,7 +601,7 @@ impl<'a> Save<'a> {
 /// Brings `page` up to a save: lays each of its changed chunks in its place.
 pub fn lay(page: &mut [u8; PAGE], chunks: u64, data: &[u8]) {
     let mut left = chunks;
-    for chunk in data.chunks_exact(CHUNK) {
+    for chunk in data.as_chunks::<CHUNK>().0 {
         let at = left.trailing_zeros() as usize * CHUNK;
         page[at..at + CHUNK].copy_from_slice(chunk);
         left &= left - 1;

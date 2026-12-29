@@ -1676,7 +1676,6 @@ impl Built {
             false => refill::Refill::idle(helper),
         });
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
-        kept::saver::by_file::listen(&vm, &guest, processors.stopper());
         steps.mark("started");
         if how == How::Carried {
             arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)

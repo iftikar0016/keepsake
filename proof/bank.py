@@ -6,7 +6,8 @@
 Each client opens one connection and keeps it. It moves money between two accounts and writes the step down, in one
 transaction. One more connection opens a transaction at the start, writes a row and a temporary table, and commits only at the
 end: whatever happens to the servers meanwhile, that transaction has to live. At the end a new connection counts: each client's
-steps are exactly those it was told are committed, and the bank adds up. Ends with a line of JSON, and with 1 if anything is wrong.
+steps are exactly those it was told are committed, and the bank adds up. Whoever hears nothing for PATIENCE seconds (180, a
+variable of the environment) counts as wrong. Ends with a line of JSON, and with 1 if anything is wrong.
 """
 import json, os, random, sys, threading, time
 import psycopg
@@ -49,12 +50,17 @@ with psycopg.connect(where, autocommit=True) as bank:
 held = psycopg.connect(where)
 held.execute("create temporary table mine as select 42 as answer")
 held.execute("insert into held values ('written before')")
-threads = [threading.Thread(target=client, args=(number,)) for number in range(clients)]
+patience = int(os.environ.get("PATIENCE", 180))
+threads = [threading.Thread(target=client, args=(number,), daemon=True) for number in range(clients)]
 [thread.start() for thread in threads]
 while any(thread.is_alive() for thread in threads):
     before = sum(committed)
     time.sleep(1)
     print(f"{time.monotonic() - begun:8.3f} {sum(committed) - before:6d} commits, silent for {time.monotonic() - last:.3f} s", flush=True)
+    if time.monotonic() - last > patience and time.monotonic() > begun + seconds:
+        wrong(f"nothing was heard for {patience} s")
+        print(json.dumps({"commits": sum(committed), "clients": clients, "wrong": len(wrongs), "longest_silence_s": round(time.monotonic() - last, 3)}), flush=True)
+        os._exit(1)
 try:
     answer = held.execute("select answer from mine").fetchone()[0]
     held.commit()

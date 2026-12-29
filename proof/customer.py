@@ -5,7 +5,7 @@
 
 Each connection is opened once and never again. It sends a step, waits for the answer, checks it against what it worked out
 itself, and sends the next. Whatever goes wrong is said at once and counted:
-    broken      a connection was closed or reset
+    broken      a connection was closed or reset, or nothing came for PATIENCE seconds (180, a variable of the environment)
     forgotten   the machine stands before a step it had answered
     wrong       an answer that is not the one it must be
     reborn      the process inside was started anew
@@ -15,6 +15,7 @@ import asyncio, hashlib, json, os, sys, time
 
 host, port = sys.argv[1], int(sys.argv[2])
 seconds, connections, size = (int(sys.argv[i]) if len(sys.argv) > i else d for i, d in ((3, 60), (4, 20), (5, 100)))
+patience = int(os.environ.get("PATIENCE", 180))
 wrongs = {"broken": 0, "forgotten": 0, "wrong": 0, "reborn": 0}
 waits, answers, last, longest, born, marks = [], 0, time.monotonic(), (0.0, 0.0), None, []
 begun = time.monotonic()
@@ -37,7 +38,9 @@ async def customer(number):
         sent = time.monotonic()
         try:
             writer.write(b"%d %s" % (step + 1, text))
-            line = await reader.readline()
+            line = await asyncio.wait_for(reader.readline(), patience)
+        except TimeoutError:
+            return wrong("broken", f"connection {number} heard nothing for {patience} s after step {step}")
         except OSError as error:
             return wrong("broken", f"connection {number} after step {step}: {error}")
         now = time.monotonic()
