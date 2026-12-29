@@ -465,12 +465,16 @@ impl Links {
         if confirmed <= talk.confirmed {
             return;
         }
+        // Until the first one is confirmed the machine is not protected, and its saves wait for a full copy.
+        let protected = talk.confirmed > self.from;
         talk.confirmed = confirmed;
         while let Some(&(waits, began)) = talk.waiting.front()
             && waits <= confirmed
         {
             talk.waiting.pop_front();
-            keep(&mut talk.safe, micros(began.elapsed()));
+            if protected {
+                keep(&mut talk.safe, micros(began.elapsed()));
+            }
         }
         drop(talk);
         self.moved.notify_all();
