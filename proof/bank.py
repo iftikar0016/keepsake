@@ -40,7 +40,7 @@ def client(number):
                     committed[number] += 1
                     waits.append(now - sent)
                     longest, last = max(longest, now - last), now
-    except psycopg.Error as error:
+    except Exception as error:
         wrong(f"client {number} after {committed[number]} commits: {type(error).__name__}: {str(error).strip()}")
 
 
@@ -61,6 +61,15 @@ while any(thread.is_alive() for thread in threads):
         wrong(f"nothing was heard for {patience} s")
         print(json.dumps({"commits": sum(committed), "clients": clients, "wrong": len(wrongs), "longest_silence_s": round(time.monotonic() - last, 3)}), flush=True)
         os._exit(1)
+def unheard():
+    wrong(f"the last questions were not answered within {patience} s")
+    print(json.dumps({"commits": sum(committed), "clients": clients, "wrong": len(wrongs), "longest_silence_s": round(time.monotonic() - last, 3)}), flush=True)
+    os._exit(1)
+
+
+watch = threading.Timer(patience, unheard)
+watch.daemon = True
+watch.start()
 try:
     answer = held.execute("select answer from mine").fetchone()[0]
     held.commit()
@@ -78,7 +87,8 @@ with psycopg.connect(where) as bank:
         wrong(f"the bank does not add up: {total}")
     if bank.execute("select count(*) from held").fetchone()[0] != 1:
         wrong("the row of the open transaction is not there")
+watch.cancel()
 waits.sort()
 at = lambda share: round(waits[min(len(waits) - 1, int(len(waits) * share))] * 1000, 2) if waits else None
-print(json.dumps({"commits": sum(committed), "a_second": round(sum(committed) / seconds), "clients": clients, "wrong": len(wrongs), "longest_silence_s": round(longest, 3), "commit_ms": {"p50": at(.5), "p99": at(.99)}}), flush=True)
+print(json.dumps({"commits": sum(committed), "a_second": round(sum(committed) / seconds), "clients": clients, "wrong": len(wrongs), "longest_silence_s": round(longest, 3), "longest_wait_s": round(waits[-1], 3) if waits else None, "commit_ms": {"p50": at(.5), "p99": at(.99)}}), flush=True)
 sys.exit(bool(wrongs) or not sum(committed))
