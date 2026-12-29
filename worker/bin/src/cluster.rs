@@ -563,6 +563,8 @@ pub struct Local {
     /// segments; none, as a stand-in that does not say it, by default.
     #[cfg(test)]
     pool_room: Mutex<Option<(u64, u64)>>,
+    #[cfg(test)]
+    decides_after: Mutex<std::time::Duration>,
 }
 
 impl Local {
@@ -597,6 +599,8 @@ impl Local {
             behind: Mutex::default(),
             #[cfg(test)]
             pool_room: Mutex::default(),
+            #[cfg(test)]
+            decides_after: Mutex::default(),
         })
     }
 
@@ -730,7 +734,15 @@ impl Local {
             behind: Mutex::default(),
             #[cfg(test)]
             pool_room: Mutex::default(),
+            #[cfg(test)]
+            decides_after: Mutex::default(),
         }
+    }
+
+    /// Has the cluster decide on a takeover only after a while.
+    #[cfg(test)]
+    pub fn decides_after(&self, after: std::time::Duration) {
+        *self.decides_after.lock().expect("a test's wait") = after;
     }
 
     /// Writes the record with `steps` from now on.
@@ -1050,6 +1062,11 @@ impl Cluster for Local {
     }
 
     async fn take_over(&self, over: crate::state::TakeOver) -> Result<Result<(), String>, String> {
+        #[cfg(test)]
+        {
+            let after = *self.decides_after.lock().expect("a test's wait");
+            tokio::time::sleep(after).await;
+        }
         self.change(|state| state.take_over(&over))
             .map(|taken| taken.map_err(|refused| refused.to_string()))
             .map_err(|error| format!("cannot keep the state: {error:#}"))

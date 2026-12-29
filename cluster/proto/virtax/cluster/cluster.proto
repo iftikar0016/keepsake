@@ -307,6 +307,9 @@ message Protected {
   // It is to be protected no more: its worker writes to its volumes what was
   // kept of them, and says once it is done.
   bool ending = 4;
+  // Which protection of the machine this is: another one each time it begins
+  // to be kept, as its keepers know it. Empty until it is protected.
+  string token = 5;
 }
 
 message KeptVolume {
@@ -695,6 +698,7 @@ message Reported {
     string machine = 1;
     uint64 term = 2;
     repeated KeptVolume volumes = 3;
+    string token = 4;
   }
   oneof reported {
     Transition transition = 1;

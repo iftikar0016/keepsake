@@ -28,7 +28,8 @@ impl Kind for Machines {
 }
 
 /// The workers a machine is given memory on and how much: the one it is on
-/// while wanted running or paused, and the one it moves to.
+/// while wanted running or paused, the one it moves to, and those whose
+/// keepers keep it.
 pub(super) fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u64)> {
     let memory = machine.shape.as_ref().map_or(0, |shape| shape.memory);
     let on = machine
@@ -39,8 +40,18 @@ pub(super) fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u6
         .moving
         .clone()
         .filter(|moving| on.as_ref() != Some(moving));
+    // At each other keeper of a protected machine a copy stands by, with all
+    // of its memory.
+    let standing_by = machine
+        .protected
+        .iter()
+        .flat_map(|kept| kept.keepers.iter().cloned())
+        .filter(|keeper| {
+            Some(keeper) != machine.on.as_ref() && Some(keeper) != machine.moving.as_ref()
+        });
     on.into_iter()
         .chain(moving)
+        .chain(standing_by)
         .map(move |worker| (worker, memory))
 }
 

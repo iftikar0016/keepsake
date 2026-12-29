@@ -230,6 +230,7 @@ struct Side {
     here: Arc<Mutex<Here>>,
     storage: FakeStorage,
     keeper: PathBuf,
+    memory: FakeMemory,
     directory: PathBuf,
     working: Option<(
         CancellationToken,
@@ -254,7 +255,7 @@ impl Side {
         let worker = Worker::new(Parts {
             cluster: self.local.clone(),
             link: Link::open(link_at, self.local.clone()),
-            memory: Arc::new(FakeMemory::default()),
+            memory: Arc::new(self.memory.clone()),
             processes: self.processes.clone(),
             paths: Paths {
                 vmm: "virtax-vmm".into(),
@@ -294,8 +295,28 @@ impl Side {
                     .as_ref()
                     .is_some_and(|(holding, _)| holding.id == machine)
             })
+            .filter(|held| !held.stands_by)
             .map(|held| held.kept.clone())
             .collect()
+    }
+
+    /// How many vmms here stand by for `machine`, and whether the one that has it went on with it after it did.
+    fn standbys(&self, machine: &str) -> (usize, bool) {
+        let running = self.processes.running.lock().unwrap();
+        let of: Vec<_> = running
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .map(|held| (held.stands_by, held.went_on))
+            .collect();
+        (
+            of.iter().filter(|(stands_by, _)| *stands_by).count(),
+            of.iter().any(|(_, went_on)| *went_on),
+        )
     }
 
     /// The vmm of `machine` ends by itself, as one that is killed, or that its keepers refuse.
@@ -372,6 +393,7 @@ impl Three {
                 processes: Arc::new(FakeProcesses::default()),
                 here,
                 keeper: keepers.serve(node),
+                memory: FakeMemory::default(),
                 directory: own,
                 working: None,
             };
@@ -640,9 +662,8 @@ async fn a_silent_servers_machine_goes_on_at_the_keeper_that_claimed_it_and_ends
         three.sides[2].here.lock().unwrap().held.contains("m.root"),
         "its disk is opened there as one that takes no write"
     );
-    assert_eq!(
-        crate::work::redirect::flips::tapped("worker-2", "m").len(),
-        1,
+    assert!(
+        !crate::work::redirect::flips::tapped("worker-2", "m").is_empty(),
         "what is sent to it goes to its tap there, before it runs"
     );
     // The first worker was there all the time: it ends what it has, gives its disk up as it is, and says nothing.
@@ -708,7 +729,6 @@ async fn a_takeover_the_cluster_refuses_runs_nothing() {
     three.keepers.claims("worker-1", "m", "worker-0");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(three.sides[1].vmms("m").is_empty());
-    assert_eq!(three.keepers.claims_of("worker-1"), 0);
     assert_eq!(three.m().on, Some("worker-0".into()));
     three.end().await;
 }
@@ -979,5 +999,300 @@ async fn a_machine_whose_first_save_is_not_confirmed_is_not_said_protected() {
         .until("it is protected", |three| three.term() == 1)
         .await;
     assert_eq!(three.keepers.claims_of("worker-0"), 1, "begun once");
+    three.end().await;
+}
+
+impl Three {
+    /// The machine protected, with a copy standing by at each of the other two.
+    async fn standing_by() -> Self {
+        let three = Self::protected().await;
+        three
+            .until("a copy stands by at the other two", |three| {
+                three.sides[1..]
+                    .iter()
+                    .all(|side| side.standbys("m") == (1, false))
+            })
+            .await;
+        three
+    }
+
+    /// The first server is gone, and the keeper of `to` claims the machine.
+    async fn goes_to(&mut self, to: usize) {
+        self.sides[0].stop().await;
+        self.sides[0].vmm_dies("m");
+        self.keepers.claims(NODES[to], "m", "worker-0");
+        self.until("it runs there", |three| {
+            three.never_booted();
+            !three.sides[to].vmms("m").is_empty() && three.m().on == Some(NODES[to].into())
+        })
+        .await;
+    }
+
+    /// Nothing of the machine is left at `side`: no vmm, no memory, no tap, and nothing written down.
+    async fn nothing_left(&self, side: usize) {
+        self.until("nothing of it is left there", |three| {
+            let side = &three.sides[side];
+            side.vmms("m").is_empty()
+                && side.standbys("m") == (0, false)
+                && side.memory.0.lock().unwrap().regions.is_empty()
+                && side.processes.taps.lock().unwrap().is_empty()
+                && !std::fs::read_to_string(side.directory.join("held.json"))
+                    .unwrap_or_default()
+                    .contains("\"m\"")
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_copy_stands_by_at_each_other_keeper_and_is_no_machine_of_that_worker() {
+    let three = Three::standing_by().await;
+    for side in &three.sides[1..] {
+        assert_eq!(side.memory.0.lock().unwrap().regions.len(), 1);
+        assert!(side.local.registered().iter().all(|change| !matches!(
+            change,
+            Change::Transition { .. } | Change::Regions { .. } | Change::Waiting { .. }
+        )));
+        assert!(side.vmms("m").is_empty());
+        assert!(
+            side.disk_orders()
+                .iter()
+                .all(|(what, _)| ["follow"].contains(what)),
+            "its disks are only followed: {:?}",
+            side.disk_orders()
+        );
+    }
+    assert_eq!(three.sides[0].standbys("m"), (0, false));
+    assert_eq!(three.m().on, Some("worker-0".into()));
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_taken_over_goes_on_in_the_vmm_that_stood_by_with_its_memory_and_taps() {
+    let mut three = Three::standing_by().await;
+    let made = three.sides[2]
+        .processes
+        .taps_made
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let regions: Vec<_> = three.sides[2]
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .keys()
+        .cloned()
+        .collect();
+    three.goes_to(2).await;
+    assert_eq!(three.sides[2].standbys("m"), (0, true));
+    let kept = three.sides[2].vmms("m")[0].clone().unwrap();
+    let from = kept.goes_on.unwrap();
+    assert_eq!((kept.term, from.term, from.save), (2, 1, 7));
+    assert_eq!(
+        three.sides[2]
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        regions,
+        "no other memory was made"
+    );
+    assert_eq!(
+        three.sides[2]
+            .processes
+            .taps_made
+            .load(std::sync::atomic::Ordering::SeqCst),
+        made
+    );
+    let orders = three.sides[2].disk_orders();
+    assert_eq!(
+        orders
+            .iter()
+            .map(|(what, _)| *what)
+            .filter(|what| *what != "follow")
+            .collect::<Vec<_>>(),
+        ["take over"],
+        "its disk is opened from what was followed, once"
+    );
+    assert!(three.sides[2].here.lock().unwrap().warmed.is_empty());
+    // It is a machine of this worker's like any other now, also for one that is started again.
+    three.sides[2].stop().await;
+    three.sides[2].start().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(three.sides[2].vmms("m").len(), 1);
+    // The server it ran on is back: a copy stands by there from now on.
+    three.sides[0].start().await;
+    three
+        .until("a copy stands by where it ran", |three| {
+            three.sides[0].standbys("m") == (1, false)
+        })
+        .await;
+    assert_eq!(three.sides[1].standbys("m"), (1, false), "it stayed");
+    three.end().await;
+}
+
+/// Whatever is wrong with a copy, the machine goes on without it, and at once.
+#[tokio::test]
+async fn a_copy_that_is_not_ready_or_fails_is_ended_and_another_vmm_goes_on() {
+    for fails in [false, true] {
+        let mut three = Three::standing_by().await;
+        let starts = &three.sides[1].processes.starts;
+        match fails {
+            true => &starts.standby_fails,
+            false => &starts.standby_late,
+        }
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+        let since = Instant::now();
+        three.goes_to(1).await;
+        assert!(
+            since.elapsed() < Duration::from_millis(700),
+            "{:?}",
+            since.elapsed()
+        );
+        assert_eq!(three.sides[1].standbys("m"), (0, false), "fails: {fails}");
+        assert!(
+            three.sides[1].vmms("m")[0]
+                .as_ref()
+                .unwrap()
+                .goes_on
+                .is_some()
+        );
+        assert_eq!(three.sides[1].memory.0.lock().unwrap().regions.len(), 1);
+        three.end().await;
+    }
+}
+
+#[tokio::test]
+async fn a_copy_of_an_earlier_protection_is_never_gone_on_in() {
+    let mut three = Three::standing_by().await;
+    // As if this worker had not seen yet that the machine was unprotected and protected anew.
+    three
+        .keepers
+        .has
+        .lock()
+        .unwrap()
+        .machines
+        .get_mut("m")
+        .unwrap()
+        .begun
+        .as_mut()
+        .unwrap()
+        .token = String::from("another one");
+    three.goes_to(1).await;
+    assert_eq!(three.sides[1].standbys("m"), (0, false));
+    three.end().await;
+    // And once it has seen it, another copy stands by.
+    let three = Three::standing_by().await;
+    let first = three.m().protected.unwrap().token;
+    three.change(|m| m.protected.as_mut().unwrap().token = String::from("another one"));
+    three
+        .until("the first copy is ended", |three| {
+            three.sides[1].processes.ended_within.lock().unwrap().len() == 1
+        })
+        .await;
+    assert_ne!(first, "another one");
+    three.end().await;
+}
+
+#[tokio::test]
+async fn no_copy_is_left_once_the_machine_is_stopped_or_protected_no_more() {
+    for stops in [true, false] {
+        let three = Three::standing_by().await;
+        three.change(|m| match stops {
+            true => m.wanted = Phase::Stopped,
+            false => m.protected.as_mut().unwrap().ending = true,
+        });
+        for side in [1, 2] {
+            three.nothing_left(side).await;
+        }
+        three
+            .until("it is done", |three| match stops {
+                true => three.m().phase == Phase::Stopped,
+                false => three.m().protected.is_none(),
+            })
+            .await;
+        for side in [1, 2] {
+            three.nothing_left(side).await;
+        }
+        three.end().await;
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_dies_or_whose_worker_starts_again_is_made_anew_and_once() {
+    let mut three = Three::standing_by().await;
+    three.sides[1].vmm_dies("m");
+    three
+        .until("another one stands by", |three| {
+            three.sides[1].standbys("m") == (1, false)
+        })
+        .await;
+    three.sides[2].stop().await;
+    assert_eq!(three.sides[2].standbys("m"), (1, false), "it lives on");
+    three.sides[2].start().await;
+    three
+        .until("the one it found is ended", |three| {
+            !three.sides[2]
+                .processes
+                .ended_within
+                .lock()
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+    three
+        .until("another one stands by", |three| {
+            three.sides[2].standbys("m") == (1, false)
+        })
+        .await;
+    for side in &three.sides[1..] {
+        assert_eq!(side.memory.0.lock().unwrap().regions.len(), 1);
+    }
+    three.sides[2].stop().await;
+    three.change(|m| m.wanted = Phase::Stopped);
+    three.sides[2].start().await;
+    three.nothing_left(2).await;
+    three.end().await;
+}
+
+/// While the cluster decides, which takes long when its leader died too, everything nobody outside sees is done.
+#[tokio::test]
+async fn the_disks_are_open_and_the_claim_answered_before_the_cluster_agrees_and_given_up_when_it_refuses()
+ {
+    let mut three = Three::standing_by().await;
+    // The cluster refuses, since the machine runs in a higher term, and says so only after a while.
+    three.sides[0].stop().await;
+    three.change(|m| m.protected.as_mut().unwrap().term = 99);
+    three.sides[1]
+        .local
+        .decides_after(Duration::from_millis(400));
+    three.keepers.claims("worker-1", "m", "worker-0");
+    three
+        .until("its disk is open", |three| {
+            three.sides[1]
+                .disk_orders()
+                .contains(&("take over", String::from("m.root")))
+        })
+        .await;
+    assert_eq!(three.keepers.claims_of("worker-1"), 1);
+    assert!(three.sides[1].vmms("m").is_empty(), "nothing runs before");
+    assert!(
+        !three.sides[1]
+            .disk_orders()
+            .contains(&("give up", String::from("m.root")))
+    );
+    three
+        .until("its disk is given up as it is", |three| {
+            three.sides[1]
+                .disk_orders()
+                .contains(&("give up", String::from("m.root")))
+        })
+        .await;
+    assert_eq!(three.sides[1].drops(), 0);
+    assert!(three.sides[1].vmms("m").is_empty());
     three.end().await;
 }

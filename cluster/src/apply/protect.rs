@@ -155,6 +155,7 @@ pub(super) fn said(state: &mut State, said: proto::reported::Kept) -> Applied {
             if let Some(kept) = &mut machine.protected {
                 kept.term = 0;
                 kept.volumes.clear();
+                kept.token.clear();
             }
         })?;
         return noted();
@@ -199,6 +200,7 @@ pub(super) fn said(state: &mut State, said: proto::reported::Kept) -> Applied {
         if let Some(kept) = &mut machine.protected {
             kept.term = kept.term.max(said.term);
             kept.volumes = said.volumes;
+            kept.token = said.token;
         }
     })?;
     noted()

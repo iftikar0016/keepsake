@@ -3554,6 +3554,7 @@ fn protected_of(kept: &cluster::Protected) -> crate::state::Protected {
             })
             .collect(),
         ending: kept.ending,
+        token: kept.token.clone(),
     }
 }
 
