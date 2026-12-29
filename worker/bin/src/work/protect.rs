@@ -525,6 +525,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 let Some(kept) = machine.protected.as_ref().filter(|kept| kept.term > 0) else {
                     continue;
                 };
+                // Placed here is not running here: after a power cut this worker knows no connections until the machine goes on,
+                // and that word would take the place of what the three servers wrote down.
+                let runs = self
+                    .parts
+                    .sockets
+                    .read()
+                    .expect("the sockets are not poisoned")
+                    .contains_key(id);
+                if !runs {
+                    continue;
+                }
                 let nets = self.nets_of(id, machine);
                 let Ok(Some(connections)) = self.connections_on(&nets) else {
                     continue;
