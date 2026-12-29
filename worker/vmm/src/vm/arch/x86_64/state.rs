@@ -603,6 +603,43 @@ pub fn later(state: &mut saved::State) -> std::time::Duration {
     gap
 }
 
+/// Has the processors, which were just set from `state`, count from exactly what it says. A write of the TSC alone need not do
+/// that: KVM takes one within a second of what it expects for the processors' own, and lets them count on as they did. That is
+/// so for a machine that stood by, whose processors were set before from a save shortly before this one: its TSC would go back
+/// behind what its guest has read. One count for all of them, and then each one's deadline, which is a count too.
+pub fn count_from(vcpus: &[VcpuFd], state: &saved::State) -> anyhow::Result<()> {
+    let msr = |processor: &saved::Processor, index: u32| {
+        let found = processor.msrs.iter().find(|msr| msr.index == index);
+        found.map(|msr| msr.data)
+    };
+    let (Some(first), Some(wanted)) = (
+        vcpus.first(),
+        state.processors.first().and_then(|first| msr(first, TSC)),
+    ) else {
+        return Ok(());
+    };
+    let mut offset = 0;
+    tsc_offset(first, GET_DEVICE_ATTR, &mut offset)
+        .context("cannot read a processor's TSC offset")?;
+    let (now, _) = tsc_and_deadline(first)?;
+    offset = offset.wrapping_add(wanted).wrapping_sub(now);
+    for vcpu in vcpus {
+        tsc_offset(vcpu, SET_DEVICE_ATTR, &mut offset)
+            .context("cannot set a processor's TSC offset")?;
+    }
+    for (vcpu, saved) in vcpus.iter().zip(&state.processors) {
+        let deadline = kvm_msr_entry {
+            index: TSC_DEADLINE,
+            data: msr(saved, TSC_DEADLINE).unwrap_or(0),
+            ..Default::default()
+        };
+        let msrs = Msrs::from_entries(&[deadline]).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        vcpu.set_msrs(&msrs)
+            .context("cannot set a processor's TSC deadline")?;
+    }
+    Ok(())
+}
+
 /// Tells the machine's clock that its processors were away for a while, so that its kernel does not take the time that went by
 /// for a processor that hangs. A processor whose kernel does not use the clock has nowhere to be told.
 pub fn were_away(vcpus: &[VcpuFd]) {

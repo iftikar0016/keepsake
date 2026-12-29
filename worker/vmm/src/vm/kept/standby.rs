@@ -43,6 +43,10 @@ const AGAIN: Duration = Duration::from_millis(250);
 /// How many pages are read of the file, or put in sight, before the next save is looked for.
 const AT_ONCE: u64 = 16 << 10;
 
+/// How many are still put in sight when the machine is to go on: a page takes about 1 µs. The rest cost their first touch a
+/// fault.
+const AT_LAST: u64 = 64 << 10;
+
 /// What a machine is built from, as for one that starts here.
 pub struct Plan {
     pub machine: Machine,
@@ -172,7 +176,7 @@ impl Stood {
             standing.copy.read(&claim.memory()?, u64::MAX)?;
         }
         let read_us = began.elapsed().as_micros();
-        standing.in_sight(u64::MAX)?;
+        standing.in_sight(AT_LAST)?;
         tracing::info!(
             exact = self.exact,
             read_us,

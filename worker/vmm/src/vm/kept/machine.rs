@@ -180,6 +180,7 @@ impl Built {
         };
         self.hold_back();
         self.set(&state)?;
+        arch::count_from(&self.vcpus, &state)?;
         if gap.is_some() {
             arch::were_away(&self.vcpus);
         }

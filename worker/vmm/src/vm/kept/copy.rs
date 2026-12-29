@@ -278,7 +278,10 @@ impl Copy {
             .stretches
             .iter()
             .find(|stretch| (stretch.first..stretch.first + stretch.pages).contains(&page))?;
-        let (start, last) = (page, (page + most).min(stretch.first + stretch.pages));
+        let last = page
+            .saturating_add(most.max(1))
+            .min(stretch.first + stretch.pages);
+        let start = page;
         while page < last && self.dark[(page / 64) as usize] >> (page % 64) & 1 != 0 {
             self.dark[(page / 64) as usize] &= !(1 << (page % 64));
             page += 1;
@@ -439,7 +442,8 @@ mod tests {
         }
         // Each page that holds something is put in sight once.
         let (mut from, mut dark) = (0, 0);
-        while let Some((_, size)) = copy.next_dark(&mut from, 7) {
+        while let Some((_, size)) = copy.next_dark(&mut from, if dark == 0 { u64::MAX } else { 7 })
+        {
             dark += size;
         }
         assert_eq!(dark, copy.bytes());
