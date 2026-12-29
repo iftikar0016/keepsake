@@ -106,7 +106,7 @@ impl Monitor {
     }
 }
 
-/// Two taps as workers set them up, as if on two servers of one network, gone with the test.
+/// Two taps as workers set them up, as if on two servers of one network, gone with the test's last thread and program.
 struct Net;
 
 const BRIDGE: &str = "vxkept";
@@ -119,7 +119,11 @@ fn ip(arguments: &str) -> bool {
 
 impl Net {
     fn new() -> Self {
-        Self::gone();
+        // In a network of its own, so that two runs on one server do not meet. Everything that speaks IP is started from this
+        // thread.
+        // SAFETY: a plain system call.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "root only");
+        assert!(ip("link set lo up"));
         let made = ip(&format!(
             "link add {BRIDGE} type bridge stp_state 0 forward_delay 0"
         ));
@@ -133,18 +137,6 @@ impl Net {
         assert!(ip(&format!("addr add 10.98.0.1/24 dev {BRIDGE}")));
         assert!(ip(&format!("link set {BRIDGE} up")));
         Self
-    }
-
-    fn gone() {
-        for link in TAPS.into_iter().chain([BRIDGE]) {
-            let _ = ip(&format!("link del {link}"));
-        }
-    }
-}
-
-impl Drop for Net {
-    fn drop(&mut self) {
-        Self::gone();
     }
 }
 
