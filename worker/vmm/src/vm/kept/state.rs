@@ -10,17 +10,15 @@ use kvm_ioctls::VmFd;
 use super::Shuts;
 use crate::proto::saved;
 use crate::vm::bus::lock;
-use crate::vm::vcpu::{Gate, Vcpu};
+use crate::vm::vcpu::{Errand, Gate};
 use crate::vm::{Fixed, arch, pci, serial};
 
 pub struct Reader {
     pub fixed: Fixed,
     pub vm: Arc<VmFd>,
     pub irqchip: Arc<arch::Irqchip>,
-    pub host: Arc<arch::Host>,
     pub gate: Arc<Gate>,
-    pub vcpus: Vec<Vcpu>,
-    pub known: Vec<Option<arch::Known>>,
+    pub processors: Processors,
     pub root: Arc<Mutex<pci::Root>>,
     pub serial: Arc<Mutex<serial::Port>>,
     pub clock: Arc<Mutex<arch::Clock>>,
@@ -29,6 +27,52 @@ pub struct Reader {
     pub assets: String,
     /// Whether the machine is no longer whole: its devices are being taken over into its next run.
     pub gone: Arc<AtomicBool>,
+}
+
+/// The processors, each read by its own thread.
+pub struct Processors {
+    read: Arc<Vec<Mutex<Read>>>,
+    errand: Errand,
+}
+
+#[derive(Default)]
+struct Read {
+    known: Option<arch::Known>,
+    state: Option<anyhow::Result<saved::Processor>>,
+}
+
+impl Processors {
+    pub fn new(count: usize, host: Arc<arch::Host>) -> Self {
+        let read: Arc<Vec<_>> = Arc::new((0..count).map(|_| Mutex::default()).collect());
+        let of = read.clone();
+        Self {
+            read,
+            errand: Arc::new(move |id, vcpu| {
+                if let Some(read) = of.get(id) {
+                    let read = &mut *lock(read);
+                    read.state = Some(arch::save_again(vcpu, &host, &mut read.known));
+                }
+            }),
+        }
+    }
+
+    /// The state of each processor that is `present`.
+    fn state(&self, gate: &Gate, present: &[bool]) -> anyhow::Result<Vec<saved::Processor>> {
+        gate.each(&self.errand);
+        self.read
+            .iter()
+            .zip(present)
+            .enumerate()
+            .filter(|(_, (_, present))| **present)
+            .map(|(id, (read, _))| {
+                lock(read)
+                    .state
+                    .take()
+                    .with_context(|| format!("processor {id} ended"))?
+                    .with_context(|| format!("cannot save processor {id}"))
+            })
+            .collect()
+    }
 }
 
 impl Reader {
@@ -62,17 +106,7 @@ impl Reader {
         // processor's own state, and never in neither.
         let early = arch::chips_early(&self.vm, &self.irqchip)?;
         let present = self.gate.present();
-        let processors = self
-            .vcpus
-            .iter()
-            .zip(&mut self.known)
-            .enumerate()
-            .filter(|(id, _)| present.get(*id).copied().unwrap_or(false))
-            .map(|(id, (vcpu, known))| {
-                arch::save_again(&lock(vcpu), &self.host, known)
-                    .with_context(|| format!("cannot save processor {id}"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let processors = self.processors.state(&self.gate, &present)?;
         let chips = arch::save_chips(&self.vm, &self.irqchip, early)?;
         let (clock_index, clock_setting) = {
             let clock = lock(&self.clock);

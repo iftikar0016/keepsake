@@ -106,3 +106,108 @@ pub fn whole(processor: &mut saved::Processor) {
         processor.xsave.resize(size, 0);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
+    use kvm_ioctls::Kvm;
+
+    use super::*;
+
+    fn processor(kvm: &Kvm) -> (kvm_ioctls::VmFd, VcpuFd, Host) {
+        let vm = super::super::machine_for_tests();
+        let vcpu = vm.create_vcpu(0).expect("a processor");
+        let shown = kvm
+            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
+            .expect("a CPUID");
+        vcpu.set_cpuid2(&shown).expect("its CPUID");
+        (vm, vcpu, Host::new(kvm).expect("the host"))
+    }
+
+    /// What is left out as fixed must be all that a second reading does not have to read: the two agree.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_processor_read_again_is_as_one_read_whole() {
+        let kvm = Kvm::new().expect("KVM");
+        let (_vm, vcpu, host) = processor(&kvm);
+        let mut known = None;
+        save_again(&vcpu, &host, &mut known).expect("read");
+        let mut regs = vcpu.get_regs().expect("registers");
+        regs.rbx = 7;
+        vcpu.set_regs(&regs).expect("set");
+        let star = Msrs::from_entries(&[kvm_msr_entry {
+            index: 0xc000_0081,
+            data: 0x1234,
+            ..Default::default()
+        }])
+        .expect("an MSR");
+        assert_eq!(vcpu.set_msrs(&star).expect("set"), 1);
+        let mut again = save_again(&vcpu, &host, &mut known).expect("read again");
+        whole(&mut again);
+        let mut first = save_processor(&vcpu, &host).expect("read whole");
+        // The TSC, and Hyper-V's count of the time, go on by themselves.
+        for processor in [&mut again, &mut first] {
+            processor
+                .msrs
+                .retain(|msr| ![0x10, 0x4000_0020].contains(&msr.index));
+        }
+        assert_eq!(again, first);
+    }
+
+    /// Not a check: says what each part of a reading takes, for whoever wants it faster.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn what_reading_a_processor_takes() {
+        let kvm = Kvm::new().expect("KVM");
+        let (vm, vcpu, host) = processor(&kvm);
+        let mut known = None;
+        save_again(&vcpu, &host, &mut known).expect("read");
+        let time = |name: &str, read: &mut dyn FnMut()| {
+            let began = Instant::now();
+            (0..1000).for_each(|_| read());
+            println!("{name}: {:.1} us", began.elapsed().as_secs_f64() * 1e3);
+        };
+        time("all", &mut || {
+            save_again(&vcpu, &host, &mut known).expect("read");
+        });
+        time("mp_state", &mut || drop(vcpu.get_mp_state()));
+        time("regs", &mut || drop(vcpu.get_regs()));
+        time("sregs", &mut || drop(vcpu.get_sregs()));
+        time("xsave", &mut || drop(vcpu.get_xsave()));
+        time("xcrs", &mut || drop(vcpu.get_xcrs()));
+        time("debug_regs", &mut || drop(vcpu.get_debug_regs()));
+        time("lapic", &mut || drop(vcpu.get_lapic()));
+        time("events", &mut || drop(vcpu.get_vcpu_events()));
+        time("clock", &mut || drop(vm.get_clock()));
+        time("chips", &mut || {
+            drop(super::super::chips_early(&vm, &super::super::Irqchip))
+        });
+        let first = &known.as_ref().expect("known").first;
+        let mut costs: Vec<(f64, u32)> = first
+            .msrs
+            .iter()
+            .map(|msr| {
+                let mut one = Msrs::from_entries(&[kvm_msr_entry {
+                    index: msr.index,
+                    ..Default::default()
+                }])
+                .expect("an MSR");
+                let began = Instant::now();
+                (0..200).for_each(|_| drop(vcpu.get_msrs(&mut one)));
+                (began.elapsed().as_secs_f64() * 1e6 / 200.0, msr.index)
+            })
+            .collect();
+        costs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!("{} MSRs, the dearest:", costs.len());
+        for (us, index) in costs.iter().take(12) {
+            println!("  {index:#x}: {us:.2} us");
+        }
+        println!("  the cheapest: {:.2} us", costs[costs.len() - 1].0);
+        println!(
+            "{:x?}",
+            first.msrs.iter().map(|msr| msr.index).collect::<Vec<_>>()
+        );
+    }
+}

@@ -1,0 +1,190 @@
+// The only program of the machine that tests/goes_on.rs saves, throws away and has go on, again and again: it checks itself
+// all the time and says so on its console and over vsock. Every number it says it counted up before it said it.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/vm_sockets.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { MEMORY, TIMER, FLOATS, CALLS, DISK, DISKS_TOO, SOCKET, WORKERS };
+static const char *names[] = {"memory", "timer", "floats", "calls", "disk", "disk2", "socket"};
+struct shared { _Atomic uint64_t done[WORKERS]; _Atomic uint64_t said; _Atomic int broken; };
+static struct shared *shared;
+static int console;
+
+// Each line ends with the sum of what comes before it.
+static void say(const char *format, ...) {
+    char line[512];
+    va_list rest;
+    va_start(rest, format);
+    int length = vsnprintf(line, 400, format, rest);
+    va_end(rest);
+    unsigned sum = 0;
+    for (int i = 0; i < length; i++) sum = sum * 31 + (unsigned char)line[i];
+    length += sprintf(line + length, "#%x\n", sum);
+    if (write(console, line, length) != length) _exit(9);
+}
+
+static void broken(const char *what, uint64_t a, uint64_t b) {
+    if (!shared->broken++) say("broken %s %llx %llx errno %d", what, (long long)a, (long long)b, errno);
+    pause();
+}
+
+static uint64_t mix(uint64_t x) {
+    x ^= x >> 31; x *= 0x7fb5d329728ea185ull; x ^= x >> 27; x *= 0x81dadef4bc2dd44dull;
+    return x ^ x >> 33;
+}
+
+static void memory(void) {
+    size_t words = (4 << 20) / 8;
+    uint64_t *place = mmap(0, words * 8, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (size_t i = 0; i < words; i++) place[i] = mix(i);
+    for (uint64_t turn = 0;; turn++) {
+        for (size_t i = 0; i < words; i++) {
+            if (place[i] != mix(turn * words + i)) broken("memory", i, turn);
+            place[i] = mix((turn + 1) * words + i);
+        }
+        shared->done[MEMORY]++;
+    }
+}
+
+static uint64_t now(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return time.tv_sec * 1000000000ull + time.tv_nsec;
+}
+
+static void timer(void) {
+    for (uint64_t last = now();;) {
+        struct timespec wait = {0, 300000};
+        if (nanosleep(&wait, 0)) broken("sleep", 0, 0);
+        uint64_t then = now();
+        if (then < last + 300000) broken("timer", last, then);
+        last = then;
+        shared->done[TIMER]++;
+    }
+}
+
+typedef double four __attribute__((vector_size(32)));
+static __attribute__((noinline)) four floats_once(uint64_t seed) {
+    four x = {seed, seed + 1.5, seed + 2.25, seed + 3.125}, y = {1, 2, 3, 4}, z = {5, 6, 7, 8};
+    for (int i = 0; i < 20000; i++) {
+        x = x * 0.999 + y; y = y * 0.998 + z * 1e-3; z = z * 1.0001 - x * 1e-6;
+        __asm__ volatile("" : "+x"(x), "+x"(y), "+x"(z));
+    }
+    return x + y + z;
+}
+
+static void floats(void) {
+    four want[8];
+    for (int i = 0; i < 8; i++) want[i] = floats_once(i);
+    for (uint64_t turn = 0;; turn++) {
+        four got = floats_once(turn % 8);
+        if (memcmp(&got, &want[turn % 8], sizeof got)) broken("floats", turn, 0);
+        shared->done[FLOATS]++;
+    }
+}
+
+static void calls(void) {
+    int there[2], back[2];
+    if (pipe(there) || pipe(back)) broken("pipe", 0, 0);
+    if (!fork()) {
+        uint64_t count;
+        while (read(there[0], &count, 8) == 8) {
+            count = mix(count);
+            if (write(back[1], &count, 8) != 8) break;
+        }
+        broken("echo", 0, 0);
+    }
+    for (uint64_t count = 0;; count++) {
+        uint64_t got;
+        if (write(there[1], &count, 8) != 8 || read(back[0], &got, 8) != 8 || got != mix(count)) broken("calls", count, got);
+        shared->done[CALLS]++;
+    }
+}
+
+#define BLOCKS 256
+#define WORDS 512
+static void disk(int which) {
+    int file = open("/dev/vda", O_RDWR | O_DIRECT);
+    if (file < 0) broken("open", 0, 0);
+    uint64_t want[BLOCKS] = {0}, *buffer = aligned_alloc(4096, 4096), seed = which + 1;
+    for (uint64_t turn = 1;; turn++) {
+        seed = mix(seed + turn);
+        uint64_t to = turn <= BLOCKS ? turn - 1 : seed % BLOCKS, from = (seed >> 20) % (turn < BLOCKS ? turn : BLOCKS);
+        for (int i = 0; i < WORDS; i++) buffer[i] = mix(turn * WORDS + i);
+        if (pwrite(file, buffer, 4096, ((uint64_t)which * BLOCKS + to) * 4096) != 4096) broken("write", to, turn);
+        want[to] = turn;
+        if (pread(file, buffer, 4096, ((uint64_t)which * BLOCKS + from) * 4096) != 4096) broken("read", from, turn);
+        for (int i = 0; i < WORDS; i++)
+            if (buffer[i] != mix(want[from] * WORDS + i)) broken("disk", from << 16 | i, want[from]);
+        shared->done[DISK + which]++;
+    }
+}
+
+static void talk(void) {
+    int listener = socket(AF_VSOCK, SOCK_STREAM, 0);
+    struct sockaddr_vm at = {.svm_family = AF_VSOCK, .svm_port = 7000, .svm_cid = VMADDR_CID_ANY};
+    if (listener < 0 || bind(listener, (void *)&at, sizeof at) || listen(listener, 8)) broken("listen", 0, 0);
+    for (;;) {
+        int with = accept(listener, 0, 0);
+        if (with < 0) continue;
+        for (;;) {
+            uint64_t count = ++shared->done[SOCKET];
+            if (send(with, &count, 8, MSG_NOSIGNAL) != 8) break;
+            usleep(300);
+        }
+        close(with);
+    }
+}
+
+int main(int count, char **words) {
+    mkdir("/dev", 0755);
+    mkdir("/proc", 0755);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
+    mount("proc", "/proc", "proc", 0, 0);
+    console = open("/dev/ttyS0", O_RDWR | O_NOCTTY);
+    if (console < 0) return 1;
+    say("up");
+    shared = mmap(0, 4096, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (int worker = 0; worker < WORKERS; worker++) {
+        if (fork()) continue;
+        switch (worker) {
+        case MEMORY: memory(); break;
+        case TIMER: timer(); break;
+        case FLOATS: floats(); break;
+        case CALLS: calls(); break;
+        case SOCKET: talk(); break;
+        default: disk(worker - DISK);
+        }
+    }
+    fcntl(console, F_SETFL, O_NONBLOCK);
+    for (;;) {
+        char order;
+        if (read(console, &order, 1) == 1 && order == 'r') reboot(RB_AUTOBOOT);
+        if (order == 'o') reboot(RB_POWER_OFF);
+        order = 0;
+        uint64_t beat = ++shared->said;
+        uint64_t done[WORKERS];
+        for (int worker = 0; worker < WORKERS; worker++) done[worker] = shared->done[worker];
+        fcntl(console, F_SETFL, 0);
+        say("beat %llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu", (long long)beat, names[0], (long long)done[0],
+            names[1], (long long)done[1], names[2], (long long)done[2], names[3], (long long)done[3], names[4], (long long)done[4],
+            names[5], (long long)done[5], names[6], (long long)done[6]);
+        fcntl(console, F_SETFL, O_NONBLOCK);
+        usleep(1000);
+    }
+}

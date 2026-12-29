@@ -12,7 +12,7 @@ use super::claim::Claim;
 use super::disk::{Disk, Written};
 use super::gate::Kept as _;
 use super::saver::{Saver, Subject};
-use super::state::Reader;
+use super::state::{Processors, Reader};
 use super::{Device, Kit, Part};
 use crate::fitting::Fittings;
 use crate::proto::{self, saved};
@@ -118,7 +118,7 @@ impl Vm {
     /// before its saver does.
     pub(in crate::vm) fn go_on_from(
         setup: Setup<'_>,
-        mut state: saved::State,
+        mut state: Box<saved::State>,
         claim: &Claim,
     ) -> anyhow::Result<Self> {
         let shape = Shape::of_state(&state)?;
@@ -239,7 +239,8 @@ impl Vm {
             .and(back)
     }
 
-    fn exchange_for_kept(&self, machine: &Machine, kept: &proto::Kept) -> anyhow::Result<()> {
+    /// Exchanges the machine's disks and nets for those made for a protected one, while it runs.
+    pub fn exchange_for_kept(&self, machine: &Machine, kept: &proto::Kept) -> anyhow::Result<()> {
         for (number, block) in machine.blocks.iter().enumerate() {
             let scratch = scratch(kept, number)?;
             self.exchange(&block_label(block), &mut |old| {
@@ -382,15 +383,12 @@ impl Vm {
                 .with_context(|| format!("{} cannot be saved while it goes on", label.shown()))?;
             devices.push(Device { label, part, kept });
         }
-        let vcpus = self.processors.vcpus().to_vec();
         let mut reader = Reader {
             fixed: self.fixed(),
             vm: self.vm.clone(),
             irqchip: self.irqchip.clone(),
-            host: self.host.clone(),
             gate: self.processors.gate(),
-            known: vcpus.iter().map(|_| None).collect(),
-            vcpus,
+            processors: Processors::new(self.processors.vcpus().len(), self.host.clone()),
             root: self.root.clone(),
             serial: self.serial.clone(),
             clock: self.clock.clone(),

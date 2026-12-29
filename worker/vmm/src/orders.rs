@@ -872,7 +872,7 @@ impl Shared {
             return Ok(());
         }
         if let (Some((state, claim)), Some(kept)) = (from, kept) {
-            let vm = Vm::start_paused(setup, Beginning::GoOn(state, &claim))?;
+            let vm = Vm::start_paused(setup, Beginning::GoOn(Box::new(state), &claim))?;
             vm.keep(&held.machine, &kept, seen)?;
             // What it goes on from is used up: were it to start again, it starts from its boot block.
             held.fittings.kept = Some(proto::Kept {

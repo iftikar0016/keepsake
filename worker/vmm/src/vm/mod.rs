@@ -114,7 +114,7 @@ pub enum Beginning<'a> {
     Boot,
     Carry(&'a saved::State),
     /// A protected machine goes on from a save, on its own devices. It is held until `Vm::go_on`.
-    GoOn(saved::State, &'a kept::claim::Claim),
+    GoOn(Box<saved::State>, &'a kept::claim::Claim),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

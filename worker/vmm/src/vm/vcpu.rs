@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::os::unix::thread::JoinHandleExt;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -39,7 +40,30 @@ struct GateState {
 pub struct Gate {
     state: Mutex<GateState>,
     changed: Condvar,
+    errands: Errands,
 }
+
+/// What a parked processor's own thread is asked to do with it. KVM gives a
+/// processor to another thread only once it has taken it from the core it
+/// last ran on, which took 95 µs for each on a server that is itself a
+/// machine: a save that reads four processors has not got that long.
+pub type Errand = Arc<dyn Fn(usize, &VcpuFd) + Send + Sync>;
+
+#[derive(Default)]
+struct Errands {
+    what: Mutex<Option<Errand>>,
+    /// Counted up for each errand.
+    turn: AtomicU64,
+    /// How many parked processors still have it to do.
+    left: AtomicUsize,
+    /// `GateState::held`, for those who look without the lock.
+    held: AtomicBool,
+}
+
+/// How long a processor held for a save looks out for its errand and for its
+/// leave to go on before it sleeps: a save takes less, and being woken takes
+/// longer than most of a save.
+const LOOKS_OUT: Duration = Duration::from_millis(1);
 
 impl Gate {
     pub fn new(wanted: Wanted, present: Vec<bool>) -> Self {
@@ -55,6 +79,7 @@ impl Gate {
                 woken: 0,
             }),
             changed: Condvar::new(),
+            errands: Errands::default(),
         }
     }
 
@@ -102,16 +127,50 @@ impl Gate {
         }
     }
 
+    #[cfg(test)]
     fn park(&self, id: usize) -> Wanted {
+        self.park_with(id, |_| {})
+    }
+
+    /// Holds the processor's thread until the processor may run again, and
+    /// has it `run` each errand it is given meanwhile.
+    fn park_with(&self, id: usize, run: impl Fn(&Errand)) -> Wanted {
         let mut state = lock(&self.state);
         state.parked += 1;
         self.changed.notify_all();
+        let mut turn = self.errands.turn.load(Ordering::Acquire);
+        let mut looks_out = true;
         while state.wanted == Wanted::Pause
             || (state.wanted == Wanted::Run
                 && (state.throttled
                     || state.held
                     || !state.present.get(id).copied().unwrap_or(false)))
         {
+            let now = self.errands.turn.load(Ordering::Acquire);
+            if now != turn {
+                turn = now;
+                drop(state);
+                let errand = lock(&self.errands.what).clone();
+                if let Some(errand) = errand {
+                    run(&errand);
+                }
+                self.errands.left.fetch_sub(1, Ordering::AcqRel);
+                state = lock(&self.state);
+                continue;
+            }
+            if state.held && looks_out {
+                drop(state);
+                let until = std::time::Instant::now() + LOOKS_OUT;
+                while self.errands.turn.load(Ordering::Acquire) == turn
+                    && self.errands.held.load(Ordering::Acquire)
+                    && looks_out
+                {
+                    std::hint::spin_loop();
+                    looks_out = std::time::Instant::now() < until;
+                }
+                state = lock(&self.state);
+                continue;
+            }
             state = self
                 .changed
                 .wait(state)
@@ -143,8 +202,30 @@ impl Gate {
         self.changed.notify_all();
     }
 
+    /// Has every parked processor's own thread run `errand`, all at once,
+    /// and returns once each has.
+    pub fn each(&self, errand: &Errand) {
+        {
+            let state = lock(&self.state);
+            *lock(&self.errands.what) = Some(errand.clone());
+            self.errands.left.store(state.parked, Ordering::Release);
+            self.errands.turn.fetch_add(1, Ordering::AcqRel);
+        }
+        self.changed.notify_all();
+        let mut looked = 0u32;
+        while self.errands.left.load(Ordering::Acquire) != 0 {
+            looked += 1;
+            match looked.is_multiple_of(1000) {
+                true => std::thread::yield_now(),
+                false => std::hint::spin_loop(),
+            }
+        }
+        *lock(&self.errands.what) = None;
+    }
+
     fn hold(&self, held: bool) {
         lock(&self.state).held = held;
+        self.errands.held.store(held, Ordering::Release);
         if !held {
             self.changed.notify_all();
         }
@@ -481,6 +562,18 @@ thread_local! {
     static SPAWNED: Cell<usize> = const { Cell::new(0) };
 }
 
+/// For the vmm's own tests: what would go wrong if a processor were held with an access half done.
+#[cfg(feature = "testing")]
+pub mod testing {
+    use super::{AtomicBool, Ordering};
+
+    pub(super) static HALVES: AtomicBool = AtomicBool::new(false);
+
+    pub fn leave_halves(leave: bool) {
+        HALVES.store(leave, Ordering::Relaxed);
+    }
+}
+
 /// What one run of a processor came to.
 enum Step {
     /// It left for an access or a call, which was done.
@@ -551,6 +644,10 @@ fn step(id: usize, vcpu: &mut VcpuFd, buses: &Buses) -> Step {
 /// second half of an access split across pages, the next element of a rep
 /// string), which is done as any access is, until KVM says it is held.
 fn settle(id: usize, vcpu: &mut VcpuFd, buses: &Buses) -> Option<Ending> {
+    #[cfg(feature = "testing")]
+    if testing::HALVES.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     vcpu.set_kvm_immediate_exit(1);
     let ending = loop {
         match step(id, vcpu, buses) {
@@ -579,7 +676,7 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
                     break Some(ending);
                 }
                 drop(vcpu);
-                match gate.park(id) {
+                match gate.park_with(id, |errand| errand(id, &lock(&cell))) {
                     Wanted::Stop => break None,
                     _ => continue,
                 }
