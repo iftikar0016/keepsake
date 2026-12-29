@@ -183,6 +183,7 @@ impl Saver {
             std::thread::Builder::new()
                 .name("virtax-saver".into())
                 .spawn(move || {
+                    let _vital = Vital;
                     taker.run(&links, pace, &over);
                     taker
                 })?,
@@ -307,6 +308,21 @@ impl Drop for Saver {
         self.links.cut();
         for link in self.sending.drain(..) {
             let _ = link.join();
+        }
+    }
+}
+
+/// Held by a thread without which the machine is saved no more. Should it panic, this vmm ends: the keepers would go on
+/// hearing that the machine lives, and nobody would hear from it again.
+struct Vital;
+
+impl Drop for Vital {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::error!(
+                "a thread that saves the machine panicked: it goes on from its last save elsewhere"
+            );
+            std::process::exit(1);
         }
     }
 }

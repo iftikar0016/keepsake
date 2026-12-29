@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use virtax_keeper::wire::{self, At, HEAD, Head, Kind, PAGE, Piece, SECTOR};
 
+use super::Vital;
 use super::pages::{Memory, SLICE};
 use crate::vm::bus::lock;
 use crate::vm::kept::gate::Bell;
@@ -235,7 +236,10 @@ impl Links {
                 let links = self.clone();
                 std::thread::Builder::new()
                     .name(format!("virtax-keeper-{index}"))
-                    .spawn(move || links.keep_up(index))
+                    .spawn(move || {
+                        let _vital = Vital;
+                        links.keep_up(index);
+                    })
             })
             .collect()
     }
