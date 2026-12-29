@@ -232,6 +232,7 @@ struct Side {
     keeper: PathBuf,
     memory: FakeMemory,
     directory: PathBuf,
+    shared: Option<Arc<Shared<Local, FakeProcesses>>>,
     working: Option<(
         CancellationToken,
         tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -272,6 +273,7 @@ impl Side {
         })
         .unwrap()
         .with_keeper(self.keeper.clone());
+        self.shared = Some(Arc::clone(&worker.shared));
         self.working = Some((stop.clone(), tokio::spawn(worker.work(stop))));
     }
 
@@ -395,6 +397,7 @@ impl Three {
                 keeper: keepers.serve(node),
                 memory: FakeMemory::default(),
                 directory: own,
+                shared: None,
                 working: None,
             };
             side.start().await;
@@ -1295,4 +1298,86 @@ async fn the_disks_are_open_and_the_claim_answered_before_the_cluster_agrees_and
     assert_eq!(three.sides[1].drops(), 0);
     assert!(three.sides[1].vmms("m").is_empty());
     three.end().await;
+}
+
+/// The connections callers have open to the machine go on only where they are known: what it sends on one nobody here saw
+/// opened is dropped, and a caller that only listens never opens it anew.
+#[tokio::test]
+async fn open_connections_told_before_a_takeover_are_known_before_the_machine_runs_also_when_its_first_start_fails()
+ {
+    // With a copy that stands by; with one that fails; and with none ready and a first start that fails.
+    for (late, fails, refuses) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let mut three = Three::standing_by().await;
+        let connection = crate::proto::PublicFlow::default();
+        three.sides[1]
+            .shared
+            .as_ref()
+            .unwrap()
+            .carried_here(&crate::proto::CarryRequest {
+                machine: String::from("m"),
+                from: String::from("worker-0"),
+                connections: Some(crate::proto::Connections {
+                    public: vec![connection],
+                    ..Default::default()
+                }),
+                left_behind_ms: 1000,
+                addresses: vec![String::from("10.64.0.3")],
+            })
+            .unwrap();
+        // More than one pass sees the machine before it is taken over, and after.
+        let starts = three.sides[1].processes.starts.clone();
+        let set = |flag: &std::sync::atomic::AtomicBool, to: bool| {
+            flag.store(to, std::sync::atomic::Ordering::SeqCst);
+        };
+        set(&starts.standby_late, late);
+        set(&starts.standby_fails, fails);
+        set(&starts.refusing, refuses);
+        let trying = async {
+            if refuses {
+                while !starts
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|did| did == "start")
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                set(&starts.refusing, false);
+            }
+        };
+        tokio::join!(three.goes_to(1), trying);
+        let events = starts.events.lock().unwrap().clone();
+        let mut known = false;
+        for did in &events {
+            match did.as_str() {
+                "m: 1 connections known" => known = true,
+                "start" | "go on" => {
+                    assert!(
+                        known,
+                        "it runs, and its connections are not known: {events:?}"
+                    )
+                }
+                other => panic!("{other}: {events:?}"),
+            }
+        }
+        if refuses {
+            let starts = events.iter().filter(|did| *did == "start").count();
+            assert!(starts > 1, "it was tried again: {events:?}");
+            assert_eq!(
+                events.last().map(String::as_str),
+                Some("start"),
+                "{events:?}"
+            );
+            assert!(
+                events.iter().filter(|did| did.contains("known")).count() > 1,
+                "made known again to a start that is tried again: {events:?}"
+            );
+        }
+        three.end().await;
+    }
 }

@@ -793,6 +793,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let nets = self.nets_of(id, wanted);
         // Left there: a start that fails is tried again.
         let told = self.noted_flows(id);
+        #[cfg(test)]
+        if let Some(connections) = told.as_ref().and_then(|told| told.connections.as_ref()) {
+            let count = connections.public.len() + connections.outside.len();
+            self.parts.processes.connections_known(&id.0, count);
+        }
         if let (Some(network), Some(told)) = (&self.parts.network, told) {
             let addresses = super::redirect::carried_for(id, &told.from, &told.addresses, &nets);
             let public = told

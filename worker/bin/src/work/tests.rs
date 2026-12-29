@@ -1330,6 +1330,8 @@ struct StartsOf {
     standby_late: std::sync::atomic::AtomicBool,
     /// The vmms that stand by fail to go on.
     standby_fails: std::sync::atomic::AtomicBool,
+    /// What these vmms were asked and their worker made ready, in order.
+    events: Mutex<Vec<String>>,
 }
 
 type Starts = Arc<StartsOf>;
@@ -1701,6 +1703,7 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::GoOnRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
+        self.6.events.lock().unwrap().push(String::from("go on"));
         if self
             .6
             .standby_fails
@@ -1754,6 +1757,7 @@ impl Vmm for FakeVmm {
         request: Request<vmm::StartRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
         self.6.gate.pass(overtaken::Step::Start).await;
+        self.6.events.lock().unwrap().push(String::from("start"));
         self.6
             .asked
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2347,6 +2351,11 @@ impl FakeProcesses {
 }
 
 impl Processes for FakeProcesses {
+    fn connections_known(&self, machine: &str, count: usize) {
+        let mut events = self.starts.events.lock().unwrap();
+        events.push(format!("{machine}: {count} connections known"));
+    }
+
     async fn settle(&self, settles: &crate::vmm::Settles) -> anyhow::Result<()> {
         self.settled.lock().unwrap().push(settles.clone());
         match self.settles_fail.load(std::sync::atomic::Ordering::SeqCst) {
