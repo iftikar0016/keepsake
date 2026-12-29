@@ -254,8 +254,10 @@ impl File for Real {
     }
 
     fn write_at(&self, at: u64, data: &[u8]) -> io::Result<()> {
+        let written = self.file.write_all_at(data, at);
+        // Not before the write: a flush at the same time, on another thread, would take the note and miss the data.
         self.changed.store(true, Ordering::Release);
-        self.file.write_all_at(data, at)
+        written
     }
 
     fn write_through(&self, at: u64, data: &[u8]) -> io::Result<()> {
@@ -267,7 +269,6 @@ impl File for Real {
     }
 
     fn wipe(&self) -> io::Result<()> {
-        self.changed.store(true, Ordering::Release);
         let size = self.size()?;
         if size == 0 {
             return Ok(());
@@ -281,11 +282,9 @@ impl File for Real {
                 size.cast_signed(),
             )
         };
-        if done == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        let error = io::Error::last_os_error();
+        self.changed.store(true, Ordering::Release);
+        if done == 0 { Ok(()) } else { Err(error) }
     }
 
     fn ahead(&self, at: u64, length: u64) -> io::Result<()> {
@@ -317,5 +316,34 @@ impl File for Real {
 
     fn size(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// One thread lays saves while another flushes: what is written during a flush is there for the next one to flush.
+    #[test]
+    fn what_is_written_during_a_flush_is_flushed_by_the_next() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let place = Dir::new(dir.path().to_owned()).unwrap();
+        let file = place.open_as("file", false, true).unwrap();
+        let data = vec![7; 512 << 20];
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| file.write_at(0, &data).unwrap());
+            while file.size().unwrap() == 0 {
+                std::hint::spin_loop();
+            }
+            assert!(!writer.is_finished());
+            file.sync().unwrap();
+            writer.join().unwrap();
+        });
+        assert!(
+            file.changed.load(Ordering::Acquire),
+            "the rest is never flushed"
+        );
     }
 }
