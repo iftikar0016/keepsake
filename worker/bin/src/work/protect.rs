@@ -729,8 +729,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         for id in stray(&self.parts.cluster.state()) {
             let machine = id.0.clone();
             match self.keeper(&Ask::Drop { machine }).await {
-                Ok(_) => {
+                Ok(Answer::Dropped) => {
                     tracing::info!(%id, "a machine that is kept here no more is forgotten by this worker's keeper")
+                }
+                Ok(other) => {
+                    tracing::warn!(%id, "a machine that is kept here no more is not forgotten yet by two of its keepers: {other:?}")
                 }
                 Err(error) => {
                     tracing::warn!(%id, "a machine that is kept here no more stays with the keeper: {error:#}")
