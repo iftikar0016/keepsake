@@ -1362,6 +1362,7 @@ impl FakeVmm {
                 confirmed: held.confirmed,
                 ..Default::default()
             }),
+            standby: None,
         }))
     }
 
