@@ -197,6 +197,8 @@ pub fn later(_state: &mut saved::State) -> std::time::Duration {
     std::time::Duration::ZERO
 }
 
+pub fn were_away(_vcpus: &[VcpuFd]) {}
+
 pub fn restore_processor(
     vcpu: &VcpuFd,
     saved: &saved::Processor,

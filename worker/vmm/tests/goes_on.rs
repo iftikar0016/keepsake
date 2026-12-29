@@ -6,24 +6,23 @@
 
 #![cfg(target_arch = "x86_64")]
 
+#[path = "goes_on/parts.rs"]
+mod parts;
+
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_userspace_memory_region};
-use tokio::io::AsyncReadExt;
+use parts::{COMMAND_LINE, DISK, Heard, Served, guest, kernel};
 use tokio::sync::mpsc;
-use tonic::{Request, Response, Status};
 use virtax_machine::{
     Block, BlockName, Blocks, Boot, By, Bytes, Machine, MachineId, Most, VolumeName,
 };
-use virtax_storage::storage_server::{self, StorageServer};
-use virtax_storage::{AttachAnswer, AttachRequest, DetachAnswer, DetachRequest, vhost};
 use virtax_vmm::fitting::{self, Fittings};
 use virtax_vmm::storage::Storage;
 use virtax_vmm::vm::kept::claim::Claim;
@@ -35,135 +34,7 @@ use vm_memory::bitmap::Bitmap;
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 
 const MEMORY: u64 = 96 << 20;
-const DISK: u64 = 8 << 20;
 const PAGE: usize = 4096;
-const PORT: u32 = 7000;
-
-/// A storage server that serves one volume from a file.
-#[derive(Clone)]
-struct Served {
-    file: Arc<File>,
-    vhost: PathBuf,
-    watcher: Arc<vhost::Watcher>,
-    listening: Arc<AtomicBool>,
-}
-
-struct FileBlock(Arc<File>);
-
-impl vhost::Block for FileBlock {
-    type Error = std::io::Error;
-
-    fn size(&self) -> u64 {
-        DISK
-    }
-    fn read(&self, at: u64, into: &mut [u8]) -> std::io::Result<()> {
-        self.0.read_exact_at(into, at)
-    }
-    fn write(&self, at: u64, data: &[u8]) -> std::io::Result<()> {
-        self.0.write_all_at(data, at)
-    }
-    fn write_zeroes(&self, at: u64, len: u64) -> std::io::Result<()> {
-        self.0.write_all_at(&vec![0; len as usize], at)
-    }
-    fn discard(&self, _at: u64, _len: u64) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn flush(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-struct Plenty;
-
-impl vhost::Room for Plenty {
-    fn free(&self) -> std::io::Result<vhost::Free> {
-        Ok(vhost::Free {
-            free: 1 << 40,
-            total: 1 << 40,
-        })
-    }
-}
-
-#[tonic::async_trait]
-impl storage_server::Storage for Served {
-    async fn attach(
-        &self,
-        request: Request<AttachRequest>,
-    ) -> Result<Response<AttachAnswer>, Status> {
-        let volume = request.into_inner().volume;
-        if !self.listening.swap(true, Ordering::SeqCst) {
-            let socket =
-                virtax_vmm::storage::socket(&self.vhost, &VolumeName::from(volume.as_str()));
-            let listener = UnixListener::bind(&socket).expect("the stand-in listens");
-            let (served, volume) = (self.clone(), volume.clone());
-            std::thread::spawn(move || {
-                while let Ok((stream, _)) = listener.accept() {
-                    let (served, volume) = (served.clone(), volume.clone());
-                    std::thread::spawn(move || {
-                        let around = vhost::Around {
-                            channel: &vhost::Channel::default(),
-                            watcher: &served.watcher,
-                            volume: &volume,
-                            mapped: &Arc::new(vhost::Mapped::default()),
-                        };
-                        let block = Arc::new(FileBlock(served.file.clone()));
-                        let _ = vhost::serve(stream, block, [7; vhost::ID_BYTES], 4, around);
-                    });
-                }
-            });
-        }
-        Ok(Response::new(AttachAnswer {
-            attached: volume,
-            ..Default::default()
-        }))
-    }
-
-    async fn detach(
-        &self,
-        request: Request<DetachRequest>,
-    ) -> Result<Response<DetachAnswer>, Status> {
-        Ok(Response::new(DetachAnswer {
-            detached: request.into_inner().volume,
-            ..Default::default()
-        }))
-    }
-}
-
-/// An archive as the kernel unpacks it before it starts anything: `/init`, and the console it opens for it.
-fn initramfs(init: &[u8]) -> Vec<u8> {
-    let mut archive = Vec::new();
-    let mut add = |name: &str, mode: u32, device: (u32, u32), data: &[u8]| {
-        let fields = [
-            1,
-            mode,
-            0,
-            0,
-            1,
-            0,
-            data.len() as u32,
-            0,
-            0,
-            device.0,
-            device.1,
-            name.len() as u32 + 1,
-            0,
-        ];
-        archive.extend_from_slice(b"070701");
-        for field in fields {
-            archive.extend_from_slice(format!("{field:08x}").as_bytes());
-        }
-        archive.extend_from_slice(name.as_bytes());
-        archive.push(0);
-        archive.resize(archive.len().next_multiple_of(4), 0);
-        archive.extend_from_slice(data);
-        archive.resize(archive.len().next_multiple_of(4), 0);
-    };
-    add("dev", 0o040_755, (0, 0), b"");
-    add("dev/console", 0o020_600, (5, 1), b"");
-    add("init", 0o100_755, (0, 0), init);
-    add("TRAILER!!!", 0, (0, 0), b"");
-    archive
-}
 
 /// What the test leaves out or does wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +99,7 @@ impl Keeper {
         std::fs::write(self.dir.join("disk-0.map"), map).unwrap();
         std::fs::write(
             self.dir.join("state"),
-            virtax_vmm::saved::encode(&save.state),
+            prost::Message::encode_to_vec(&save.state),
         )
         .unwrap();
     }
@@ -353,103 +224,6 @@ impl Saver {
     }
 }
 
-/// What was heard of the machine, over all of its runs. Each number must be higher than any heard before: the machine knows
-/// of all that it ever said.
-#[derive(Default)]
-struct Heard {
-    beat: AtomicU64,
-    counted: AtomicU64,
-    /// How often a run was heard over vsock.
-    connected: AtomicU64,
-    wrong: Mutex<Option<String>>,
-    text: Mutex<String>,
-    up: AtomicBool,
-    /// What reads the console of the run there is.
-    reads: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// How far each of the machine's workers was at the newest beat.
-    workers: Mutex<BTreeMap<String, u64>>,
-}
-
-impl Heard {
-    fn wrong(&self, what: String) {
-        self.wrong.lock().unwrap().get_or_insert(what);
-    }
-
-    /// Reads the console of one run until it ends. What the runs write is one text: a run begins right after the last byte
-    /// that was let go of the run before.
-    fn console(
-        self: Arc<Self>,
-        mut written: virtax_vmm::vm::serial::Written,
-    ) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            while let Some(bytes) = written.blocking_recv() {
-                let mut text = self.text.lock().unwrap();
-                text.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(end) = text.find('\n') {
-                    let line: String = text.drain(..=end).collect();
-                    self.line(line.trim());
-                }
-            }
-        })
-    }
-
-    fn line(&self, line: &str) {
-        let whole = line.rsplit_once('#').filter(|(said, sum)| {
-            let real = said.bytes().fold(0u32, |sum, byte| {
-                sum.wrapping_mul(31).wrapping_add(byte.into())
-            });
-            u32::from_str_radix(sum, 16) == Ok(real)
-        });
-        let Some((said, _)) = whole else {
-            // The kernel's own, before the guest's first word.
-            if !self.up.load(Ordering::SeqCst) {
-                return;
-            }
-            self.wrong(format!(
-                "the console has a line that nobody wrote: {line:?}"
-            ));
-            return;
-        };
-        self.up.store(true, Ordering::SeqCst);
-        if said.starts_with("broken") {
-            self.wrong(said.to_owned());
-        }
-        let mut words = said.split(' ');
-        if words.next() != Some("beat") {
-            return;
-        }
-        let beat: u64 = words.next().unwrap().parse().unwrap();
-        let before = self.beat.swap(beat, Ordering::SeqCst);
-        if beat <= before {
-            self.wrong(format!(
-                "the console said beat {beat} after {before}: the machine forgot what it said"
-            ));
-        }
-        let mut workers = self.workers.lock().unwrap();
-        for word in words {
-            let (name, count) = word.split_once('=').unwrap();
-            workers.insert(name.to_owned(), count.parse().unwrap());
-        }
-    }
-
-    async fn socket(self: Arc<Self>, connector: virtax_vmm::vm::virtio::vsock::Connector) {
-        let Ok(mut stream) = connector.connect_when_listening(PORT).await else {
-            return;
-        };
-        self.connected.fetch_add(1, Ordering::SeqCst);
-        let mut bytes = [0; 8];
-        while stream.read_exact(&mut bytes).await.is_ok() {
-            let count = u64::from_le_bytes(bytes);
-            let before = self.counted.swap(count, Ordering::SeqCst);
-            if count <= before {
-                self.wrong(format!(
-                    "vsock said {count} after {before}: the machine forgot what it said"
-                ));
-            }
-        }
-    }
-}
-
 struct Try {
     runtime: tokio::runtime::Runtime,
     machine: Machine,
@@ -463,46 +237,10 @@ impl Try {
     fn new(cpus: u32) -> Self {
         // In memory, as what is measured is not this server's disk.
         let dir = tempfile::tempdir_in("/dev/shm").unwrap();
-        let init = dir.path().join("init");
-        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/goes_on/guest.c");
-        let compiled = std::process::Command::new("cc")
-            .args(["-O2", "-mavx2", "-static", "-o"])
-            .arg(&init)
-            .arg(source)
-            .status()
-            .expect("a C compiler");
-        assert!(compiled.success());
-        let archive = dir.path().join("initramfs");
-        std::fs::write(&archive, initramfs(&std::fs::read(&init).unwrap())).unwrap();
+        let archive = guest(dir.path());
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let volume = dir.path().join("volume");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&volume)
-            .unwrap();
-        file.set_len(DISK).unwrap();
-        let vhosts = dir.path().join("vhost");
-        std::fs::create_dir(&vhosts).unwrap();
-        let served = Served {
-            file: Arc::new(file),
-            vhost: vhosts,
-            watcher: vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
-            listening: Arc::default(),
-        };
-        let socket = dir.path().join("blocks.sock");
-        let router = tonic::transport::Server::builder().add_service(StorageServer::new(served));
-        let listening = socket.clone();
-        runtime.spawn(async move {
-            virtax_program::serve_unix(router, &listening, Default::default()).await
-        });
-        while !socket.exists() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let socket = Served::serve(dir.path(), runtime.handle());
         let storage = Storage::new(&socket, runtime.handle().clone());
-        let kernel = std::env::var("VIRTAX_TRY_KERNEL")
-            .unwrap_or_else(|_| "/usr/share/virtax/guest/bzImage".into());
         Self {
             runtime,
             machine: Machine {
@@ -528,8 +266,8 @@ impl Try {
             },
             storage,
             boot: fitting::Boot::Kernel {
-                kernel: kernel.into(),
-                command_line: "console=ttyS0 quiet panic=-1".into(),
+                kernel: kernel().into(),
+                command_line: COMMAND_LINE.into(),
                 initramfs: Some(archive.display().to_string().into()),
             },
             dir,
@@ -791,4 +529,81 @@ fn what_is_left_out_of_a_save_is_noticed() {
             "{broken:?} went unnoticed"
         );
     }
+}
+
+/// Whether it was gone for a moment or for hours, the machine's clock is right as it goes on, and its timers go on.
+#[test]
+#[ignore = "needs /dev/kvm, a C compiler and the guest's kernel (VIRTAX_TRY_KERNEL)"]
+fn a_machine_that_was_gone_for_hours_has_the_right_time() {
+    const GONE: u64 = 3 * 3600;
+    let _alone = ALONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let trial = Try::new(2);
+    let (vm, _fittings, _ended) = trial.booted();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let right = |by: u64, when: &str| {
+        let (says, is) = (trial.heard.wall.load(Ordering::SeqCst), now() + by);
+        assert!(
+            says.abs_diff(is) <= 1,
+            "{when} it says {says}, and it is {is}"
+        );
+    };
+    right(0, "before");
+    vm.exchange_for_kept(&trial.machine, &trial.kept(false))
+        .unwrap();
+    let mut keeper = Keeper::new(&trial.dir.path().join("keeper"));
+    let subject = vm.subject(&trial.machine, String::new()).unwrap();
+    let mut saver = Saver::new(subject, Broken::Nothing, 0);
+    let mut save = saver.take(true).unwrap();
+    drop(saver);
+    vm.going();
+    drop(vm);
+    // The save was taken hours ago.
+    let chips = save.state.chips.as_mut().unwrap();
+    let at = std::mem::offset_of!(kvm_bindings::kvm_clock_data, realtime);
+    let realtime = &mut chips.clock[at..at + 8];
+    let taken = u64::from_ne_bytes((&*realtime).try_into().unwrap());
+    assert!(
+        taken / 1_000_000_000 >= now() - 60,
+        "the save knows its time"
+    );
+    realtime.copy_from_slice(&(taken - GONE * 1_000_000_000).to_ne_bytes());
+    keeper.lay_down(&save);
+    let kept = trial.kept(true);
+    let claim = Claim::new(&kept.goes_on.as_ref().unwrap().from);
+    let state = claim.state().unwrap();
+    let fittings = trial.fittings(Some(kept));
+    let (vm, _ended) = trial
+        .up(&fittings, |setup| {
+            Vm::start_paused(setup, Beginning::GoOn(Box::new(state), &claim))
+        })
+        .unwrap();
+    let before = trial.heard.workers.lock().unwrap().clone();
+    let subject = vm.subject(&trial.machine, String::new()).unwrap();
+    let mut saver = Saver::new(subject, Broken::Nothing, 1);
+    vm.go_on();
+    let went_on = || {
+        let workers = trial.heard.workers.lock().unwrap();
+        workers
+            .iter()
+            .all(|(name, done)| name == "socket" || *done > before[name] + 5)
+    };
+    let began = Instant::now();
+    while !went_on() {
+        assert!(began.elapsed() < Duration::from_secs(20), "it stands still");
+        std::thread::sleep(Duration::from_millis(5));
+        let save = saver.take(false).unwrap();
+        keeper.lay_down(&save);
+        saver.let_go(saver.number);
+    }
+    // This server's clock did not go on by those hours, and the machine's did.
+    right(GONE, "after");
+    assert_eq!(*trial.heard.wrong.lock().unwrap(), None);
+    drop(saver);
 }

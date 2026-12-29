@@ -774,7 +774,9 @@ impl Shared {
             return Err(Status::failed_precondition("the machine is not protected"));
         }
         let done = vm.unprotect(&held.machine, &held.fittings);
-        held.fittings.kept = None;
+        if vm.kept_now().is_none() {
+            held.fittings.kept = None;
+        }
         done.map_err(|error| Status::unavailable(format!("{error:#}")))
     }
 
@@ -2227,9 +2229,9 @@ impl vmm_server::Vmm for Orders {
                         return Ok(Some(reply));
                     }
                     if late {
-                        shared.unprotect(held)?;
+                        // Its keepers may have most of it: it is given up only as any protected machine is.
                         return Err(Status::unavailable(format!(
-                            "the machine is not protected: two keepers did not have it within {PROTECTING:?}"
+                            "the machine is not protected yet: two keepers did not have it within {PROTECTING:?}; it goes on until they do or it is protected no more"
                         )));
                     }
                     Ok(None)

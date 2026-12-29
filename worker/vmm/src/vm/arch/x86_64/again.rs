@@ -172,14 +172,30 @@ mod tests {
         time("all", &mut || {
             save_again(&vcpu, &host, &mut known).expect("read");
         });
-        time("mp_state", &mut || drop(vcpu.get_mp_state()));
-        time("regs", &mut || drop(vcpu.get_regs()));
-        time("sregs", &mut || drop(vcpu.get_sregs()));
-        time("xsave", &mut || drop(vcpu.get_xsave()));
-        time("xcrs", &mut || drop(vcpu.get_xcrs()));
-        time("debug_regs", &mut || drop(vcpu.get_debug_regs()));
-        time("lapic", &mut || drop(vcpu.get_lapic()));
-        time("events", &mut || drop(vcpu.get_vcpu_events()));
+        time("mp_state", &mut || {
+            let _ = vcpu.get_mp_state();
+        });
+        time("regs", &mut || {
+            let _ = vcpu.get_regs();
+        });
+        time("sregs", &mut || {
+            let _ = vcpu.get_sregs();
+        });
+        time("xsave", &mut || {
+            let _ = vcpu.get_xsave();
+        });
+        time("xcrs", &mut || {
+            let _ = vcpu.get_xcrs();
+        });
+        time("debug_regs", &mut || {
+            let _ = vcpu.get_debug_regs();
+        });
+        time("lapic", &mut || {
+            let _ = vcpu.get_lapic();
+        });
+        time("events", &mut || {
+            let _ = vcpu.get_vcpu_events();
+        });
         time("clock", &mut || drop(vm.get_clock()));
         time("chips", &mut || {
             drop(super::super::chips_early(&vm, &super::super::Irqchip))

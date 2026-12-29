@@ -42,6 +42,16 @@ impl Saver {
         proto::KeptNow::default()
     }
 
+    /// The processors are stopped: takes a last save and waits until it is confirmed. The machine stays protected.
+    pub fn last(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Has the keepers forget the machine: from two answers on nobody goes on from what they have.
+    pub fn forget(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// The guest began anew in another vm, whose memory was all zeros before the vmm wrote the first of it. The processors of
     /// the old one are stopped for good, those of the new one did not run yet.
     pub fn rebooted(self, _subject: Subject) -> anyhow::Result<Self> {

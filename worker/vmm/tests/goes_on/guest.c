@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -129,8 +130,14 @@ static void disk(int which) {
         if (pwrite(file, buffer, 4096, ((uint64_t)which * BLOCKS + to) * 4096) != 4096) broken("write", to, turn);
         want[to] = turn;
         if (pread(file, buffer, 4096, ((uint64_t)which * BLOCKS + from) * 4096) != 4096) broken("read", from, turn);
-        for (int i = 0; i < WORDS; i++)
-            if (buffer[i] != mix(want[from] * WORDS + i)) broken("disk", from << 16 | i, want[from]);
+        for (int i = 0; i < WORDS; i++) {
+            if (buffer[i] == mix(want[from] * WORDS + i)) continue;
+            // Said with it: of which turn it is instead.
+            uint64_t is = turn;
+            while (is && buffer[i] != mix(is * WORDS + i)) is--;
+            errno = is;
+            broken("disk", (uint64_t)which << 32 | from << 16 | i, want[from]);
+        }
         shared->done[DISK + which]++;
     }
 }
@@ -157,7 +164,10 @@ int main(int count, char **words) {
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
     mount("proc", "/proc", "proc", 0, 0);
     console = open("/dev/ttyS0", O_RDWR | O_NOCTTY);
-    if (console < 0) return 1;
+    struct termios plain;
+    if (console < 0 || tcgetattr(console, &plain)) return 1;
+    plain.c_lflag &= ~(ECHO | ICANON);
+    tcsetattr(console, TCSANOW, &plain);
     say("up");
     shared = mmap(0, 4096, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     for (int worker = 0; worker < WORKERS; worker++) {
@@ -181,7 +191,9 @@ int main(int count, char **words) {
         uint64_t done[WORKERS];
         for (int worker = 0; worker < WORKERS; worker++) done[worker] = shared->done[worker];
         fcntl(console, F_SETFL, 0);
-        say("beat %llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu", (long long)beat, names[0], (long long)done[0],
+        struct timespec wall;
+        clock_gettime(CLOCK_REALTIME, &wall);
+        say("beat %llu wall=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu", (long long)beat, (long long)wall.tv_sec, names[0], (long long)done[0],
             names[1], (long long)done[1], names[2], (long long)done[2], names[3], (long long)done[3], names[4], (long long)done[4],
             names[5], (long long)done[5], names[6], (long long)done[6]);
         fcntl(console, F_SETFL, O_NONBLOCK);

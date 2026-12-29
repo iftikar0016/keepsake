@@ -51,6 +51,10 @@ pub trait Function: Send {
     fn exchange(&mut self, _make: &mut Exchange<'_>) -> anyhow::Result<Ending> {
         anyhow::bail!("{} cannot be exchanged", self.label().shown())
     }
+    /// Quiets the function and has what it wrote by itself put into its volume. It stays quiet until it is thawed.
+    fn settle(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Takes out what serves the function, for the machine's next run: the function is of no use any more.
     fn take_backend(&mut self) -> Option<Box<dyn Backend>> {
         None
@@ -573,6 +577,11 @@ impl Root {
 
     pub fn quiesce(&mut self) -> anyhow::Result<()> {
         self.functions().try_for_each(|function| function.quiesce())
+    }
+
+    /// Has what each function wrote by itself put into its volume; they stay quiet until they are thawed.
+    pub fn settle(&mut self) -> anyhow::Result<()> {
+        self.functions().try_for_each(|function| function.settle())
     }
 
     pub fn thaw(&mut self) {

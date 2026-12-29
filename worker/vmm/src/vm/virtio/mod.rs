@@ -1437,6 +1437,14 @@ impl Function for Transport {
         Self::exchange(self, make)
     }
 
+    fn settle(&mut self) -> anyhow::Result<()> {
+        if self.label.kind != saved::Kind::Block {
+            return Ok(());
+        }
+        Self::quiesce(self)?;
+        self.backend.settle()
+    }
+
     fn take_backend(&mut self) -> Option<Box<dyn Backend>> {
         Some(std::mem::replace(&mut self.backend, Box::new(Nothing)))
     }

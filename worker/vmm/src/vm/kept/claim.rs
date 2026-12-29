@@ -33,7 +33,7 @@ impl Claim {
         let path = self.path("state");
         let bytes =
             std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        let mut state = crate::saved::decode(&bytes)
+        let mut state = <saved::State as prost::Message>::decode(&bytes[..])
             .with_context(|| format!("{} is not a machine's state", path.display()))?;
         super::state::whole(&mut state);
         Ok(state)
@@ -140,7 +140,8 @@ fn fill(path: &Path, guest: &GuestMemoryMmap) -> anyhow::Result<u64> {
     Ok(filled.into_inner())
 }
 
-/// Makes a machine's memory zeros again, whatever an earlier run left there.
+/// Makes a machine's memory zeros again, whatever an earlier run left there. For the host module's memory, given back before:
+/// what is not zeros then is of a layer below, and reading what is takes no memory.
 pub fn wipe(guest: &GuestMemoryMmap) {
     let next = AtomicUsize::new(0);
     let pieces: Vec<(usize, usize)> = guest
@@ -232,5 +233,18 @@ mod tests {
         );
         assert!(packets(&bytes, 1).is_err());
         assert!(packets(&bytes[..bytes.len() - 1], 2).is_err());
+    }
+
+    /// Not a check of anything: says how long 1 GiB takes, none of it zeros.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_gibibyte_takes() {
+        let backing = crate::vm::memory::Backing::Plain;
+        let made = crate::vm::memory::make(&backing, 1 << 30, 0).unwrap();
+        let file = tempfile::NamedTempFile::new_in("/dev/shm").unwrap();
+        std::fs::write(file.path(), vec![1u8; 1 << 30]).unwrap();
+        let began = std::time::Instant::now();
+        assert_eq!(fill(file.path(), &made.guest).unwrap(), 1 << 30);
+        println!("1 GiB is taken in after {:?}", began.elapsed());
     }
 }

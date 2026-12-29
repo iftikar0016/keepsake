@@ -21,7 +21,7 @@ use crate::vm::bus::lock;
 use crate::vm::virtio::tap::Queues;
 use crate::vm::virtio::vhost_user::VhostUserBlock;
 use crate::vm::virtio::{Backend, Ending, Label, net};
-use crate::vm::{Built, How, Setup, Shape, Vm, Wanted, comeback, fits_here};
+use crate::vm::{arch, Built, How, Setup, Shape, Vm, Wanted, comeback, fits_here};
 
 fn block_label(block: &Block) -> Label {
     Label {
@@ -133,10 +133,13 @@ impl Vm {
         // had passed. A machine without it finds the time gone by, as one whose processors were not run for so long.
         let gap = match comeback::known(&built.guest)? {
             true => None,
-            false => Some(crate::vm::arch::later(&mut state)),
+            false => Some(arch::later(&mut state)),
         };
         built.hold_back();
         built.set(&state)?;
+        if gap.is_some() {
+            arch::were_away(&built.vcpus);
+        }
         {
             let root = lock(&built.root);
             for (net, packets) in nets.iter().zip(packets) {
@@ -205,7 +208,7 @@ impl Vm {
                 Ok(())
             }
             Err(error) => {
-                if let Err(undone) = self.exchange_back(machine, fittings) {
+                if let Err(undone) = self.exchange_back(machine, fittings, true) {
                     tracing::error!(
                         error = format!("{undone:#}"),
                         "a machine that could not be protected does not have its devices back as they were"
@@ -224,19 +227,27 @@ impl Vm {
             .collect()
     }
 
-    /// Protects the machine no more. It stands still while its last save is confirmed and what its disks were told to write is
-    /// written to its volumes.
+    /// Protects the machine no more. It stands still while its last save is confirmed, what its disks were told to write is
+    /// written to its volumes, and two of its keepers forget it: in this order, as nobody may go on from what the keepers have
+    /// once the machine writes to its volumes itself. If any of it fails the machine goes on protected.
     pub fn unprotect(&self, machine: &Machine, fittings: &Fittings) -> anyhow::Result<()> {
-        let saver = lock(&self.saver)
-            .take()
-            .context("the machine is not protected")?;
+        let mut saver = lock(&self.saver);
+        let kept = saver.as_ref().context("the machine is not protected")?;
         let _ = self.processors.pause();
-        let ended = saver.end();
-        let back = self.exchange_back(machine, fittings);
-        self.processors.resume();
-        ended
+        let over = kept
+            .last()
             .context("the machine's last save is not confirmed")
-            .and(back)
+            .and_then(|()| lock(&self.root).settle())
+            .and_then(|()| kept.forget());
+        if let Err(error) = over {
+            lock(&self.root).thaw();
+            self.processors.resume();
+            return Err(error.context("the machine goes on protected"));
+        }
+        drop(saver.take());
+        let back = self.exchange_back(machine, fittings, false);
+        self.processors.resume();
+        back
     }
 
     /// Exchanges the machine's disks and nets for those made for a protected one, while it runs.
@@ -278,13 +289,21 @@ impl Vm {
         Ok(())
     }
 
-    /// Gives the machine back the disks and nets any machine has, where it has others.
-    fn exchange_back(&self, machine: &Machine, fittings: &Fittings) -> anyhow::Result<()> {
+    /// Gives the machine back the disks and nets any machine has, where it has others. With `settle`, what the disks wrote by
+    /// themselves is written to their volumes first.
+    fn exchange_back(
+        &self,
+        machine: &Machine,
+        fittings: &Fittings,
+        settle: bool,
+    ) -> anyhow::Result<()> {
         let mut first = Ok(());
         for block in machine.blocks.iter() {
             let leaving = self.maker.leaving.clone();
             let back = self.exchange(&block_label(block), &mut |old| {
-                old.settle()?;
+                if settle {
+                    old.settle()?;
+                }
                 let lease = old.lease().context("the block gives up no volume")?;
                 Ok(Box::new(
                     VhostUserBlock::new(lease, block.name.clone(), self.maker.queues())?

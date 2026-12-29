@@ -603,6 +603,16 @@ pub fn later(state: &mut saved::State) -> std::time::Duration {
     gap
 }
 
+/// Tells the machine's clock that its processors were away for a while, so that its kernel does not take the time that went by
+/// for a processor that hangs. A processor whose kernel does not use the clock has nowhere to be told.
+pub fn were_away(vcpus: &[VcpuFd]) {
+    for vcpu in vcpus {
+        if let Err(error) = vcpu.kvmclock_ctrl() {
+            tracing::debug!(%error, "a processor is not told that it was away");
+        }
+    }
+}
+
 pub fn restore_chips(
     vm: &VmFd,
     _irqchip: &super::Irqchip,
