@@ -1,32 +1,39 @@
 //! What a machine goes on from: the directory in which its server's keeper laid down the newest save.
 
 use std::fs::File;
-use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Context;
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 
+use super::copy::Copy;
 use crate::proto::saved;
 use crate::vm::memory::GuestMemoryMmap;
 
-/// How much of the memory a thread takes at a time. Read into a buffer that fits a processor's own cache, looked at there.
+/// How much of the memory a thread looks at at a time.
 const PIECE: usize = 256 << 10;
 const PAGE: usize = 4096;
 static ZEROS: [u8; PAGE] = [0; PAGE];
 /// More than these only wait for the memory itself.
 const THREADS: usize = 8;
 
-pub struct Claim(PathBuf);
+pub struct Claim {
+    dir: PathBuf,
+    /// Whether this vmm tried before to have the machine ready, so that its memory may hold something of it.
+    pub after_a_try: bool,
+}
 
 impl Claim {
     pub fn new(from: &str) -> Self {
-        Self(PathBuf::from(from))
+        Self {
+            dir: PathBuf::from(from),
+            after_a_try: false,
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        self.dir.join(name)
     }
 
     pub fn state(&self) -> anyhow::Result<saved::State> {
@@ -55,12 +62,23 @@ impl Claim {
         packets(&bytes, nets).with_context(|| format!("{} is broken", path.display()))
     }
 
-    /// Fills the machine's memory, which is all zeros. Pages of zeros are left alone, so that they take no memory. The pages
-    /// are not marked as written: the keepers have them. How many bytes were not zeros.
-    pub fn fill(&self, guest: &GuestMemoryMmap) -> anyhow::Result<u64> {
+    /// The machine's memory: as of the claimed save until the first save of whoever goes on.
+    pub fn memory(&self) -> anyhow::Result<File> {
         let path = self.path("memory");
-        fill(&path, guest).with_context(|| format!("cannot take in {}", path.display()))
+        File::open(&path).with_context(|| format!("cannot open {}", path.display()))
     }
+
+    /// Fills the machine's memory, which is all zeros. The pages are not marked as written: the keepers have them. How many
+    /// bytes are on pages that are not zeros.
+    pub fn fill(&self, guest: &GuestMemoryMmap) -> anyhow::Result<u64> {
+        fill(&self.memory()?, guest)
+    }
+}
+
+fn fill(file: &File, guest: &GuestMemoryMmap) -> anyhow::Result<u64> {
+    let mut copy = Copy::new(guest);
+    copy.read(file, u64::MAX)?;
+    Ok(copy.bytes())
 }
 
 fn packets(mut bytes: &[u8], nets: usize) -> anyhow::Result<Vec<Vec<Vec<u8>>>> {
@@ -82,62 +100,6 @@ fn packets(mut bytes: &[u8], nets: usize) -> anyhow::Result<Vec<Vec<Vec<u8>>>> {
         bytes = rest;
     }
     Ok(packets)
-}
-
-fn fill(path: &Path, guest: &GuestMemoryMmap) -> anyhow::Result<u64> {
-    let file = File::open(path)?;
-    let mut pieces = Vec::new();
-    let mut offset = 0u64;
-    for region in guest.iter() {
-        let size = usize::try_from(region.len())?;
-        for at in (0..size).step_by(PIECE) {
-            // The address as a number, for the threads: each piece is one thread's alone.
-            let to = region.as_ptr().addr() + at;
-            pieces.push((offset + at as u64, to, PIECE.min(size - at)));
-        }
-        offset += region.len();
-    }
-    anyhow::ensure!(
-        file.metadata()?.len() == offset,
-        "it holds {} bytes, and the machine has {offset}",
-        file.metadata()?.len()
-    );
-    let (next, filled) = (AtomicUsize::new(0), AtomicU64::new(0));
-    let work = || -> std::io::Result<()> {
-        let mut buffer = vec![0u8; PIECE];
-        while let Some(&(offset, to, size)) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let buffer = &mut buffer[..size];
-            file.read_exact_at(buffer, offset)?;
-            for (number, page) in buffer.chunks(PAGE).enumerate() {
-                if *page == ZEROS[..page.len()] {
-                    continue;
-                }
-                // SAFETY: the page lies within the region that the piece was cut from, which is mapped as long as `guest`
-                // lives; nobody else writes there, as the machine has no processor running and no device started.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        page.as_ptr(),
-                        std::ptr::with_exposed_provenance_mut::<u8>(to + number * PAGE),
-                        page.len(),
-                    );
-                }
-                filled.fetch_add(page.len() as u64, Ordering::Relaxed);
-            }
-        }
-        Ok(())
-    };
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    std::thread::scope(|scope| {
-        let working: Vec<_> = (0..threads.min(THREADS))
-            .map(|_| scope.spawn(work))
-            .collect();
-        working.into_iter().try_for_each(|working| {
-            working
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("a thread panicked")))
-        })
-    })?;
-    Ok(filled.into_inner())
 }
 
 /// Makes a machine's memory zeros again, whatever an earlier run left there. For the host module's memory, given back before:
@@ -196,7 +158,7 @@ mod tests {
         }
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), &memory).unwrap();
-        assert_eq!(fill(file.path(), &guest).unwrap(), 6 * PAGE as u64);
+        assert_eq!(fill(file.as_file(), &guest).unwrap(), 6 * PAGE as u64);
         let read = || {
             let mut read = vec![0u8; low + high];
             let (first, second) = read.split_at_mut(low);
@@ -215,7 +177,7 @@ mod tests {
         wipe(&guest);
         assert!(read().iter().all(|byte| *byte == 0));
         std::fs::write(file.path(), &memory[1..]).unwrap();
-        assert!(fill(file.path(), &guest).is_err(), "of another size");
+        assert!(fill(file.as_file(), &guest).is_err(), "of another size");
     }
 
     #[test]
@@ -244,7 +206,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new_in("/dev/shm").unwrap();
         std::fs::write(file.path(), vec![1u8; 1 << 30]).unwrap();
         let began = std::time::Instant::now();
-        assert_eq!(fill(file.path(), &made.guest).unwrap(), 1 << 30);
+        assert_eq!(fill(file.as_file(), &made.guest).unwrap(), 1 << 30);
         println!("1 GiB is taken in after {:?}", began.elapsed());
     }
 }

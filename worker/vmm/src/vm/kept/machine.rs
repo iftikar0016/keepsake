@@ -11,18 +11,19 @@ use virtax_machine::{Block, Machine, Net};
 
 use super::claim::Claim;
 use super::disk::{Disk, Written};
-use super::gate::Kept as _;
-use super::saver::{Saver, Subject};
+use super::gate::{Bell, Kept as _};
+use super::saver::{Saver, Subject, pages};
 use super::state::{Processors, Reader};
 use super::{Device, Kit, Part};
 use crate::fitting::Fittings;
 use crate::proto::{self, saved};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
+use crate::vm::refill::Refill;
 use crate::vm::virtio::tap::Queues;
 use crate::vm::virtio::vhost_user::VhostUserBlock;
 use crate::vm::virtio::{Backend, Ending, Label, net};
-use crate::vm::{Built, How, Setup, Shape, Vm, Wanted, arch, comeback, fits_here};
+use crate::vm::{Built, How, Setup, Shape, Steps, Vm, Wanted, arch, comeback, fits_here};
 
 /// The longest a machine that goes on is held for its memory to be put in its processors' sight.
 const IN_SIGHT: Duration = Duration::from_millis(150);
@@ -48,20 +49,15 @@ fn scratch(kept: &proto::Kept, number: usize) -> anyhow::Result<std::path::PathB
     Ok(Path::new(&kept.scratch).join(format!("disk-{number}")))
 }
 
-/// The disks and nets a machine goes on from a save with.
-fn kit(
+/// The disks a machine goes on from a save with, all of them opened at once.
+fn disks(
     machine: &Machine,
-    fittings: &Fittings,
+    kept: &proto::Kept,
     storage: &Storage,
     shape: &Shape,
     claim: &Claim,
-) -> anyhow::Result<Kit> {
-    let kept = fittings
-        .kept
-        .as_ref()
-        .context("nothing says how the machine is protected")?;
-    let mut kit = Kit::default();
-    for (number, block) in machine.blocks.iter().enumerate() {
+) -> anyhow::Result<Vec<(Label, Box<dyn Backend>)>> {
+    let open = |number: usize, block: &Block| -> anyhow::Result<(Label, Box<dyn Backend>)> {
         let queues = shape
             .blocks
             .iter()
@@ -78,8 +74,35 @@ fn kit(
             },
         )
         .with_context(|| format!("cannot go on with the block {}", block.name))?;
-        kit.devices.push((block_label(block), Box::new(disk)));
-    }
+        Ok((block_label(block), Box::new(disk)))
+    };
+    let open = &open;
+    std::thread::scope(|scope| {
+        let opening: Vec<_> = machine
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(number, block)| scope.spawn(move || open(number, block)))
+            .collect();
+        opening
+            .into_iter()
+            .map(|opening| {
+                opening
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("opening a disk panicked"))?
+            })
+            .collect()
+    })
+}
+
+/// The nets a machine goes on from a save with. They carry nothing before it does.
+fn nets(
+    machine: &Machine,
+    fittings: &Fittings,
+    shape: &Shape,
+    bell: &Bell,
+) -> anyhow::Result<Vec<(Label, Box<dyn Backend>)>> {
+    let mut nets: Vec<(Label, Box<dyn Backend>)> = Vec::new();
     for net in &machine.nets {
         let tap = fittings
             .taps
@@ -96,16 +119,89 @@ fn kit(
             net::mac(address),
             tap.largest.bytes(),
             Arc::new(taps),
-            kit.bell.clone(),
+            bell.clone(),
             true,
         )
         .with_context(|| format!("cannot go on with the net {}", net.name))?;
-        kit.devices.push((net_label(net), Box::new(device)));
+        nets.push((net_label(net), Box::new(device)));
     }
-    Ok(kit)
+    Ok(nets)
 }
 
 impl Built {
+    /// Builds a machine that runs elsewhere, as `state` shows it, with all but its disks, so that it can go on here soon. Its
+    /// memory is to be laid by a `Copy`.
+    pub(in crate::vm) fn standing(
+        setup: Setup<'_>,
+        shape: Shape,
+        state: &saved::State,
+    ) -> anyhow::Result<Self> {
+        fits_here(state, shape.room.cpus)?;
+        let mut kit = Kit {
+            disks_later: true,
+            ..Kit::default()
+        };
+        kit.devices = nets(setup.machine, setup.fittings, &shape, &kit.bell)?;
+        let mut built = Self::make(setup, shape, false, kit)?;
+        // How KVM's tables of the memory are built hangs on what the processors show.
+        built.set_processors(state)?;
+        if let (Some(helper), Some(first)) = (built.helper.take(), built.vcpus.first()) {
+            match arch::follow(&helper, first) {
+                Ok(()) => built.refill = Some(Refill::idle(helper)),
+                Err(error) => {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "the memory is not put in sight ahead of time: each page will cost its first touch a fault"
+                    );
+                    built.helper = Some(helper);
+                }
+            }
+        }
+        // On from the start: turning it on later takes the longer, the more memory is in sight.
+        pages::log(&built.vm, &built.guest, true)?;
+        built.steps.log("standing by");
+        Ok(built)
+    }
+
+    /// The memory is as the claim has it: sets everything else so.
+    fn go_on(
+        mut self,
+        mut state: Box<saved::State>,
+        claim: &Claim,
+        bytes: u64,
+    ) -> anyhow::Result<Vm> {
+        let nets = self.machine.nets.clone();
+        let packets = claim.packets(nets.len())?;
+        // Our part inside a machine puts its hour right once it is told, and what the machine counts by goes on as if no time
+        // had passed. A machine without it finds the time gone by, as one whose processors were not run for so long.
+        let gap = match comeback::known(&self.guest)? {
+            true => None,
+            false => Some(arch::later(&mut state)),
+        };
+        self.hold_back();
+        self.set(&state)?;
+        if gap.is_some() {
+            arch::were_away(&self.vcpus);
+        }
+        {
+            let root = lock(&self.root);
+            for (net, packets) in nets.iter().zip(packets) {
+                let label = net_label(net);
+                let kept = root
+                    .placed()
+                    .find(|(_, function)| *function.label() == label)
+                    .and_then(|(_, function)| function.kept());
+                if let Some(kept) = kept {
+                    kept.again(packets);
+                }
+            }
+        }
+        // What waits for the first save is not to wait long.
+        self.bell.ring();
+        tracing::info!(memory = bytes, set_on_by = ?gap, "the machine goes on from a save");
+        self.finish(Wanted::Pause, How::WentOn)
+    }
+
     /// Rule 2: what the machine says is held back from its first word on.
     pub(in crate::vm) fn hold_back(&self) {
         self.console.hold(true);
@@ -122,45 +218,43 @@ impl Vm {
     /// before its saver does.
     pub(in crate::vm) fn go_on_from(
         setup: Setup<'_>,
-        mut state: Box<saved::State>,
+        state: Box<saved::State>,
         claim: &Claim,
     ) -> anyhow::Result<Self> {
         let shape = Shape::of_state(&state)?;
         fits_here(&state, shape.room.cpus)?;
-        let kit = kit(setup.machine, setup.fittings, setup.storage, &shape, claim)?;
-        let nets = setup.machine.nets.clone();
-        let packets = claim.packets(nets.len())?;
+        let kept = setup.fittings.kept.as_ref();
+        let kept = kept.context("nothing says how the machine is protected")?;
+        let mut kit = Kit::default();
+        kit.devices = disks(setup.machine, kept, setup.storage, &shape, claim)?;
+        let nets = nets(setup.machine, setup.fittings, &shape, &kit.bell)?;
+        kit.devices.extend(nets);
+        let holds = setup.memory.keeps_contents();
         let mut built = Built::make(setup, shape, false, kit)?;
+        if holds && claim.after_a_try {
+            super::claim::wipe(&built.guest);
+        }
         let bytes = claim.fill(&built.guest)?;
         built.steps.mark("filled");
-        // Our part inside a machine puts its hour right once it is told, and what the machine counts by goes on as if no time
-        // had passed. A machine without it finds the time gone by, as one whose processors were not run for so long.
-        let gap = match comeback::known(&built.guest)? {
-            true => None,
-            false => Some(arch::later(&mut state)),
-        };
-        built.hold_back();
-        built.set(&state)?;
-        if gap.is_some() {
-            arch::were_away(&built.vcpus);
+        built.go_on(state, claim, bytes)
+    }
+
+    /// Goes on with the machine that `standing` has ready, all but for its disks and its state.
+    pub(in crate::vm) fn go_on_standing(
+        mut standing: Built,
+        kept: &proto::Kept,
+        storage: &Storage,
+        state: Box<saved::State>,
+        claim: &Claim,
+        bytes: u64,
+    ) -> anyhow::Result<Self> {
+        standing.steps = Steps::new();
+        let disks = disks(&standing.machine, kept, storage, &standing.shape, claim)?;
+        for (label, disk) in disks {
+            standing.maker.add(label, disk)?;
         }
-        {
-            let root = lock(&built.root);
-            for (net, packets) in nets.iter().zip(packets) {
-                let label = net_label(net);
-                let kept = root
-                    .placed()
-                    .find(|(_, function)| *function.label() == label)
-                    .and_then(|(_, function)| function.kept());
-                if let Some(kept) = kept {
-                    kept.again(packets);
-                }
-            }
-        }
-        // What waits for the first save is not to wait long.
-        built.bell.ring();
-        tracing::info!(memory = bytes, set_on_by = ?gap, "the machine goes on from a save");
-        built.finish(Wanted::Pause, How::WentOn)
+        standing.steps.mark("disks");
+        standing.go_on(state, claim, bytes)
     }
 
     /// Lets a machine that goes on from a save run.
@@ -474,7 +568,7 @@ impl Vm {
         }
         let mut kit = Kit {
             bell: self.bell.clone(),
-            devices: Vec::new(),
+            ..Kit::default()
         };
         let mut ended = Ending::default();
         for function in lock(&self.root).functions() {

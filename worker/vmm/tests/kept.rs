@@ -8,6 +8,7 @@
 #[path = "goes_on/parts.rs"]
 mod parts;
 
+use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use tonic::transport::Channel;
 use virtax_keeper::client::{Claimed, Client};
 use virtax_keeper::wire;
 use virtax_machine::proto as machine;
+use virtax_vmm::vm::kept::standby::{Plan, Standby};
 use virtax_vmm::vmm_client::VmmClient;
 use virtax_vmm::*;
 
@@ -54,6 +56,28 @@ fn start(program: &Path, arguments: &[String], log: &Path) -> Child {
 
 struct Program(Child);
 
+impl Program {
+    /// Kills it, without waiting until the system has cleared it away: that takes the longer the more memory it had. Dropped
+    /// later, it is waited for.
+    fn dies(&mut self) -> Instant {
+        let died = Instant::now();
+        let _ = self.0.kill();
+        died
+    }
+
+    /// How long its threads have run.
+    fn ran(&self) -> Duration {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.0.id())).unwrap();
+        let ticks: u64 = stat
+            .split(' ')
+            .skip(13)
+            .take(2)
+            .map(|ticks| ticks.parse::<u64>().unwrap())
+            .sum();
+        Duration::from_millis(ticks * 10)
+    }
+}
+
 impl Drop for Program {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -64,13 +88,25 @@ impl Drop for Program {
 struct Monitor {
     program: Program,
     client: VmmClient<Channel>,
-    typing: mpsc::Sender<ConsoleRequest>,
+    typing: Option<mpsc::Sender<ConsoleRequest>>,
+    tap: &'static str,
 }
 
-/// A tap as the worker sets one up, gone with the test.
+impl Monitor {
+    async fn restarts_the_guest(&self) {
+        let r = ConsoleRequest {
+            typed: Some(Characters { bytes: b"r".into() }),
+        };
+        let typing = self.typing.as_ref().expect("a console");
+        typing.send(r).await.unwrap();
+    }
+}
+
+/// Two taps as workers set them up, as if on two servers of one network, gone with the test.
 struct Net;
 
-const TAP: &str = "vxkept0";
+const BRIDGE: &str = "vxkept";
+const TAPS: [&str; 2] = ["vxkept0", "vxkept1"];
 
 fn ip(arguments: &str) -> bool {
     let done = Command::new("ip").args(arguments.split(' ')).output();
@@ -79,20 +115,32 @@ fn ip(arguments: &str) -> bool {
 
 impl Net {
     fn new() -> Self {
-        let _ = ip(&format!("link del {TAP}"));
+        Self::gone();
         let made = ip(&format!(
-            "tuntap add dev {TAP} mode tap multi_queue vnet_hdr"
+            "link add {BRIDGE} type bridge stp_state 0 forward_delay 0"
         ));
-        assert!(made, "a tap is made by root only");
-        assert!(ip(&format!("addr add 10.98.0.1/24 dev {TAP}")));
-        assert!(ip(&format!("link set {TAP} up")));
+        assert!(made, "a bridge is made by root only");
+        for tap in TAPS {
+            assert!(ip(&format!(
+                "tuntap add dev {tap} mode tap multi_queue vnet_hdr"
+            )));
+            assert!(ip(&format!("link set {tap} master {BRIDGE} up")));
+        }
+        assert!(ip(&format!("addr add 10.98.0.1/24 dev {BRIDGE}")));
+        assert!(ip(&format!("link set {BRIDGE} up")));
         Self
+    }
+
+    fn gone() {
+        for link in TAPS.into_iter().chain([BRIDGE]) {
+            let _ = ip(&format!("link del {link}"));
+        }
     }
 }
 
 impl Drop for Net {
     fn drop(&mut self) {
-        let _ = ip(&format!("link del {TAP}"));
+        Self::gone();
     }
 }
 
@@ -185,18 +233,15 @@ struct Try {
     heard: Arc<Heard>,
     monitors: u32,
     memory: u64,
+    /// How many MiB of it the guest fills with something else than zeros.
+    fill: u64,
 }
 
 impl Try {
     fn new(memory: u64) -> Self {
         let dir = tempfile::tempdir_in("/dev/shm").unwrap();
         let blocks = Served::serve(dir.path(), &tokio::runtime::Handle::current());
-        let keeper = std::env::var_os("VIRTAX_TRY_KEEPER").map_or_else(
-            || Path::new(env!("CARGO_BIN_EXE_virtax-vmm")).with_file_name("virtax-keeper"),
-            PathBuf::from,
-        );
         let mut named = Vec::new();
-        let mut keepers = Vec::new();
         for number in 0..3 {
             let name = format!("server-{number}");
             let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -204,56 +249,78 @@ impl Try {
             drop(free);
             let home = dir.path().join(&name);
             std::fs::create_dir(&home).unwrap();
-            let arguments = [
-                "serve",
-                "--name",
-                &name,
-                "--listen",
-                &at,
-                "--data",
-                &home.join("data").display().to_string(),
-                "--socket",
-                &home.join("socket").display().to_string(),
-                "--half-mb",
-                "64",
-                // The test is the worker, and it alone says who goes on.
-                "--silence-ms",
-                "3600000",
-                "--closed-ms",
-                "3600000",
-            ]
-            .map(str::to_owned);
-            keepers.push(Program(start(&keeper, &arguments, &home.join("log"))));
             named.push(wire::Keeper { name, at });
         }
-        let trial = Self {
+        let mut trial = Self {
             archive: guest(dir.path()),
             blocks,
-            keepers,
+            keepers: Vec::new(),
             named,
             heard: Arc::default(),
             monitors: 0,
             memory,
+            fill: 0,
             dir,
             net: Net::new(),
         };
-        let began = Instant::now();
         for number in 0..3 {
-            while let Err(error) = trial.keeper(number).state() {
-                let log = trial.dir.path().join(format!("server-{number}/log"));
-                assert!(
-                    began.elapsed() < WITHIN,
-                    "a keeper does not start: {error:#}\n{}",
-                    std::fs::read_to_string(log).unwrap()
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            let keeper = trial.start_keeper(number);
+            trial.keepers.push(keeper);
+        }
+        for number in 0..3 {
+            trial.keeper_is_up(number);
         }
         trial
     }
 
+    fn start_keeper(&self, number: usize) -> Program {
+        let keeper = std::env::var_os("VIRTAX_TRY_KEEPER").map_or_else(
+            || Path::new(env!("CARGO_BIN_EXE_virtax-vmm")).with_file_name("virtax-keeper"),
+            PathBuf::from,
+        );
+        let wire::Keeper { name, at } = &self.named[number];
+        let home = self.dir.path().join(name);
+        let arguments = [
+            "serve",
+            "--name",
+            name,
+            "--listen",
+            at,
+            "--data",
+            &home.join("data").display().to_string(),
+            "--socket",
+            &home.join("socket").display().to_string(),
+            "--half-mb",
+            "64",
+            // The test is the worker, and it alone says who goes on.
+            "--silence-ms",
+            "3600000",
+            "--closed-ms",
+            "3600000",
+        ]
+        .map(str::to_owned);
+        Program(start(&keeper, &arguments, &home.join("log")))
+    }
+
+    fn keeper_is_up(&self, number: usize) {
+        let began = Instant::now();
+        while let Err(error) = self.keeper(number).state() {
+            let log = self.dir.path().join(format!("server-{number}/log"));
+            assert!(
+                began.elapsed() < WITHIN,
+                "a keeper does not start: {error:#}\n{}",
+                std::fs::read_to_string(log).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn keeper(&self, number: usize) -> Client {
-        Client::new(self.dir.path().join(format!("server-{number}/socket")))
+        Client::new(self.socket(number))
+    }
+
+    fn socket(&self, number: usize) -> PathBuf {
+        self.dir.path().join(format!("server-{number}/socket"))
     }
 
     fn kept(&self, claimed: &Claimed, on: usize) -> Kept {
@@ -284,8 +351,8 @@ impl Try {
         }
     }
 
-    /// Starts a monitor and the machine in it.
-    async fn up(&mut self, kept: Option<Kept>) -> Monitor {
+    /// Starts a monitor with nothing in it.
+    async fn spare(&mut self) -> Monitor {
         self.monitors += 1;
         let orders = self.dir.path().join(format!("vmm-{}.sock", self.monitors));
         let arguments = [
@@ -294,22 +361,32 @@ impl Try {
             "--storage".to_owned(),
             self.blocks.display().to_string(),
         ];
-        let program = start(
+        let program = Program(start(
             Path::new(env!("CARGO_BIN_EXE_virtax-vmm")),
             &arguments,
             &self.dir.path().join("vmm.log"),
-        );
-        let program = Program(program);
+        ));
         while !orders.exists() {
             tokio::time::sleep(Duration::from_micros(200)).await;
         }
-        let mut client = VmmClient::new(virtax_program::unix_channel(orders));
+        Monitor {
+            program,
+            client: VmmClient::new(virtax_program::unix_channel(orders)),
+            typing: None,
+            tap: TAPS[self.monitors as usize % 2],
+        }
+    }
+
+    /// Hears the machine of this monitor, and no other's, from now on.
+    async fn listen(&self, monitor: &mut Monitor) {
         let (typing, typed) = mpsc::channel(4);
-        let mut written = client
+        let mut written = monitor
+            .client
             .console(ReceiverStream::new(typed))
             .await
             .unwrap()
             .into_inner();
+        monitor.typing = Some(typing);
         self.heard.cut_off();
         let heard = self.heard.clone();
         tokio::spawn(async move {
@@ -317,54 +394,114 @@ impl Try {
                 heard.takes_in(&characters.bytes);
             }
         });
-        let took = client
+    }
+
+    fn machine(&self) -> machine::Machine {
+        machine::Machine {
+            id: NAME.into(),
+            cpus: 2,
+            memory: self.memory,
+            most: Some(machine::Most {
+                cpus: 2,
+                memory: self.memory,
+            }),
+            blocks: vec![machine::Block {
+                name: "root".into(),
+                volume: "root".into(),
+            }],
+            boot: Some(machine::Boot {
+                by: machine::boot::By::Kernel.into(),
+                block: "root".into(),
+            }),
+            nets: vec![machine::Net {
+                name: "eth0".into(),
+                address: "10.98.0.2".into(),
+            }],
+        }
+    }
+
+    fn fittings(&self, tap: &str, kept: Option<Kept>) -> Fittings {
+        Fittings {
+            boot: Some(fittings::Boot::Kernel(KernelBoot {
+                kernel: kernel(),
+                command_line: format!("{COMMAND_LINE} fill={}", self.fill),
+                initramfs: Some(self.archive.display().to_string()),
+            })),
+            taps: vec![Tap {
+                net: "eth0".into(),
+                tap: tap.into(),
+                largest: None,
+            }],
+            kept,
+            ..Default::default()
+        }
+    }
+
+    /// Starts a monitor and the machine in it.
+    async fn up(&mut self, kept: Option<Kept>) -> Monitor {
+        let mut monitor = self.spare().await;
+        self.listen(&mut monitor).await;
+        let took = monitor
+            .client
             .take(TakeRequest {
-                machine: Some(machine::Machine {
-                    id: NAME.into(),
-                    cpus: 2,
-                    memory: self.memory,
-                    most: Some(machine::Most {
-                        cpus: 2,
-                        memory: self.memory,
-                    }),
-                    blocks: vec![machine::Block {
-                        name: "root".into(),
-                        volume: "root".into(),
-                    }],
-                    boot: Some(machine::Boot {
-                        by: machine::boot::By::Kernel.into(),
-                        block: "root".into(),
-                    }),
-                    nets: vec![machine::Net {
-                        name: "eth0".into(),
-                        address: "10.98.0.2".into(),
-                    }],
-                }),
-                fittings: Some(Fittings {
-                    boot: Some(fittings::Boot::Kernel(KernelBoot {
-                        kernel: kernel(),
-                        command_line: COMMAND_LINE.into(),
-                        initramfs: Some(self.archive.display().to_string()),
-                    })),
-                    taps: vec![Tap {
-                        net: "eth0".into(),
-                        tap: TAP.into(),
-                        largest: None,
-                    }],
-                    kept,
-                    ..Default::default()
-                }),
+                machine: Some(self.machine()),
+                fittings: Some(self.fittings(monitor.tap, kept)),
             })
             .await;
         took.unwrap_or_else(|error| panic!("{error}\n{}", self.logs()));
-        client
+        monitor
+            .client
             .start(StartRequest::default())
             .await
             .unwrap_or_else(|error| panic!("{error}\n{}", self.logs()));
-        Monitor {
-            program,
-            client,
-            typing,
+        monitor
+    }
+
+    /// Starts a monitor that stands by for the machine beside keeper `on`.
+    async fn stand_by(&mut self, on: usize) -> Monitor {
+        let mut monitor = self.spare().await;
+        let asked = StandbyRequest {
+            machine: Some(self.machine()),
+            fittings: Some(self.fittings(monitor.tap, None)),
+            keeper: self.socket(on).display().to_string(),
+        };
+        monitor
+            .client
+            .standby(asked)
+            .await
+            .unwrap_or_else(|error| panic!("{error}\n{}", self.logs()));
+        monitor
+    }
+
+    /// Waits until it is ready to go on.
+    async fn is_ready(&self, standby: &mut Monitor) -> Duration {
+        let began = Instant::now();
+        loop {
+            let answer = standby.client.holding(HoldingRequest::default()).await;
+            let Some(holding_answer::Holding::Busy(busy)) = answer.unwrap().into_inner().holding
+            else {
+                panic!("the monitor has no machine");
+            };
+            if busy.standby.is_some_and(|now| now.ready) {
+                return began.elapsed();
+            }
+            assert!(
+                began.elapsed() < 6 * WITHIN,
+                "not ready: {busy:?}\n{}",
+                self.logs()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn guest_starts_again(&self, monitor: &Monitor) {
+        monitor.restarts_the_guest().await;
+        self.heard.starts_again();
+        let began = Instant::now();
+        while self.heard.starting.load(Ordering::SeqCst) {
+            let late = began.elapsed() > WITHIN;
+            assert!(!late, "its guest does not start again\n{}", self.logs());
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
@@ -530,20 +667,8 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
     );
 
     // Its guest starts again: it stays protected, and what goes on after that is the new run.
-    monitor
-        .typing
-        .send(ConsoleRequest {
-            typed: Some(Characters { bytes: b"r".into() }),
-        })
-        .await
-        .unwrap();
-    trial.heard.starts_again();
     let began = Instant::now();
-    while trial.heard.starting.load(Ordering::SeqCst) {
-        let late = began.elapsed() > WITHIN;
-        assert!(!late, "its guest does not start again\n{}", trial.logs());
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    trial.guest_starts_again(&monitor).await;
     println!(
         "virtax-try: its guest is up again after {:?}",
         began.elapsed()
@@ -590,4 +715,159 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
     let claimed = trial.keeper(2).claim(NAME, None, WITHIN).unwrap();
     assert!(claimed.at.save > 0);
     drop((trial.keepers, trial.net));
+}
+
+/// Takeovers by monitors that stand by, `rounds` times, each beside another keeper: from the kill to when the monitor said
+/// that the machine runs, and that alone from when it was asked.
+async fn taken_over(trial: &mut Try, mut monitor: Monitor, rounds: usize) -> Monitor {
+    let mut dice = 0x9e37_79b9_7f4a_7c15u64;
+    let mut roll = move |most: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % most
+    };
+    let (mut all, mut alone, mut looked) = (Vec::new(), Vec::new(), 0);
+    let runtime = tokio::runtime::Handle::current();
+    for round in 0..rounds {
+        let on = (round + 1) % 3;
+        let mut standby = trial.stand_by(on).await;
+        // Another one that is only looked at: it never goes on.
+        let watched = (round % 10 == 3).then(|| trial.watched(on, &runtime));
+        trial.is_ready(&mut standby).await;
+        if round % 25 == 7 {
+            // While they follow, the guest begins anew: its memory is zeros again.
+            trial.guest_starts_again(&monitor).await;
+            trial.goes_on("its guest started again").await;
+        }
+        if round % 25 == 13 || round % 25 == 3 {
+            // The row of saves breaks, and begins again.
+            drop(std::mem::replace(
+                &mut trial.keepers[on],
+                Program(Command::new("true").spawn().unwrap()),
+            ));
+            trial.keepers[on] = trial.start_keeper(on);
+            trial.keeper_is_up(on);
+            trial.goes_on("a keeper started again").await;
+            trial.is_ready(&mut standby).await;
+        }
+        tokio::time::sleep(Duration::from_millis(roll(60))).await;
+        let died = monitor.program.dies();
+        let claimed = trial.keeper(on).claim(NAME, None, WITHIN).unwrap();
+        if let Some(watched) = watched {
+            // Read before the other goes on: its first save changes the file.
+            let memory = File::open(claimed.dir.join("memory")).unwrap();
+            let same = watched.stop_at(claimed.at).compare(&memory);
+            assert_eq!(
+                same,
+                Some((true, 0)),
+                "round {round}: exact, and pages that differ"
+            );
+            looked += 1;
+        }
+        trial.listen(&mut standby).await;
+        let asked = Instant::now();
+        let kept = trial.kept(&claimed, on);
+        standby
+            .client
+            .go_on(GoOnRequest { kept: Some(kept) })
+            .await
+            .unwrap_or_else(|error| panic!("round {round}: {error}\n{}", trial.logs()));
+        alone.push(asked.elapsed());
+        all.push(died.elapsed());
+        trial.goes_on(&format!("takeover {round}")).await;
+        monitor = standby;
+    }
+    alone.sort();
+    all.sort();
+    println!(
+        "virtax-try: {rounds} takeovers by a monitor that stood by, {looked} of them compared: it takes half {:?}, most {:?}; with the claim half {:?}, most {:?}",
+        alone[rounds / 2],
+        alone[rounds - 1],
+        all[rounds / 2],
+        all[rounds - 1]
+    );
+    monitor
+}
+
+impl Try {
+    /// Stands by in this process, so that its memory can be looked at.
+    fn watched(&self, on: usize, runtime: &tokio::runtime::Handle) -> Standby {
+        let fittings = virtax_vmm::fitting::Fittings::try_from(Fittings {
+            taps: Vec::new(),
+            ..self.fittings(TAPS[0], None)
+        });
+        let mut machine = virtax_machine::Machine::try_from(self.machine()).unwrap();
+        machine.nets.clear();
+        let plan = Plan {
+            machine,
+            fittings: fittings.unwrap(),
+            memory: virtax_vmm::vm::Backing::Plain,
+            storage: virtax_vmm::storage::Storage::new(&self.blocks, runtime.clone()),
+            out: virtax_vmm::vm::serial::output().0,
+            assets: Box::new(|_| Ok(None)),
+        };
+        Standby::start(plan, self.socket(on), || ()).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs /dev/kvm, a C compiler, the guest's kernel (VIRTAX_TRY_KERNEL) and virtax-keeper built (VIRTAX_TRY_KEEPER)"]
+async fn a_monitor_that_stands_by_goes_on_at_once() {
+    let rounds = std::env::var("VIRTAX_TRY_ROUNDS").map_or(60, |rounds| rounds.parse().unwrap());
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    let connection = Connection::open();
+    connection.goes_on("its boot").await;
+    trial.protect(&mut monitor, 0).await;
+    let monitor = taken_over(&mut trial, monitor, rounds).await;
+    drop(monitor.program);
+}
+
+/// As large as VIRTAX_TRY_MEMORY_MIB says, seven eighths of it not zeros: it takes as long as with a small one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others, and needs six times the memory of the machine: VIRTAX_TRY_MEMORY_MIB (2048)"]
+async fn a_large_machine_is_taken_over_as_fast_as_a_small_one() {
+    let mib = std::env::var("VIRTAX_TRY_MEMORY_MIB").map_or(2048, |mib| mib.parse().unwrap());
+    let mut trial = Try::new(mib << 20);
+    trial.fill = mib / 8 * 7 - 64;
+    let mut monitor = trial.up(None).await;
+    let began = Instant::now();
+    while !trial.heard.filled.load(Ordering::SeqCst) {
+        assert!(began.elapsed() < 6 * WITHIN, "{}", trial.logs());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let began = Instant::now();
+    trial.protect(&mut monitor, 0).await;
+    println!(
+        "virtax-try: {mib} MiB are protected in {:?}",
+        began.elapsed()
+    );
+    for round in 0..5 {
+        let on = (round + 1) % 3;
+        let mut standby = trial.stand_by(on).await;
+        let ready = trial.is_ready(&mut standby).await;
+        trial.goes_on("a monitor stood by").await;
+        let (ran, began) = (standby.program.ran(), Instant::now());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        println!(
+            "virtax-try: standing by takes {:.0} % of a processor",
+            (standby.program.ran() - ran).as_secs_f64() / began.elapsed().as_secs_f64() * 100.0
+        );
+        let died = monitor.program.dies();
+        let claimed = trial.keeper(on).claim(NAME, None, WITHIN).unwrap();
+        trial.listen(&mut standby).await;
+        let kept = trial.kept(&claimed, on);
+        let asked = Instant::now();
+        let went_on = standby.client.go_on(GoOnRequest { kept: Some(kept) }).await;
+        went_on.unwrap_or_else(|error| panic!("{error}\n{}", trial.logs()));
+        println!(
+            "virtax-try: ready after {ready:?}, goes on in {:?}, {:?} from the kill on",
+            asked.elapsed(),
+            died.elapsed()
+        );
+        trial.goes_on("a takeover").await;
+        monitor = standby;
+    }
 }

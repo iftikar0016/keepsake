@@ -5,16 +5,18 @@
 //! knows everything it ever said.
 //!
 //! `gate` is what its devices share with the saver, `door` a simple device's side of it, `disk` and `net` are the devices
-//! made for it, `state` reads the rest of the machine, `claim` is what it goes on from, and `saver` takes the saves and speaks
-//! with the keepers.
+//! made for it, `state` reads the rest of the machine, `claim` is what it goes on from, `standby` has it
+//! ready on another server, with the `copy` of its memory, and `saver` takes the saves and speaks with the keepers.
 
 pub mod claim;
+pub mod copy;
 pub mod disk;
 pub mod door;
 pub mod gate;
 mod machine;
 pub mod net;
 pub mod saver;
+pub mod standby;
 pub mod state;
 
 use std::sync::Arc;
@@ -30,6 +32,8 @@ pub const SUPERSEDED: i32 = 86;
 pub struct Kit {
     /// The one its disks and nets were made with.
     pub bell: gate::Bell,
+    /// Whether its disks come later: it stands by for a machine that runs elsewhere, whose volumes are not its to touch.
+    pub disks_later: bool,
     /// Its disks and nets, in the place of those made for any machine.
     pub devices: Vec<(Label, Box<dyn Backend>)>,
 }

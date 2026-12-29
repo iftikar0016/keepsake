@@ -348,9 +348,10 @@ pub struct Finder {
     pub faulted: usize,
 }
 
-impl Finder {
-    /// Turns KVM's log on. From then on whatever is written is found, so a full copy may begin.
-    pub fn start(vm: Arc<VmFd>, memory: Arc<Memory>, threads: usize) -> anyhow::Result<Self> {
+/// Turns KVM's log of written pages on or off, for all of the machine's memory. On, a page stays in the log until it is watched
+/// again by hand.
+pub fn log(vm: &VmFd, guest: &GuestMemoryMmap, on: bool) -> anyhow::Result<()> {
+    if on {
         let manual = kvm_enable_cap {
             cap: CAP_MANUAL_DIRTY_LOG_PROTECT2,
             args: [1, 0, 0, 0],
@@ -358,6 +359,54 @@ impl Finder {
         };
         vm.enable_cap(&manual)
             .context("this KVM cannot watch chosen pages again")?;
+    }
+    for (number, region) in guest.iter().enumerate() {
+        let region = kvm_userspace_memory_region {
+            slot: u32::try_from(number)?,
+            flags: if on { KVM_MEM_LOG_DIRTY_PAGES } else { 0 },
+            guest_phys_addr: region.start_addr().0,
+            memory_size: region.len(),
+            userspace_addr: region.as_ptr() as u64,
+        };
+        // SAFETY: the same slot at the same place, with only its flag changed; its mapping lives as long as the machine.
+        unsafe { vm.set_user_memory_region(region) }
+            .context("cannot turn KVM's log of written pages")?;
+    }
+    Ok(())
+}
+
+/// Empties the log, which is on, and has every page in it watched again. The machine does not run yet: what is in the log are
+/// pages that KVM was told to put in sight, and counts as written.
+pub fn empty_log(vm: &VmFd, guest: &GuestMemoryMmap) -> anyhow::Result<()> {
+    for (number, region) in guest.iter().enumerate() {
+        let slot = u32::try_from(number)?;
+        let pages = usize::try_from(region.len())? / PAGE;
+        let logged = vm
+            .get_dirty_log(slot, pages * PAGE)
+            .context("cannot ask KVM what was written")?;
+        if logged.iter().all(|word| *word == 0) {
+            continue;
+        }
+        let clear = ClearDirtyLog {
+            slot,
+            pages: u32::try_from(pages)?,
+            first: 0,
+            bitmap: logged.as_ptr(),
+        };
+        // SAFETY: the bitmap has a bit for each page of the slot.
+        let done = unsafe { libc::ioctl(vm.as_raw_fd(), KVM_CLEAR_DIRTY_LOG, &raw const clear) };
+        anyhow::ensure!(
+            done == 0,
+            "cannot have pages watched: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+impl Finder {
+    /// Turns KVM's log on. From then on whatever is written is found, so a full copy may begin.
+    pub fn start(vm: Arc<VmFd>, memory: Arc<Memory>, threads: usize) -> anyhow::Result<Self> {
         let watches = memory
             .slots
             .iter()
@@ -379,6 +428,7 @@ impl Finder {
             ended: AtomicBool::new(false),
             found: (0..threads.max(1)).map(|_| Mutex::default()).collect(),
         });
+        log(&vm, &work.memory.guest, true)?;
         let mut finder = Self {
             vm,
             work,
@@ -389,7 +439,6 @@ impl Finder {
             compared: 0,
             faulted: 0,
         };
-        finder.log(true)?;
         for thread in 1..threads {
             let work = finder.work.clone();
             let helper = std::thread::Builder::new()
@@ -398,22 +447,6 @@ impl Finder {
             finder.helpers.push(helper);
         }
         Ok(finder)
-    }
-
-    fn log(&self, on: bool) -> anyhow::Result<()> {
-        for slot in &self.work.memory.slots {
-            let region = kvm_userspace_memory_region {
-                slot: slot.number,
-                flags: if on { KVM_MEM_LOG_DIRTY_PAGES } else { 0 },
-                guest_phys_addr: slot.at,
-                memory_size: (slot.pages * PAGE) as u64,
-                userspace_addr: slot.live as u64,
-            };
-            // SAFETY: the same slot at the same place, with only its flag changed; its mapping lives as long as the machine.
-            unsafe { self.vm.set_user_memory_region(region) }
-                .context("cannot turn KVM's log of written pages")?;
-        }
-        Ok(())
     }
 
     /// Forgets what the vmm wrote until now: for a machine whose keepers get a full copy first. The log is on already.
@@ -581,7 +614,7 @@ impl Drop for Finder {
             helper.thread().unpark();
             let _ = helper.join();
         }
-        if let Err(error) = self.log(false) {
+        if let Err(error) = log(&self.vm, &self.work.memory.guest, false) {
             tracing::warn!("KVM goes on logging what the machine writes: {error:#}");
         }
     }

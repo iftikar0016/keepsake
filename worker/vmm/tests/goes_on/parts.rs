@@ -215,6 +215,7 @@ pub struct Heard {
     pub text: Mutex<String>,
     pub up: AtomicBool,
     pub starting: AtomicBool,
+    pub filled: AtomicBool,
     /// What reads the console of the run there is.
     pub reads: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// How far each of the machine's workers was at the newest beat.
@@ -284,6 +285,9 @@ impl Heard {
         // As it shuts down, its kernel fails what its disk was still asked.
         if said.starts_with("broken") && !self.starting.load(Ordering::SeqCst) {
             self.wrong(said.to_owned());
+        }
+        if said.starts_with("filled") {
+            self.filled.store(true, Ordering::SeqCst);
         }
         let mut words = said.split(' ');
         if words.next() != Some("beat") {
