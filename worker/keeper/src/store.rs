@@ -233,7 +233,8 @@ impl Settling {
     /// The files first, then the state, then the word that both are as of this save. One after the other, in the order in
     /// which they were made.
     pub fn run(self) -> io::Result<()> {
-        if self.known.now().laid != Some(self.at) {
+        let known = self.known.now();
+        if (known.laid, known.turn) != (Some(self.at), self.turn) {
             self.files.iter().try_for_each(|file| file.sync())?;
             let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
             states.write(&self.state)?;

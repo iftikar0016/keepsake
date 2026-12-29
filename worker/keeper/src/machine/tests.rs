@@ -177,3 +177,29 @@ fn a_disk_that_fails_while_a_copy_gets_whole_holds_nobody_up() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// What a claim fetches may be of the very save that this keeper's damaged files were laid up to.
+#[test]
+fn a_copy_of_the_same_save_takes_the_place_of_damaged_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let never = Arc::default();
+    let machine = a_machine(dir.path(), &never);
+    let mut intake = Intake::new(&machine, open(&machine), 1, shape());
+    copy(&mut intake, 1).unwrap();
+    drop(intake);
+    drop(machine);
+    let state = dir.path().join("state-0");
+    let mut bytes = std::fs::read(&state).unwrap();
+    bytes[40] ^= 1;
+    std::fs::write(&state, bytes).unwrap();
+
+    let machine = a_machine(dir.path(), &never);
+    assert!(machine.is_damaged());
+    machine.promise(2, "b", For::Itself).ok().unwrap();
+    let mut intake = Intake::new(&machine, From::Claim, 2, shape());
+    copy(&mut intake, 1).unwrap();
+    machine.hand_out(2).unwrap();
+    drop(intake);
+    drop(machine);
+    assert!(!a_machine(dir.path(), &never).is_damaged());
+}
