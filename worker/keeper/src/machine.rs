@@ -248,6 +248,8 @@ pub struct Machine {
     pub claiming: AtomicBool,
     /// No claim for silence before this time: the last one failed.
     pub not_before: AtomicU64,
+    /// Why it did, as it was said last.
+    why_not: Mutex<String>,
     pace: Arc<Pace>,
     copies: AtomicU64,
     making: Mutex<()>,
@@ -312,6 +314,7 @@ impl Machine {
             claim: Mutex::new(()),
             claiming: AtomicBool::new(false),
             not_before: AtomicU64::new(0),
+            why_not: Mutex::default(),
             pace: Arc::default(),
             copies: AtomicU64::new(0),
             making: Mutex::new(()),
@@ -789,6 +792,14 @@ impl Machine {
         lock(&self.held).claimed.clone()
     }
 
+    /// Whether a claim failed for another reason than the one before it.
+    pub fn is_news(&self, why: &str) -> bool {
+        let mut said = lock(&self.why_not);
+        let new = *said != why;
+        why.clone_into(&mut said);
+        new
+    }
+
     /// Notes what a claim got, unless somebody else was promised a higher term meanwhile.
     pub fn claims(&self, me: &str, claimed: &Claimed) -> Result<()> {
         let mut held = lock(&self.held);
@@ -802,6 +813,7 @@ impl Machine {
         );
         held.since = Since::Promised(now());
         held.claimed = Some(claimed.clone());
+        lock(&self.why_not).clear();
         Ok(())
     }
 

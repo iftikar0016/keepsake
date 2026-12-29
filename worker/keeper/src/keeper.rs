@@ -776,7 +776,10 @@ impl Keeper {
                     return;
                 }
                 Err(error) => {
-                    crate::say!("{}: {was} is silent, not claimed: {error:#}", machine.name)
+                    let why = format!("{error:#}");
+                    if machine.is_news(&why) {
+                        crate::say!("{}: {was} is silent, not claimed: {why}", machine.name);
+                    }
                 }
             }
             if machine.is_given_up() {
@@ -927,6 +930,7 @@ impl Keeper {
             }
         }
         if promised.len() < needed {
+            whys.sort_unstable();
             let error = anyhow!("too few keepers promised term {term}: {}", whys.join("; "));
             return Err(if above > 0 {
                 NotClaimed::Higher(above, error)
