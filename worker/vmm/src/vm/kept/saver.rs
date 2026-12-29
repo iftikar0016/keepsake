@@ -5,7 +5,7 @@
 //! while it runs again.
 
 mod links;
-mod pages;
+pub(in crate::vm) mod pages;
 #[cfg(test)]
 mod stand_in;
 #[cfg(all(test, target_arch = "x86_64"))]

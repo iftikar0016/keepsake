@@ -121,6 +121,8 @@ impl Shared {
 /// The machine's refill: its helper processor and the thread that drives it.
 pub struct Refill {
     shared: Arc<Shared>,
+    /// Whether all of the memory was put in sight before the machine ran.
+    ahead: bool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -139,12 +141,14 @@ impl Refill {
         match thread {
             Ok(thread) => Self {
                 shared,
+                ahead: false,
                 thread: Some(thread),
             },
             Err(error) => {
                 tracing::warn!(%error, "this machine's memory is not put back in sight: the thread that would put it back cannot be made");
                 Self {
                     shared,
+                    ahead: false,
                     thread: None,
                 }
             }
@@ -156,8 +160,29 @@ impl Refill {
     pub fn idle(helper: VcpuFd) -> Self {
         Self {
             shared: Self::shared(helper, false, false),
+            ahead: false,
             thread: None,
         }
+    }
+
+    /// Puts `size` bytes at `gpa` in sight, which the vmm has written, while the machine does not run yet.
+    pub fn ahead(&self, gpa: u64, size: u64) -> bool {
+        self.shared.cut.store(false, Ordering::SeqCst);
+        pre_fault(&self.shared, &self.helper(), gpa, size).is_ok()
+    }
+
+    /// The same refill with the thread that puts back what is taken out of sight from now on: what there is now was put in
+    /// sight by [`Refill::ahead`].
+    pub fn driven(self, memory: GuestMemoryMmap) -> Self {
+        let mut this = self;
+        this.ahead = true;
+        let driving = Arc::clone(&this.shared);
+        this.thread = std::thread::Builder::new()
+            .name("virtax-refill".into())
+            .spawn(move || drive(&driving, &memory))
+            .inspect_err(|error| tracing::warn!(%error, "no thread puts this machine's memory back in sight"))
+            .ok();
+        this
     }
 
     fn shared(helper: VcpuFd, due: bool, runs: bool) -> Arc<Shared> {
@@ -214,7 +239,7 @@ impl Refill {
     /// this is done before the log is turned on, and never after. What is not
     /// back `within` costs its first touch a fault. How many pages are back.
     pub fn at_once(&self, within: Duration) -> u64 {
-        if self.thread.is_none() {
+        if self.thread.is_none() || self.ahead {
             return 0;
         }
         let mut state = self.shared.state();

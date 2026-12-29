@@ -199,6 +199,8 @@ pub enum Order {
     Whole(Box<Files>, Sender<()>),
     /// Makes the directory of a claim of this name.
     HandOut(String, Sender<io::Result<PathBuf>>),
+    /// Says where the memory is. Answered once every save ordered before is laid in it.
+    Memory(Sender<io::Result<PathBuf>>),
     /// Sends everything as a full copy. Nothing is laid meanwhile.
     Copy(TcpStream, Sender<io::Result<()>>),
 }
@@ -289,6 +291,12 @@ impl Back {
             Order::HandOut(name, done) => {
                 let _ = done.send(match &self.files {
                     Some(files) => files.hand_out(&*self.place, &name),
+                    None => Err(io::Error::other("there is no whole copy")),
+                });
+            }
+            Order::Memory(done) => {
+                let _ = done.send(match &self.files {
+                    Some(files) => Ok(files.memory_at(&*self.place)),
                     None => Err(io::Error::other("there is no whole copy")),
                 });
             }

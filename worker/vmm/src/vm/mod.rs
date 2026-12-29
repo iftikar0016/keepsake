@@ -1124,6 +1124,8 @@ struct Built {
     /// The processor of the machine's refill ([`refill`]), never run and
     /// never shown to the machine: none where this host's KVM cannot refill.
     helper: Option<kvm_ioctls::VcpuFd>,
+    /// In the helper's place where the memory is put in sight before the machine runs: it stands by for one that runs elsewhere.
+    refill: Option<refill::Refill>,
     irqchip: arch::Irqchip,
     room: Room,
     giver: Arc<memory::Giver>,
@@ -1341,6 +1343,9 @@ impl Built {
                 add(label, device)?;
                 continue;
             }
+            if kit.disks_later {
+                continue;
+            }
             let pending = match defer {
                 false => None,
                 true => Some(
@@ -1507,6 +1512,7 @@ impl Built {
             endings,
             vcpus,
             helper,
+            refill: None,
             irqchip,
             room,
             giver,
@@ -1542,6 +1548,24 @@ impl Built {
         if !arch::CHIPS_BEFORE_DEVICES {
             arch::restore_chips(&self.vm, &self.irqchip, chips)?;
         }
+        self.set_processors(state)?;
+        // After the processors: it raises again what its driver has not seen, and that would be gone from a processor whose
+        // local interrupt controller is set after it.
+        let port = serial::Port::restore(
+            legacy
+                .serial
+                .as_ref()
+                .context("the state has no serial port")?,
+            self.interrupt.try_clone()?,
+            self.out.clone(),
+        )?;
+        *lock(&self.serial) = port;
+        lock(&self.root).announce();
+        self.steps.mark("set");
+        Ok(())
+    }
+
+    fn set_processors(&mut self, state: &saved::State) -> anyhow::Result<()> {
         let saved: Vec<_> = self::present(state)
             .into_iter()
             .zip(&state.processors)
@@ -1568,19 +1592,6 @@ impl Built {
                 },
             }
         }
-        // After the processors: it raises again what its driver has not seen, and that would be gone from a processor whose
-        // local interrupt controller is set after it.
-        let port = serial::Port::restore(
-            legacy
-                .serial
-                .as_ref()
-                .context("the state has no serial port")?,
-            self.interrupt.try_clone()?,
-            self.out.clone(),
-        )?;
-        *lock(&self.serial) = port;
-        lock(&self.root).announce();
-        self.steps.mark("set");
         Ok(())
     }
 
@@ -1619,6 +1630,7 @@ impl Built {
             endings,
             vcpus,
             helper,
+            refill: ready,
             irqchip,
             room,
             giver,
@@ -1666,14 +1678,27 @@ impl Built {
         };
         // A machine that comes from a state has none of its memory in its
         // processors' sight: it is put back once it runs.
-        let refill = helper.map(|helper| match refills {
-            true => refill::Refill::start(
-                helper,
-                guest.clone(),
-                how != How::Booted,
-                wanted != Wanted::Pause,
-            ),
-            false => refill::Refill::idle(helper),
+        if let (Some(ready), Some(first)) = (&ready, vcpus.first())
+            // Its clocks alone: another CPUID would have KVM build its tables, which are full by now, anew.
+            && let Err(error) =
+                arch::follow_clock(&ready.helper(), first).and_then(|()| arch::clock_set_again(&vm))
+        {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "the processor that put this machine's memory in sight does not count time as its processors do: the machine's clock may be kept less well"
+            );
+        }
+        let ready = ready.map(|ready| ready.driven(guest.clone()));
+        let refill = ready.or_else(|| {
+            helper.map(|helper| match refills {
+                true => refill::Refill::start(
+                    helper,
+                    guest.clone(),
+                    how != How::Booted,
+                    wanted != Wanted::Pause,
+                ),
+                false => refill::Refill::idle(helper),
+            })
         });
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
         steps.mark("started");

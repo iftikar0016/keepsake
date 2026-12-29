@@ -434,6 +434,11 @@ impl Files {
         self.all_files().iter().try_for_each(|file| file.sync())
     }
 
+    /// Where the memory is, for whoever follows the machine.
+    pub fn memory_at(&self, place: &dyn Place) -> std::path::PathBuf {
+        place.path(&memory_name(self.turn))
+    }
+
     /// The files of a claim: see PLAN.md, section 3.
     pub fn hand_out(&self, place: &dyn Place, to: &str) -> io::Result<std::path::PathBuf> {
         let mut links = vec![(memory_name(self.turn), "memory".to_owned())];

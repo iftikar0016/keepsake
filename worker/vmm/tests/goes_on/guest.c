@@ -26,7 +26,7 @@
 
 enum { MEMORY, TIMER, FLOATS, CALLS, DISK, DISKS_TOO, SOCKET, WORKERS };
 static const char *names[] = {"memory", "timer", "floats", "calls", "disk", "disk2", "socket"};
-struct shared { _Atomic uint64_t done[WORKERS]; _Atomic uint64_t said; _Atomic int broken, told; char what[200]; };
+struct shared { _Atomic uint64_t done[WORKERS]; _Atomic uint64_t said; _Atomic int broken, told, filled; char what[200]; };
 static struct shared *shared;
 static int console;
 
@@ -190,6 +190,27 @@ static void sums(void) {
     }
 }
 
+// "fill=N" on the kernel's command line: N MiB that are not zeros, a page of which is looked at now and then.
+static void fill(void) {
+    char line[1024] = {0};
+    int file = open("/proc/cmdline", O_RDONLY);
+    if (read(file, line, sizeof line - 1) < 0) broken("cmdline", 0, 0);
+    char *asked = strstr(line, "fill=");
+    size_t pages = asked ? strtoul(asked + 5, 0, 10) << 8 : 0;
+    if (!pages) return;
+    uint64_t *place = mmap(0, pages * 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (place == MAP_FAILED) broken("fill", pages, 0);
+    for (size_t page = 0; page < pages; page++)
+        for (int i = 0; i < 512; i += 8) place[page * 512 + i] = mix(page * 512 + i);
+    shared->filled = 1;
+    for (uint64_t turn = 0;; turn++) {
+        size_t page = mix(turn) % pages;
+        for (int i = 0; i < 512; i += 8)
+            if (place[page * 512 + i] != mix(page * 512 + i)) broken("filled", page, i);
+        if (turn % 64 == 0) usleep(1000);
+    }
+}
+
 int main(int count, char **words) {
     mkdir("/dev", 0755);
     mkdir("/proc", 0755);
@@ -217,6 +238,10 @@ int main(int count, char **words) {
         sums();
         return 0;
     }
+    if (!fork()) {
+        fill();
+        return 0;
+    }
     fcntl(console, F_SETFL, O_NONBLOCK);
     for (;;) {
         char order;
@@ -225,6 +250,7 @@ int main(int count, char **words) {
         order = 0;
         uint64_t beat = ++shared->said;
         if (shared->told) say("%s", shared->what);
+        if (shared->filled && beat % 100 == 0) say("filled");
         uint64_t done[WORKERS];
         for (int worker = 0; worker < WORKERS; worker++) done[worker] = shared->done[worker];
         fcntl(console, F_SETFL, 0);

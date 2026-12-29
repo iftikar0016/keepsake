@@ -197,6 +197,11 @@ pub fn later(_state: &mut saved::State) -> std::time::Duration {
     std::time::Duration::ZERO
 }
 
+/// As x86-64's: the virtual counter is set with the registers.
+pub fn count_from(_vcpus: &[VcpuFd], _state: &saved::State) -> anyhow::Result<()> {
+    Ok(())
+}
+
 pub fn were_away(_vcpus: &[VcpuFd]) {}
 
 pub fn restore_processor(

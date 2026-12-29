@@ -288,6 +288,9 @@ pub enum Ask {
     Watch,
     /// From the worker: the machine is protected no more, or is no more. Everything kept of it goes.
     Drop { machine: String },
+    /// From a monitor on this server that stands by for the machine: where the machine's memory is kept, and then every save,
+    /// as `Save` frames, for as long as the connection lasts and the row of them does not break.
+    Follow { machine: String },
     /// What this keeper has, for people and for tests.
     State,
 }
@@ -332,6 +335,13 @@ pub enum Answer {
     /// To `Drop` and `Forget`: done, and written down. To `Claim` and `Promise`: the machine is kept no more, and everything it
     /// wrote is in its volumes. Nobody goes on from anything a keeper has.
     Dropped,
+    /// The file of the machine's memory: all of its runs, one after the other. It has every save up to `at`, and any part of
+    /// those after it, which follow this answer as frames. Whoever reads it now and then lays those frames, in their order,
+    /// has the machine exactly.
+    Following {
+        memory: String,
+        at: At,
+    },
     State {
         machines: Vec<Kept>,
     },
