@@ -355,7 +355,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Whether this worker could go on with a machine now: it follows the cluster, and the storage server said what it holds.
     fn could_go_on(&self) -> bool {
-        self.parts.cluster.follows_now() && !self.parts.link.heard.read(crate::link::Heard::warms_wait)
+        self.parts.cluster.follows_now()
+            && !self.parts.link.heard.read(crate::link::Heard::warms_wait)
     }
 
     /// Hears of the machines this worker's keeper claims, for as long as this worker could go on with them, and no longer: a
@@ -745,7 +746,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let (state, node) = (self.parts.cluster.state(), self.node());
             told.retain(|(id, _), _| state.machines.contains_key(id));
             for (id, machine) in state.here(&node) {
-                let Some(kept) = machine.protected.as_ref().filter(|kept| kept.term > 0) else {
+                let Some(kept) = machine
+                    .protected
+                    .as_ref()
+                    .filter(|_| self.knows_flows(id, machine))
+                else {
                     continue;
                 };
                 // Placed here is not running here: after a power cut this worker knows no connections until the machine goes on,
@@ -782,6 +787,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 }
             }
         }
+    }
+
+    /// Whether this worker's network knows the open connections of `machine`: while it runs here protected. One that is to go on
+    /// here and does not run yet has none here, and that must not take the place of what was told.
+    pub(super) fn knows_flows(&self, id: &MachineId, machine: &Machine) -> bool {
+        let runs = |sockets: std::sync::RwLockReadGuard<'_, BTreeMap<MachineId, PathBuf>>| {
+            sockets.contains_key(id)
+        };
+        machine.protected.as_ref().is_some_and(|kept| kept.term > 0)
+            && self.parts.sockets.read().is_ok_and(runs)
     }
 
     async fn tell_flows_to(

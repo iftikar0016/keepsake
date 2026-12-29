@@ -210,6 +210,14 @@ impl Keepers {
         }
     }
 
+    /// How many workers of `node` listen to their keeper: a real one claims nothing while none does.
+    fn listening(&self, node: &str) -> usize {
+        let gone = self.gone.lock().unwrap();
+        gone.get(node).map_or(0, |workers| {
+            workers.iter().filter(|to| !to.is_closed()).count()
+        })
+    }
+
     fn claims_of(&self, node: &str) -> usize {
         self.has
             .lock()
@@ -444,6 +452,11 @@ impl Three {
         )
         .await;
         want(&three.local, phase_of("m", Phase::Running)).await;
+        three
+            .until("every worker listens to its keeper", |three| {
+                NODES.iter().all(|node| three.keepers.listening(node) == 1)
+            })
+            .await;
         three
     }
 
@@ -1025,6 +1038,10 @@ impl Three {
     async fn goes_to(&mut self, to: usize) {
         self.sides[0].stop().await;
         self.sides[0].vmm_dies("m");
+        self.until("the worker listens to its keeper", |three| {
+            three.keepers.listening(NODES[to]) == 1
+        })
+        .await;
         self.keepers.claims(NODES[to], "m", "worker-0");
         self.until("it runs there", |three| {
             three.never_booted();
@@ -1307,11 +1324,13 @@ async fn the_disks_are_open_and_the_claim_answered_before_the_cluster_agrees_and
 #[tokio::test]
 async fn open_connections_told_before_a_takeover_are_known_before_the_machine_runs_also_when_its_first_start_fails()
  {
-    // With a copy that stands by; with one that fails; and with none ready and a first start that fails.
-    for (late, fails, refuses) in [
-        (false, false, false),
-        (false, true, false),
-        (true, false, true),
+    // With a copy that stands by; with one that fails; with none ready and a first start that fails; and after every worker
+    // was started again since, as after a power cut of all servers: then they are only on the disks.
+    for (late, fails, refuses, restarts) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, true, false),
+        (false, false, false, true),
     ] {
         let mut three = Three::standing_by().await;
         let connection = crate::proto::PublicFlow::default();
@@ -1330,7 +1349,25 @@ async fn open_connections_told_before_a_takeover_are_known_before_the_machine_ru
                 addresses: vec![String::from("10.64.0.3")],
             })
             .unwrap();
-        // More than one pass sees the machine before it is taken over, and after.
+        if restarts {
+            let noted = three.sides[1].directory.join("flows").join("m");
+            three
+                .until("they are on the disk", |_| noted.exists())
+                .await;
+            for side in &mut three.sides {
+                side.stop().await;
+            }
+            for side in &mut three.sides {
+                side.start().await;
+            }
+            three
+                .until("another copy stands by", |three| {
+                    let processes = &three.sides[1].processes;
+                    !processes.ended_within.lock().unwrap().is_empty()
+                        && three.sides[1].standbys("m") == (1, false)
+                })
+                .await;
+        }
         let starts = three.sides[1].processes.starts.clone();
         let set = |flag: &std::sync::atomic::AtomicBool, to: bool| {
             flag.store(to, std::sync::atomic::Ordering::SeqCst);
@@ -1389,11 +1426,7 @@ async fn open_connections_told_before_a_takeover_are_known_before_the_machine_ru
 #[tokio::test]
 async fn a_worker_listens_to_its_keeper_only_once_it_could_go_on_with_a_machine() {
     let mut three = Three::protected().await;
-    let listening = |three: &Three| {
-        let gone = three.keepers.gone.lock().unwrap();
-        gone.get("worker-1")
-            .map_or(0, |workers| workers.iter().filter(|to| !to.is_closed()).count())
-    };
+    let listening = |three: &Three| three.keepers.listening("worker-1");
     assert_eq!(listening(&three), 1);
     three.sides[1].stop().await;
     three
@@ -1417,6 +1450,32 @@ async fn a_worker_listens_to_its_keeper_only_once_it_could_go_on_with_a_machine(
     three.sides[1].local.hold(None);
     three
         .until("it listens again", |three| listening(three) == 1)
+        .await;
+    three.end().await;
+}
+
+/// A machine that is to go on here has no connection in this server's network yet. That says nothing about the machine, and
+/// must not be told or written over what its last server told.
+#[tokio::test]
+async fn the_connections_of_a_machine_are_told_only_from_where_it_runs() {
+    let mut three = Three::protected().await;
+    let knows = |three: &Three, side: usize| {
+        let shared = three.sides[side].shared.as_ref().unwrap();
+        shared.knows_flows(&"m".into(), &three.m())
+    };
+    assert!(knows(&three, 0));
+    three.keepers.has.lock().unwrap().no = Some(String::from("only one of three is there"));
+    three.sides[0].stop().await;
+    three.sides[0].vmm_dies("m");
+    three.sides[0].start().await;
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        assert!(!knows(&three, 0), "it is here, and does not run");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    three.keepers.has.lock().unwrap().no = None;
+    three
+        .until("it goes on, and they are told", |three| knows(three, 0))
         .await;
     three.end().await;
 }
