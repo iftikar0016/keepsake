@@ -1,0 +1,143 @@
+//! How this server's worker speaks with its keeper. Every call opens a connection of its own and waits for the answer.
+
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+
+use crate::machine::read;
+use crate::wire::{Answer, Ask, At, Begin, HEAD, Keeper, Kept, Kind, said, says};
+
+pub const SOCKET: &str = "/run/virtax/keeper.sock";
+/// No answer of a keeper is larger.
+const MOST: u64 = 16 << 20;
+
+#[derive(Debug, Clone)]
+pub struct Client(PathBuf);
+
+/// What a machine goes on from: `Answer::Claimed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claimed {
+    pub term: u64,
+    pub at: At,
+    /// Empty for a machine that begins to be kept.
+    pub dir: PathBuf,
+    pub token: String,
+    pub keepers: Vec<Keeper>,
+}
+
+/// A machine whose server fell silent, claimed for this one: `Answer::Gone`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gone {
+    pub machine: String,
+    pub was: String,
+    pub term: u64,
+    pub at: At,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self::new(SOCKET)
+    }
+}
+
+impl Client {
+    #[must_use]
+    pub fn new(socket: impl AsRef<Path>) -> Self {
+        Self(socket.as_ref().to_owned())
+    }
+
+    /// Claims a machine for this server. With `begin` it begins to be kept. It takes a few milliseconds, or as long as a
+    /// full copy from another keeper takes: seconds for each gigabyte. To ask again after `within` is over is right: the
+    /// claim goes on meanwhile, and the answer is the same one.
+    pub fn claim(&self, machine: &str, begin: Option<Begin>, within: Duration) -> Result<Claimed> {
+        let machine = machine.to_owned();
+        match self.ask(&Ask::Claim { machine, begin }, within)? {
+            Answer::Claimed {
+                term,
+                at,
+                dir,
+                token,
+                keepers,
+            } => Ok(Claimed {
+                term,
+                at,
+                dir: dir.into(),
+                token,
+                keepers,
+            }),
+            answer => bail!("the keeper answered with {answer:?}"),
+        }
+    }
+
+    /// The machine is protected no more, or is no more. The other keepers are told too, those that cannot be reached now as
+    /// soon as they can.
+    pub fn forget(&self, machine: &str) -> Result<()> {
+        let machine = machine.to_owned();
+        match self.ask(&Ask::Drop { machine }, Duration::from_secs(30))? {
+            Answer::Dropped => Ok(()),
+            answer => bail!("the keeper answered with {answer:?}"),
+        }
+    }
+
+    pub fn state(&self) -> Result<Vec<Kept>> {
+        match self.ask(&Ask::State, Duration::from_secs(10))? {
+            Answer::State { machines } => Ok(machines),
+            answer => bail!("the keeper answered with {answer:?}"),
+        }
+    }
+
+    /// Hears of every machine that is claimed because its server fell silent, those first that still wait for a monitor.
+    pub fn watch(&self) -> Result<Watch> {
+        let mut stream = self.connect()?;
+        stream.write_all(&says(Kind::Ask, 0, &Ask::Watch))?;
+        Ok(Watch(stream))
+    }
+
+    fn connect(&self) -> Result<UnixStream> {
+        UnixStream::connect(&self.0)
+            .with_context(|| format!("no keeper listens on {}", self.0.display()))
+    }
+
+    fn ask(&self, ask: &Ask, within: Duration) -> Result<Answer> {
+        let mut stream = self.connect()?;
+        stream.set_read_timeout(Some(within))?;
+        stream.write_all(&says(Kind::Ask, 0, ask))?;
+        match answer(&mut stream).context("the keeper did not answer")? {
+            Answer::No { why } => bail!("the keeper says no: {why}"),
+            answer => Ok(answer),
+        }
+    }
+}
+
+/// An open ear: see [`Client::watch`].
+pub struct Watch(UnixStream);
+
+impl Watch {
+    /// Waits for the next one. An error means that the keeper is gone, or starts again: watch anew.
+    pub fn hear(&mut self) -> Result<Gone> {
+        match answer(&mut self.0)? {
+            Answer::Gone {
+                machine,
+                was,
+                term,
+                at,
+            } => Ok(Gone {
+                machine,
+                was,
+                term,
+                at,
+            }),
+            answer => bail!("the keeper answered with {answer:?}"),
+        }
+    }
+}
+
+fn answer(stream: &mut UnixStream) -> Result<Answer> {
+    let (head, blocks) = read(stream, MOST, || ())?;
+    let body = &blocks[HEAD..HEAD + head.length as usize];
+    head.holds(body)?;
+    Ok(said(body)?)
+}

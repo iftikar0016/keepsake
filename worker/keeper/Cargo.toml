@@ -5,6 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[lib]
+name = "virtax_keeper"
+
+[[bin]]
+name = "virtax-keeper"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 crc32c.workspace = true

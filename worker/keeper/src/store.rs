@@ -100,6 +100,9 @@ pub struct About {
     pub to: String,
     /// The machine ended by itself or was stopped: nobody takes it over.
     pub ended: bool,
+    /// What the machine is made of, as its last monitor said.
+    pub said: Shape,
+    /// The same for the files that count.
     pub shape: Shape,
     /// Which files count: see [`Files::turn`].
     pub turn: u64,
@@ -189,7 +192,7 @@ pub struct Back {
     known: Arc<Known>,
     states: Slots,
     pub files: Option<Files>,
-    free: Option<Arc<Free>>,
+    pub free: Arc<Free>,
 }
 
 impl Back {
@@ -203,9 +206,7 @@ impl Back {
             }
             Order::Settle(part) => {
                 self.settle()?;
-                if let Some(free) = &self.free {
-                    free.free(part);
-                }
+                self.free.free(part);
             }
             Order::Whole(files, done) => {
                 let old = self.files.replace(*files);
@@ -259,10 +260,6 @@ impl Back {
         }
         Ok(())
     }
-
-    pub fn frees(&mut self, free: Arc<Free>) {
-        self.free = Some(free);
-    }
 }
 
 /// All of it, as it is when a machine begins to be kept or was read back.
@@ -292,7 +289,7 @@ impl Store {
             place,
             known: known.clone(),
             files: None,
-            free: None,
+            free: Arc::new(Free::default()),
         };
         back.tidy()?;
         Ok(Self {
@@ -341,9 +338,12 @@ impl Store {
             )
         })?;
         self.back.states.next = 1 - slot;
-        let journal = Journal::open(self.back.place.clone(), &about.token)?
-            .ok_or_else(|| anyhow::anyhow!("its journal is not there"))?;
-        self.back.frees(journal.free.clone());
+        let journal = Journal::open(
+            self.back.place.clone(),
+            &about.token,
+            self.back.free.clone(),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("its journal is not there"))?;
         let row = journal.read(laid)?;
         self.back.files = Some(files);
         for frame in row {

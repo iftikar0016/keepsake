@@ -241,6 +241,16 @@ impl Files {
             && name.rsplit('.').next() != Some(&turn.to_string())
     }
 
+    /// Removes them: a copy that was never whole.
+    pub fn remove(&self, place: &dyn Place) -> io::Result<()> {
+        place.remove(&memory_name(self.turn))?;
+        for number in 0..self.disks.len() {
+            place.remove(&disk_name(number, self.turn))?;
+            place.remove(&map_name(number, self.turn))?;
+        }
+        Ok(())
+    }
+
     /// Lays a run of a full copy.
     pub fn piece(&mut self, kind: Kind, piece: &Piece<'_>) -> io::Result<()> {
         if !self.shape.takes_piece(kind, piece) {

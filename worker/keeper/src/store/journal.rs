@@ -81,6 +81,12 @@ fn head(bytes: &[u8]) -> Result<Head, Broken> {
 /// Which parts of the journal hold saves that the files do not have for good yet.
 pub struct Free(Mutex<([bool; 3], bool)>, Condvar);
 
+impl Default for Free {
+    fn default() -> Self {
+        Self(Mutex::new(([true, false, false], false)), Condvar::new())
+    }
+}
+
 impl Free {
     fn held(&self) -> MutexGuard<'_, ([bool; 3], bool)> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -136,12 +142,12 @@ pub struct Journal {
     size: u64,
     half: usize,
     at: u64,
-    pub free: Arc<Free>,
+    free: Arc<Free>,
 }
 
 impl Journal {
     /// A new journal. All its blocks are written once now, so that no save waits for the file system to find room for it.
-    pub fn new(place: Arc<dyn Place>, key: &str, size: u64) -> io::Result<Self> {
+    pub fn new(place: Arc<dyn Place>, key: &str, size: u64, free: Arc<Free>) -> io::Result<Self> {
         let size = size.next_multiple_of(BLOCK as u64).max(BLOCK as u64);
         let zeros = Blocks::new((1 << 20).min(size as usize));
         for name in &NAMES[..2] {
@@ -153,10 +159,11 @@ impl Journal {
                 at += part;
             }
         }
-        Self::open(place, key)?.ok_or_else(|| io::Error::other("the new journal is not there"))
+        Self::open(place, key, free)?
+            .ok_or_else(|| io::Error::other("the new journal is not there"))
     }
 
-    pub fn open(place: Arc<dyn Place>, key: &str) -> io::Result<Option<Self>> {
+    pub fn open(place: Arc<dyn Place>, key: &str, free: Arc<Free>) -> io::Result<Option<Self>> {
         let (Some(first), Some(second)) =
             (place.open(NAMES[0], true)?, place.open(NAMES[1], true)?)
         else {
@@ -171,10 +178,7 @@ impl Journal {
             size,
             half: 0,
             at: 0,
-            free: Arc::new(Free(
-                Mutex::new(([true, false, false], false)),
-                Condvar::new(),
-            )),
+            free,
         }))
     }
 

@@ -399,7 +399,7 @@ impl Trial {
             self.back()?;
         }
         let journal = self.store.journal.as_mut().unwrap();
-        let free = journal.free.clone();
+        let free = self.store.back.free.clone();
         let written = journal.write(&mut frame)?;
         self.had = Some(frame.at);
         for order in written.orders(&Arc::new(frame)) {
@@ -457,8 +457,7 @@ impl Trial {
         let frame = Frame::of(&self.subject.save(self.term, &mut self.dice))?;
         files.lay(frame.at, &frame.save()?)?;
         if self.store.journal.is_none() {
-            let journal = Journal::new(place, "token", HALF)?;
-            self.store.back.frees(journal.free.clone());
+            let journal = Journal::new(place, "token", HALF, self.store.back.free.clone())?;
             self.store.journal = Some(journal);
         }
         let (done, _answer) = channel();
@@ -579,6 +578,7 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
         term: 1,
         to: "a".into(),
         ended: false,
+        said: Shape::default(),
         shape: Shape::default(),
         turn: 0,
         laid: None,
@@ -642,7 +642,7 @@ fn damage_is_refused_in_plain_words() {
         broken: Break::Nothing,
     })));
     let place: Arc<dyn Place> = Arc::new(disk.clone());
-    let journal = &mut Journal::new(place.clone(), "token", HALF).unwrap();
+    let journal = &mut Journal::new(place.clone(), "token", HALF, Arc::default()).unwrap();
     let mut subject = Subject::new();
     let mut ends = Vec::new();
     for _ in 0..3 {
@@ -670,7 +670,9 @@ fn damage_is_refused_in_plain_words() {
     }
     assert_eq!(journal.read(At::default()).unwrap().len(), 3);
     // Another machine's token opens none of it.
-    let other = Journal::open(place, "another").unwrap().unwrap();
+    let other = Journal::open(place, "another", Arc::default())
+        .unwrap()
+        .unwrap();
     assert_eq!(other.read(At::default()).unwrap().len(), 0);
     let rot =
         |at: u64| disk.with(|inside| inside.files[inside.names["journal-0"]].now[at as usize] ^= 1);

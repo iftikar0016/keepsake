@@ -38,6 +38,8 @@ pub trait Place: Send + Sync {
         links: &[(String, String)],
         files: &[(String, Vec<u8>)],
     ) -> io::Result<PathBuf>;
+    /// The machine is dropped. Its directory may soon be another one's: nothing is made or removed in it from here on.
+    fn close(&self) {}
 }
 
 /// Memory in whole blocks at addresses that a disk can read from by itself.
@@ -70,7 +72,7 @@ impl std::ops::DerefMut for Blocks {
 }
 
 /// A directory of a real disk.
-pub struct Dir(PathBuf);
+pub struct Dir(PathBuf, AtomicBool);
 
 impl Dir {
     /// Opens the directory, or makes it.
@@ -84,11 +86,19 @@ impl Dir {
                 fs::File::open(parent)?.sync_all()?;
             }
         }
-        Ok(Self(path))
+        Ok(Self(path, AtomicBool::new(false)))
+    }
+
+    fn is_open(&self) -> io::Result<()> {
+        if self.1.load(Ordering::Acquire) {
+            return Err(io::Error::other("the machine is dropped"));
+        }
+        Ok(())
     }
 
     /// Some file systems know no `O_DIRECT`: there a write is followed by a flush.
     fn open_as(&self, name: &str, through: bool, create: bool) -> io::Result<Real> {
+        self.is_open()?;
         let path = self.0.join(name);
         let open = |direct: bool| {
             let mut options = OpenOptions::new();
@@ -132,7 +142,12 @@ impl Place for Dir {
         Ok(Arc::new(made))
     }
 
+    fn close(&self) {
+        self.1.store(true, Ordering::Release);
+    }
+
     fn remove(&self, name: &str) -> io::Result<()> {
+        self.is_open()?;
         match fs::remove_file(self.0.join(name)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
@@ -156,6 +171,7 @@ impl Place for Dir {
         links: &[(String, String)],
         files: &[(String, Vec<u8>)],
     ) -> io::Result<PathBuf> {
+        self.is_open()?;
         let all = self.0.join("claims");
         // What was handed out for a claim before is no longer to be opened. Whoever has it open keeps it.
         match fs::remove_dir_all(&all) {
