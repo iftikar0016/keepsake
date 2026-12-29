@@ -34,6 +34,12 @@ pub trait Kept: Send + Sync {
     fn written_from(&self, _from: u64, _into: &mut Vec<u8>) -> std::io::Result<Option<u64>> {
         Ok(None)
     }
+
+    /// While the machine goes on and is still being saved: begins what `Backend::settle` does, so that little is left for it
+    /// and the machine stands still only shortly as it is protected no more. Takes as long as what was written takes.
+    fn settle_ahead(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// A device that is shut. Dropping it lets the device go on.

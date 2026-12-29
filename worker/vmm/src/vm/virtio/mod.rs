@@ -5,7 +5,7 @@ mod loop_bench;
 pub mod mem;
 pub mod net;
 pub mod pmem;
-mod ring;
+pub(super) mod ring;
 pub mod stand_in;
 #[cfg(test)]
 mod waiting_tests;
@@ -49,12 +49,46 @@ const TABLE: u64 = 0x4000;
 const PENDING: u64 = 0x5000;
 const BAR_SIZE: u64 = 0x8000;
 
+/// What raises a queue's interrupt.
+pub trait Raise: Send + Sync {
+    fn trigger(&self, vector: u16);
+    fn event(&self, vector: u16) -> Option<&EventFd>;
+}
+
+impl Raise for Msix {
+    fn trigger(&self, vector: u16) {
+        Msix::trigger(self, vector);
+    }
+
+    fn event(&self, vector: u16) -> Option<&EventFd> {
+        Msix::event(self, vector)
+    }
+}
+
+/// For a queue whose driver is the vmm itself: no machine is interrupted, whoever waits on the event is woken.
+impl Raise for EventFd {
+    fn trigger(&self, _vector: u16) {
+        let _ = self.write(1);
+    }
+
+    fn event(&self, _vector: u16) -> Option<&EventFd> {
+        Some(self)
+    }
+}
+
 pub struct Interrupt {
-    msix: Arc<Msix>,
+    msix: Arc<dyn Raise>,
     vector: u16,
 }
 
 impl Interrupt {
+    pub fn own(event: EventFd) -> Self {
+        Self {
+            msix: Arc::new(event),
+            vector: 0,
+        }
+    }
+
     pub fn trigger(&self) {
         self.msix.trigger(self.vector);
     }
@@ -218,6 +252,16 @@ pub trait Backend: Send {
     }
     fn adopt(&mut self, _saved: &[u8]) -> bool {
         false
+    }
+    /// Lets go of the volume the device serves and gives it to whoever serves it next: `None` for a device without one.
+    /// The device is quiesced before.
+    fn lease(&mut self) -> Option<crate::storage::Lease> {
+        None
+    }
+    /// Has what a protected machine wrote put into the device's volume, as the machine is protected no more. The device is
+    /// quiesced before, and the machine's last save confirmed.
+    fn settle(&mut self) -> anyhow::Result<()> {
+        Ok(())
     }
     fn save_more(&self, _device: &mut saved::Device) {}
     fn restore_more(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
