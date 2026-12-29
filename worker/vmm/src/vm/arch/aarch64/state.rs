@@ -179,6 +179,26 @@ pub fn save_processor(vcpu: &VcpuFd, _host: &Host) -> anyhow::Result<saved::Proc
     })
 }
 
+/// What of a processor is known since it was first read: nothing is left out on arm64 yet.
+pub struct Known;
+
+pub fn save_again(
+    vcpu: &VcpuFd,
+    host: &Host,
+    _known: &mut Option<Known>,
+) -> anyhow::Result<saved::Processor> {
+    save_processor(vcpu, host)
+}
+
+pub fn whole(_processor: &mut saved::Processor) {}
+
+/// As x86-64's: here a state does not say when it was taken, and its clocks go on from it.
+pub fn later(_state: &mut saved::State) -> std::time::Duration {
+    std::time::Duration::ZERO
+}
+
+pub fn were_away(_vcpus: &[VcpuFd]) {}
+
 pub fn restore_processor(
     vcpu: &VcpuFd,
     saved: &saved::Processor,

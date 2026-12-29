@@ -573,6 +573,46 @@ pub fn save_chips(
     })
 }
 
+/// Sets the clocks in `state` on by the time that went by since it was taken, as this host's and that host's clocks tell it:
+/// a machine set from it finds that time gone, as after a pause of its processors alone. How long it was: nothing where the
+/// state does not say when it was taken, or the clocks disagree about which came first.
+pub fn later(state: &mut saved::State) -> std::time::Duration {
+    let none = std::time::Duration::ZERO;
+    let Some(mut clock) = state
+        .chips
+        .as_ref()
+        .and_then(|chips| kvm_clock_data::read_from_bytes(&chips.clock).ok())
+        .filter(|clock| clock.flags & kvm_bindings::KVM_CLOCK_REALTIME != 0)
+    else {
+        return none;
+    };
+    let gap = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(clock.realtime))
+        .unwrap_or(none);
+    let nanoseconds = u64::try_from(gap.as_nanos()).unwrap_or(0);
+    clock.clock = clock.clock.wrapping_add(nanoseconds);
+    if let Some(chips) = &mut state.chips {
+        chips.clock = bytes(&clock);
+    }
+    for processor in &mut state.processors {
+        let ticks = u128::from(nanoseconds) * u128::from(processor.tsc_khz) / 1_000_000;
+        for msr in processor.msrs.iter_mut().filter(|msr| msr.index == TSC) {
+            msr.data = msr.data.wrapping_add(u64::try_from(ticks).unwrap_or(0));
+        }
+    }
+    gap
+}
+
+/// Tells the machine's clock that its processors were away for a while, so that its kernel does not take the time that went by
+/// for a processor that hangs. A processor whose kernel does not use the clock has nowhere to be told.
+pub fn were_away(vcpus: &[VcpuFd]) {
+    for vcpu in vcpus {
+        if let Err(error) = vcpu.kvmclock_ctrl() {
+            tracing::debug!(%error, "a processor is not told that it was away");
+        }
+    }
+}
+
 pub fn restore_chips(
     vm: &VmFd,
     _irqchip: &super::Irqchip,

@@ -4,24 +4,46 @@
 //! hears of anything that could still be lost: whichever server dies, or all of them, the machine goes on from a save that
 //! knows everything it ever said.
 //!
-//! `gate` is what its devices share with the saver, `disk` and `net` are the devices made for it, `state` reads the rest of
-//! the machine, and `saver` takes the saves and speaks with the keepers.
+//! `gate` is what its devices share with the saver, `door` a simple device's side of it, `disk` and `net` are the devices
+//! made for it, `state` reads the rest of the machine, `claim` is what it goes on from, and `saver` takes the saves and speaks
+//! with the keepers.
 
+pub mod claim;
 pub mod disk;
+pub mod door;
 pub mod gate;
+mod machine;
 pub mod net;
 pub mod saver;
 pub mod state;
 
 use std::sync::Arc;
 
-use crate::vm::virtio::Label;
+use crate::vm::virtio::{Backend, Label};
 
 /// The exit code of a vmm whose machine another one runs now: it let nothing more go and wrote nothing more down.
 pub const SUPERSEDED: i32 = 86;
 
+/// What a machine is started with when it is protected from the start: as it goes on from a save, or as its guest starts
+/// again.
+#[derive(Default)]
+pub struct Kit {
+    /// The one its disks and nets were made with.
+    pub bell: gate::Bell,
+    /// Its disks and nets, in the place of those made for any machine.
+    pub devices: Vec<(Label, Box<dyn Backend>)>,
+}
+
+impl Kit {
+    pub fn take(&mut self, label: &Label) -> Option<Box<dyn Backend>> {
+        let at = self.devices.iter().position(|(of, _)| of == label)?;
+        Some(self.devices.swap_remove(at).1)
+    }
+}
+
 /// A device of a protected machine.
 pub struct Device {
+    /// The machine's console, which is no device of its own, has a name that none has.
     pub label: Label,
     pub part: Part,
     pub kept: Arc<dyn gate::Kept>,

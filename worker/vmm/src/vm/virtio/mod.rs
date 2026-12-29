@@ -5,7 +5,7 @@ mod loop_bench;
 pub mod mem;
 pub mod net;
 pub mod pmem;
-pub(super) mod ring;
+pub(in crate::vm) mod ring;
 pub mod stand_in;
 #[cfg(test)]
 mod waiting_tests;
@@ -223,10 +223,6 @@ pub enum Unjoined {
     Failed(anyhow::Error),
 }
 
-/// Makes the device that takes over from the one it is given.
-#[cfg(feature = "testing")]
-pub type Make<'a> = dyn FnMut(&dyn Backend) -> anyhow::Result<Box<dyn Backend>> + 'a;
-
 pub trait Backend: Send {
     fn id(&self) -> u16;
     fn class(&self) -> u32;
@@ -285,6 +281,39 @@ pub trait Backend: Send {
     /// for as long as the device is there, whether or not its driver started it.
     fn kept(&self) -> Option<Arc<dyn super::kept::gate::Kept>> {
         None
+    }
+}
+
+/// In the place of a device that is being exchanged for another, or was taken out to be put into the machine's next run.
+struct Nothing;
+
+impl Backend for Nothing {
+    fn id(&self) -> u16 {
+        0
+    }
+    fn class(&self) -> u32 {
+        0
+    }
+    fn features(&self) -> u64 {
+        0
+    }
+    fn queues(&self) -> u16 {
+        0
+    }
+    fn queue_size(&self) -> u16 {
+        0
+    }
+    fn read_config(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+    fn activate(&mut self, _activation: Activation) -> anyhow::Result<()> {
+        anyhow::bail!("the device is being exchanged")
+    }
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        Ok(Vec::new())
+    }
+    fn reset(&mut self) -> Ending {
+        Ending::default()
     }
 }
 
@@ -1036,6 +1065,86 @@ impl Transport {
     pub fn save(&mut self) -> anyhow::Result<saved::Device> {
         self.quiesce()?;
         let held = self.held.as_deref().unwrap_or_default();
+        Ok(self.state(held, Vec::new()))
+    }
+
+    /// The device's state while a save has it shut.
+    fn save_shut(&self, shut: &dyn super::kept::gate::Shut) -> saved::Device {
+        if self.running() {
+            self.state(&shut.positions(), shut.under_way())
+        } else {
+            self.state(&[], Vec::new())
+        }
+    }
+
+    /// Quiets the device, unless it does not answer: then it goes on as it was.
+    fn stand_still(&mut self) -> anyhow::Result<()> {
+        let quiet = self.quiesce();
+        if quiet.is_err() || self.lost {
+            self.thaw();
+            if self.lost {
+                self.repair();
+            }
+            quiet?;
+            anyhow::bail!("{} did not answer all it was asked", self.label.shown());
+        }
+        Ok(())
+    }
+
+    /// Exchanges what serves the device while the machine runs: the old backend is stopped, `make` makes the new one of it,
+    /// and that goes on where the old one stood. If there is no new one, the old one goes on. What ends the old one is
+    /// answered, to be ended where no lock is held.
+    fn exchange(&mut self, make: &mut super::pci::Exchange<'_>) -> anyhow::Result<Ending> {
+        self.stand_still()?;
+        let positions = self.held.take();
+        let go_on = |device: &mut Self, error| {
+            device.held = positions.clone();
+            device.thaw();
+            Err(error)
+        };
+        let mut new = match make(&mut *self.backend) {
+            Ok(new) => new,
+            Err(error) => return go_on(self, error),
+        };
+        let mut more = saved::Device::default();
+        self.backend.save_more(&mut more);
+        let fits = |new: &mut dyn Backend| -> anyhow::Result<()> {
+            let beyond = self.saved_features() & !new.features();
+            anyhow::ensure!(
+                usize::from(new.queues()) == self.settings.len()
+                    && self
+                        .settings
+                        .iter()
+                        .all(|setting| setting.size <= new.queue_size())
+                    && beyond == 0,
+                "{} cannot be exchanged: the new one has {} queues of {} where it has {}, and lacks the features {beyond:#x}",
+                self.label.shown(),
+                new.queues(),
+                new.queue_size(),
+                self.settings.len()
+            );
+            new.restore_more(&more)
+        };
+        if let Err(error) = fits(&mut *new) {
+            return go_on(self, error);
+        }
+        let mut old = std::mem::replace(&mut self.backend, new);
+        for setting in &mut self.settings {
+            setting.under_way.clear();
+        }
+        let ended = old.end();
+        // Not `AfterPause`: that is for a backend that knows by itself what it did before.
+        if let Some(at) = &positions
+            && let Err(Unstarted::Queues(error) | Unstarted::Backend(error)) =
+                self.start(Activated::FromState, at)
+        {
+            self.held = positions;
+            return Err(error.context(format!("{} cannot go on", self.label.shown())));
+        }
+        Ok(ended)
+    }
+
+    fn state(&self, held: &[Option<Position>], mut under_way: Vec<Vec<u16>>) -> saved::Device {
         let queues = self
             .settings
             .iter()
@@ -1055,7 +1164,13 @@ impl Transport {
                         next_avail: u32::from(position.next_avail),
                         next_used: u32::from(position.next_used),
                     }),
-                under_way: Vec::new(),
+                under_way: under_way
+                    .get_mut(index)
+                    .map(std::mem::take)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(u32::from)
+                    .collect(),
             })
             .collect();
         let mut device = saved::Device {
@@ -1085,7 +1200,7 @@ impl Transport {
             pairs_used: 0,
         };
         self.backend.save_more(&mut device);
-        Ok(device)
+        device
     }
 
     pub fn config_changed(&mut self) {
@@ -1359,28 +1474,36 @@ impl Function for Transport {
         Self::thaw(self);
     }
 
-    #[cfg(feature = "testing")]
-    fn exchange(
-        &mut self,
-        make: &mut Make<'_>,
-    ) -> anyhow::Result<Option<Arc<dyn super::kept::gate::Kept>>> {
-        Self::quiesce(self)?;
-        let mut more = saved::Device::default();
-        self.backend.save_more(&mut more);
-        let mut other = make(&*self.backend)?;
-        other.restore_more(&more)?;
-        // What served it ends once the machine runs again: closing vhost-net takes milliseconds.
-        let was = std::mem::replace(&mut self.backend, other);
-        self.ending.then(move || drop(was));
-        if let Some(positions) = self.held.take() {
-            self.start(Activated::FromState, &positions)
-                .map_err(|(Unstarted::Queues(error) | Unstarted::Backend(error))| error)?;
-        }
-        Ok(self.backend.kept())
-    }
-
     fn save(&mut self) -> anyhow::Result<saved::Device> {
         Self::save(self)
+    }
+
+    fn kept(&self) -> Option<Arc<dyn super::kept::gate::Kept>> {
+        self.backend.kept()
+    }
+
+    fn save_shut(&self, shut: &dyn super::kept::gate::Shut) -> Option<saved::Device> {
+        Some(Self::save_shut(self, shut))
+    }
+
+    fn exchange(&mut self, make: &mut super::pci::Exchange<'_>) -> anyhow::Result<Ending> {
+        Self::exchange(self, make)
+    }
+
+    fn settle(&mut self) -> anyhow::Result<()> {
+        if self.label.kind != saved::Kind::Block {
+            return Ok(());
+        }
+        self.stand_still()?;
+        self.backend.settle()
+    }
+
+    fn take_backend(&mut self) -> Option<Box<dyn Backend>> {
+        Some(std::mem::replace(&mut self.backend, Box::new(Nothing)))
+    }
+
+    fn device_config(&self, into: &mut [u8]) {
+        self.backend.read_config(0, into);
     }
 
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {

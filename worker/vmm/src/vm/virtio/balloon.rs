@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
+use crate::vm::kept::door::Door;
+use crate::vm::kept::gate::Kept;
 use crate::vm::memory::GuestMemoryMmap;
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
@@ -42,6 +44,7 @@ struct Worker {
 pub struct Balloon {
     given: Arc<Given>,
     giver: Arc<Giver>,
+    door: Arc<Door>,
     worker: Option<Worker>,
 }
 
@@ -50,6 +53,7 @@ impl Balloon {
         Self {
             given,
             giver,
+            door: Arc::default(),
             worker: None,
         }
     }
@@ -88,11 +92,13 @@ impl Backend for Balloon {
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         self.reset().end();
+        self.door.starts(&activation.queues);
         let stop = Stop::new()?;
         let serving = Serving {
             memory: activation.memory,
             given: self.given.clone(),
             giver: self.giver.clone(),
+            door: self.door.clone(),
             stop: stop.clone(),
             queues: activation.queues,
         };
@@ -112,6 +118,7 @@ impl Backend for Balloon {
             .thread
             .join()
             .map_err(|_| anyhow::anyhow!("the balloon's queue thread panicked"))?;
+        self.door.stopped();
         Ok(queues
             .iter()
             .map(|queue| queue.as_ref().map(Position::of))
@@ -124,7 +131,12 @@ impl Backend for Balloon {
             worker.stop.set();
             ending.join(worker.thread);
         }
+        self.door.stopped();
         ending
+    }
+
+    fn kept(&self) -> Option<Arc<dyn Kept>> {
+        Some(self.door.clone())
     }
 }
 
@@ -138,6 +150,7 @@ struct Serving {
     memory: GuestMemoryMmap,
     given: Arc<Given>,
     giver: Arc<Giver>,
+    door: Arc<Door>,
     stop: Stop,
     queues: Vec<Option<Active>>,
 }
@@ -204,6 +217,7 @@ impl Serving {
         let stop = &self.stop;
         let given = &self.given;
         let giver = &self.giver;
+        let door = &self.door;
         let Some(Some(active)) = self.queues.get_mut(index) else {
             return false;
         };
@@ -211,11 +225,19 @@ impl Serving {
             let queue: &mut Queue = &mut active.queue;
             let mut pass = ring::Pass::budgeted(stop, queue);
             loop {
-                queue.disable_notification(memory)?;
-                if !ring::reachable(queue, memory) {
-                    return Ok(false);
+                {
+                    let _inside = door.enter();
+                    queue.disable_notification(memory)?;
+                    if !ring::reachable(queue, memory) {
+                        return Ok(false);
+                    }
                 }
-                while let Some(chain) = pass.next(queue, memory) {
+                // What is given back was said to be free, and nobody counts on what it holds until the machine is answered:
+                // it is given back outside the door, however long it takes, and only the answer is given inside.
+                while let Some(chain) = {
+                    let _inside = door.enter();
+                    pass.next(queue, memory)
+                } {
                     let head = chain.head_index();
                     if index == REPORT {
                         // The host is asked once for each run of places
@@ -255,7 +277,9 @@ impl Serving {
                             given.0.fetch_add(bytes, Ordering::Relaxed);
                         }
                     }
+                    let mut inside = door.enter();
                     queue.add_used(memory, head, 0)?;
+                    inside.stands(index, queue);
                 }
                 // Spent, it goes around again at once: what it used is told
                 // when a pass finds the ring empty, as before.
@@ -265,10 +289,12 @@ impl Serving {
                 if stop.is_set() {
                     break;
                 }
+                let _inside = door.enter();
                 if !queue.enable_notification(memory)? {
                     break;
                 }
             }
+            let _inside = door.enter();
             if queue.needs_notification(memory)? {
                 active.interrupt.trigger();
             }

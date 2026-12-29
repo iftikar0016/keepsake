@@ -1,0 +1,487 @@
+//! What a machine does to be protected: exchanging its disks and nets for those made for it while it runs, going on from a
+//! save, starting again, and ending.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use anyhow::Context;
+use virtax_machine::{Block, Machine, Net};
+
+use super::claim::Claim;
+use super::disk::{Disk, Written};
+use super::gate::Kept as _;
+use super::saver::{Saver, Subject};
+use super::state::{Processors, Reader};
+use super::{Device, Kit, Part};
+use crate::fitting::Fittings;
+use crate::proto::{self, saved};
+use crate::storage::Storage;
+use crate::vm::bus::lock;
+use crate::vm::virtio::tap::Queues;
+use crate::vm::virtio::vhost_user::VhostUserBlock;
+use crate::vm::virtio::{Backend, Ending, Label, net};
+use crate::vm::{Built, How, Setup, Shape, Vm, Wanted, arch, comeback, fits_here};
+
+fn block_label(block: &Block) -> Label {
+    Label {
+        kind: saved::Kind::Block,
+        name: block.name.to_string(),
+    }
+}
+
+fn net_label(net: &Net) -> Label {
+    Label {
+        kind: saved::Kind::Net,
+        name: net.name.to_string(),
+    }
+}
+
+/// Where this vmm keeps what disk `number` is told to write.
+fn scratch(kept: &proto::Kept, number: usize) -> anyhow::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(&kept.scratch)
+        .with_context(|| format!("cannot make the directory {}", kept.scratch))?;
+    Ok(Path::new(&kept.scratch).join(format!("disk-{number}")))
+}
+
+/// The disks and nets a machine goes on from a save with.
+fn kit(
+    machine: &Machine,
+    fittings: &Fittings,
+    storage: &Storage,
+    shape: &Shape,
+    claim: &Claim,
+) -> anyhow::Result<Kit> {
+    let kept = fittings
+        .kept
+        .as_ref()
+        .context("nothing says how the machine is protected")?;
+    let mut kit = Kit::default();
+    for (number, block) in machine.blocks.iter().enumerate() {
+        let queues = shape
+            .blocks
+            .iter()
+            .find(|(name, _)| name == block.name.as_str())
+            .map(|(_, queues)| *queues)
+            .with_context(|| format!("the save does not have the block {}", block.name))?;
+        let disk = Disk::new(
+            storage.attach(&block.volume, &block.name)?,
+            block.name.clone(),
+            queues,
+            Written {
+                scratch: scratch(kept, number)?,
+                kept: Some(claim.disk(number)),
+            },
+        )
+        .with_context(|| format!("cannot go on with the block {}", block.name))?;
+        kit.devices.push((block_label(block), Box::new(disk)));
+    }
+    for net in &machine.nets {
+        let tap = fittings
+            .taps
+            .get(&net.name)
+            .with_context(|| format!("the net {} has no tap", net.name))?;
+        let address = net
+            .address
+            .as_str()
+            .parse()
+            .with_context(|| format!("the net {} has no IPv4 address", net.name))?;
+        let taps = Queues::open(tap.tap.as_str(), usize::from(shape.queues))
+            .with_context(|| format!("cannot open the tap {}", tap.tap.as_str()))?;
+        let device = super::net::Net::new(
+            net::mac(address),
+            tap.largest.bytes(),
+            Arc::new(taps),
+            kit.bell.clone(),
+            true,
+        )
+        .with_context(|| format!("cannot go on with the net {}", net.name))?;
+        kit.devices.push((net_label(net), Box::new(device)));
+    }
+    Ok(kit)
+}
+
+impl Built {
+    /// Rule 2: what the machine says is held back from its first word on.
+    pub(in crate::vm) fn hold_back(&self) {
+        self.console.hold(true);
+        for (_, function) in lock(&self.root).placed() {
+            if let Some(kept) = function.kept() {
+                kept.hold(true);
+            }
+        }
+    }
+}
+
+impl Vm {
+    /// Builds the machine as the claim has it. It is held: what it does next is to be saved (`Vm::keep`), and so nothing runs
+    /// before its saver does.
+    pub(in crate::vm) fn go_on_from(
+        setup: Setup<'_>,
+        mut state: Box<saved::State>,
+        claim: &Claim,
+    ) -> anyhow::Result<Self> {
+        let shape = Shape::of_state(&state)?;
+        fits_here(&state, shape.room.cpus)?;
+        let kit = kit(setup.machine, setup.fittings, setup.storage, &shape, claim)?;
+        let nets = setup.machine.nets.clone();
+        let packets = claim.packets(nets.len())?;
+        let mut built = Built::make(setup, shape, false, kit)?;
+        let bytes = claim.fill(&built.guest)?;
+        built.steps.mark("filled");
+        // Our part inside a machine puts its hour right once it is told, and what the machine counts by goes on as if no time
+        // had passed. A machine without it finds the time gone by, as one whose processors were not run for so long.
+        let gap = match comeback::known(&built.guest)? {
+            true => None,
+            false => Some(arch::later(&mut state)),
+        };
+        built.hold_back();
+        built.set(&state)?;
+        if gap.is_some() {
+            arch::were_away(&built.vcpus);
+        }
+        {
+            let root = lock(&built.root);
+            for (net, packets) in nets.iter().zip(packets) {
+                let label = net_label(net);
+                let kept = root
+                    .placed()
+                    .find(|(_, function)| *function.label() == label)
+                    .and_then(|(_, function)| function.kept());
+                if let Some(kept) = kept {
+                    kept.again(packets);
+                }
+            }
+        }
+        // What waits for the first save is not to wait long.
+        built.bell.ring();
+        tracing::info!(memory = bytes, set_on_by = ?gap, "the machine goes on from a save");
+        built.finish(Wanted::Pause, How::WentOn)
+    }
+
+    /// Lets a machine that goes on from a save run.
+    pub fn go_on(&self) {
+        self.paused.send_replace(false);
+        self.processors.resume();
+        self.running.set(true);
+        if let Some(refill) = &self.refill {
+            refill.run();
+        }
+    }
+
+    /// Saves the machine that goes on from a save, from its first instruction on, and lets it run.
+    pub fn keep(
+        &self,
+        machine: &Machine,
+        kept: &proto::Kept,
+        assets: String,
+    ) -> anyhow::Result<()> {
+        let saver = Saver::start(self.subject(machine, assets)?, kept)?;
+        *lock(&self.saver) = Some(saver);
+        self.go_on();
+        Ok(())
+    }
+
+    /// Goes on saving a machine whose guest starts again (`Vm::start_again`), and lets it run.
+    pub fn keep_on(&self, saver: Saver, machine: &Machine, assets: String) -> anyhow::Result<()> {
+        let saver = saver.rebooted(self.subject(machine, assets)?)?;
+        *lock(&self.saver) = Some(saver);
+        self.resume()
+            .map_err(|lost| anyhow::anyhow!("the disks {} cannot be had back", lost.join(", ")))
+    }
+
+    /// Protects the machine, which goes on running: exchanges its disks and nets for those made for it, and begins to save it.
+    /// It is protected once `Vm::kept_now` says that a save is confirmed.
+    pub fn protect(
+        &self,
+        machine: &Machine,
+        fittings: &Fittings,
+        kept: &proto::Kept,
+        assets: String,
+    ) -> anyhow::Result<()> {
+        let mut saver = lock(&self.saver);
+        anyhow::ensure!(saver.is_none(), "the machine is protected already");
+        let begun = self
+            .exchange_for_kept(machine, kept)
+            .and_then(|()| Saver::start(self.subject(machine, assets)?, kept));
+        match begun {
+            Ok(begun) => {
+                *saver = Some(begun);
+                Ok(())
+            }
+            Err(error) => {
+                if let Err(undone) = self.exchange_back(machine, fittings, true) {
+                    tracing::error!(
+                        error = format!("{undone:#}"),
+                        "a machine that could not be protected does not have its devices back as they were"
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The machine's devices as its saver sees them, for what is done with them while the machine goes on.
+    pub fn kept_devices(&self) -> Vec<Arc<dyn super::gate::Kept>> {
+        lock(&self.root)
+            .placed()
+            .filter_map(|(_, function)| function.kept())
+            .collect()
+    }
+
+    /// Protects the machine no more. It stands still while its last save is confirmed, what its disks were told to write is
+    /// written to its volumes, and two of its keepers forget it: in this order, as nobody may go on from what the keepers have
+    /// once the machine writes to its volumes itself. If any of it fails the machine goes on protected.
+    pub fn unprotect(&self, machine: &Machine, fittings: &Fittings) -> anyhow::Result<()> {
+        let mut saver = lock(&self.saver);
+        let kept = saver.as_ref().context("the machine is not protected")?;
+        let _ = self.processors.pause();
+        let over = kept
+            .last()
+            .context("the machine's last save is not confirmed")
+            .and_then(|()| lock(&self.root).settle())
+            .and_then(|()| kept.forget());
+        if let Err(error) = over {
+            lock(&self.root).thaw();
+            self.processors.resume();
+            return Err(error.context("the machine goes on protected"));
+        }
+        drop(saver.take());
+        let back = self.exchange_back(machine, fittings, false);
+        self.processors.resume();
+        back
+    }
+
+    /// Exchanges the machine's disks and nets for those made for a protected one, while it runs.
+    pub fn exchange_for_kept(&self, machine: &Machine, kept: &proto::Kept) -> anyhow::Result<()> {
+        for (number, block) in machine.blocks.iter().enumerate() {
+            let scratch = scratch(kept, number)?;
+            self.exchange(&block_label(block), &mut |old| {
+                let queues = old.queues();
+                let lease = old.lease().with_context(|| {
+                    format!(
+                        "the block {} is not a volume: only volumes can be protected",
+                        block.name
+                    )
+                })?;
+                Ok(Box::new(Disk::new(
+                    lease,
+                    block.name.clone(),
+                    queues,
+                    Written {
+                        scratch: scratch.clone(),
+                        kept: None,
+                    },
+                )?))
+            })?;
+        }
+        for net in &machine.nets {
+            self.exchange(&net_label(net), &mut |old| {
+                let (mac, largest) = shown(old);
+                let taps = old.taps().context("the net gives up no tap")?;
+                Ok(Box::new(super::net::Net::new(
+                    mac,
+                    largest,
+                    taps,
+                    self.bell.clone(),
+                    false,
+                )?))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Gives the machine back the disks and nets any machine has, where it has others. With `settle`, what the disks wrote by
+    /// themselves is written to their volumes first.
+    fn exchange_back(
+        &self,
+        machine: &Machine,
+        fittings: &Fittings,
+        settle: bool,
+    ) -> anyhow::Result<()> {
+        // What is held back still goes out by the device that has it.
+        self.console.hold(false);
+        for (_, function) in lock(&self.root).placed() {
+            if let Some(kept) = function.kept() {
+                kept.hold(false);
+            }
+        }
+        let mut first = Ok(());
+        for block in machine.blocks.iter() {
+            let leaving = self.maker.leaving.clone();
+            let back = self.exchange(&block_label(block), &mut |old| {
+                if settle {
+                    old.settle()?;
+                }
+                let lease = old.lease().context("the block gives up no volume")?;
+                Ok(Box::new(
+                    VhostUserBlock::new(lease, block.name.clone(), self.maker.queues())?
+                        .leaving_with(leaving.clone()),
+                ))
+            });
+            first = first.and(back);
+        }
+        for net in &machine.nets {
+            let back = self.exchange(&net_label(net), &mut |old| {
+                let (mac, largest) = shown(old);
+                let taps = old.taps().context("the net gives up no tap")?;
+                let tap = fittings
+                    .taps
+                    .get(&net.name)
+                    .with_context(|| format!("the net {} has no tap", net.name))?;
+                Ok(Box::new(net::Net::on(
+                    mac,
+                    largest,
+                    tap.tap.as_str(),
+                    taps,
+                    &self.maker.guest,
+                )?))
+            });
+            first = first.and(back);
+        }
+        first
+    }
+
+    fn exchange(
+        &self,
+        label: &Label,
+        make: &mut crate::vm::pci::Exchange<'_>,
+    ) -> anyhow::Result<()> {
+        let began = std::time::Instant::now();
+        let ended: Ending = {
+            let mut root = lock(&self.root);
+            let slot = root
+                .slot_of(label.kind, &label.name)
+                .with_context(|| format!("the machine has no {}", label.shown()))?;
+            let function = root
+                .function_at(slot)
+                .with_context(|| format!("the machine has no {}", label.shown()))?;
+            function.exchange(&mut |old| {
+                let mut new = make(old)?;
+                self.maker.watched(label, &mut *new);
+                Ok(new)
+            })?
+        };
+        ended.end();
+        tracing::info!(device = %label.shown(), took_us = began.elapsed().as_micros(), "a device is exchanged while the machine runs");
+        Ok(())
+    }
+
+    /// What a saver needs of the machine.
+    pub fn subject(&self, machine: &Machine, assets: String) -> anyhow::Result<Subject> {
+        // The console first: its door keeps out whoever touches the other devices from outside.
+        let mut devices = vec![Device {
+            label: Label {
+                kind: saved::Kind::Vsock,
+                name: "console".to_owned(),
+            },
+            part: Part::Other,
+            kept: self.console.clone(),
+        }];
+        for (_, function) in lock(&self.root).placed() {
+            let label = function.label().clone();
+            let place = |mut names: Vec<&str>| -> anyhow::Result<u16> {
+                let place = names.iter_mut().position(|name| *name == label.name);
+                Ok(u16::try_from(place.with_context(|| {
+                    format!("the machine's record does not have {}", label.shown())
+                })?)?)
+            };
+            let part = match label.kind {
+                saved::Kind::Block => {
+                    let mut sectors = [0; 8];
+                    function.device_config(&mut sectors);
+                    Part::Disk {
+                        number: place(machine.blocks.iter().map(|b| b.name.as_str()).collect())?,
+                        sectors: u64::from_le_bytes(sectors),
+                    }
+                }
+                saved::Kind::Net => Part::Net {
+                    number: place(machine.nets.iter().map(|net| net.name.as_str()).collect())?,
+                },
+                _ => Part::Other,
+            };
+            let kept = function
+                .kept()
+                .with_context(|| format!("{} cannot be saved while it goes on", label.shown()))?;
+            devices.push(Device { label, part, kept });
+        }
+        let mut reader = Reader {
+            fixed: self.fixed(),
+            vm: self.vm.clone(),
+            irqchip: self.irqchip.clone(),
+            gate: self.processors.gate(),
+            processors: Processors::new(self.processors.vcpus().len(), self.host.clone()),
+            root: self.root.clone(),
+            serial: self.serial.clone(),
+            clock: self.clock.clone(),
+            timer: self.timer.clone(),
+            assets,
+            gone: self.gone.clone(),
+        };
+        Ok(Subject {
+            machine: machine.id.to_string(),
+            vm: self.vm.clone(),
+            guest: self.maker.guest.clone(),
+            stopper: self.processors.stopper(),
+            devices,
+            bell: self.bell.clone(),
+            state: Box::new(move |shuts| reader.read(shuts)),
+        })
+    }
+
+    /// How its saves are doing, while the machine is protected.
+    pub fn kept_now(&self) -> Option<proto::KeptNow> {
+        lock(&self.saver).as_ref().map(Saver::now)
+    }
+
+    /// The machine ended by itself or is stopped: it runs no more, and if it is protected, its last save is confirmed and
+    /// nobody takes it over.
+    pub fn end(&self) {
+        let Some(saver) = lock(&self.saver).take() else {
+            return;
+        };
+        let _ = self.processors.pause();
+        if let Err(error) = saver.end() {
+            tracing::error!(
+                error = format!("{error:#}"),
+                "the machine's last save is not confirmed: another server may take the machine over"
+            );
+        }
+    }
+
+    /// Takes a protected machine apart whose guest starts again: its saver, and the disks and nets that go on in the next run.
+    pub fn take_apart(&self) -> Option<(Saver, Kit)> {
+        let saver = lock(&self.saver).take()?;
+        let _ = self.processors.pause();
+        {
+            // No save is under way then, and none after finds the machine whole.
+            let _shut = self.console.shut();
+            self.gone.store(true, Ordering::Release);
+        }
+        let mut kit = Kit {
+            bell: self.bell.clone(),
+            devices: Vec::new(),
+        };
+        let mut ended = Ending::default();
+        for function in lock(&self.root).functions() {
+            let label = function.label().clone();
+            if !matches!(label.kind, saved::Kind::Block | saved::Kind::Net) {
+                continue;
+            }
+            if let Some(mut device) = function.take_backend() {
+                ended = ended.and(device.reset());
+                kit.devices.push((label, device));
+            }
+        }
+        ended.end();
+        Some((saver, kit))
+    }
+}
+
+/// A net's address and the largest packet it carries, as its driver reads them.
+fn shown(net: &mut dyn Backend) -> (net::Mac, u16) {
+    let mut config = [0; 12];
+    net.read_config(0, &mut config);
+    let [a, b, c, d, e, f, _, _, _, _, low, high] = config;
+    ([a, b, c, d, e, f], u16::from_le_bytes([low, high]))
+}

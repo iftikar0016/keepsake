@@ -25,6 +25,8 @@ use crate::vm::{
 };
 
 const CONSOLE_BACKLOG: usize = 4096;
+/// The longest a machine that is to be protected waits until two keepers have all of it.
+const PROTECTING: Duration = Duration::from_secs(300);
 const TYPING_PAUSE: Duration = Duration::from_millis(2);
 /// The longest a typing waits between tries while the machine takes none
 /// of what is typed.
@@ -197,7 +199,7 @@ fn busy(held: &Held) -> proto::Busy {
         reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
         why_ended: held.why_ended.clone(),
         faulted: held.faulted,
-        kept: None,
+        kept: held.vm.as_ref().and_then(Vm::kept_now),
     }
 }
 
@@ -293,6 +295,17 @@ fn ending() -> Status {
     Status::failed_precondition(
         "the machine is ending: it ended itself, and its disks are being let go",
     )
+}
+
+/// Refuses what cannot be done while the machine is protected: its saves know the machine as it is, with the devices and the
+/// size it has, and they never stand still.
+fn unprotected(held: &Held) -> Result<(), Status> {
+    match held.vm.as_ref().and_then(Vm::kept_now) {
+        None => Ok(()),
+        Some(_) => Err(Status::failed_precondition(
+            "the machine is protected: it is not paused, saved, resized or given other devices or assets until it is protected no more",
+        )),
+    }
 }
 
 fn wrong_phase(phase: Phase) -> Status {
@@ -753,6 +766,20 @@ impl Orders {
 }
 
 impl Shared {
+    fn unprotect(&self, held: &mut Held) -> Result<(), Status> {
+        let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
+            return Err(wrong_phase(held.phase));
+        };
+        if vm.kept_now().is_none() {
+            return Err(Status::failed_precondition("the machine is not protected"));
+        }
+        let done = vm.unprotect(&held.machine, &held.fittings);
+        if vm.kept_now().is_none() {
+            held.fittings.kept = None;
+        }
+        done.map_err(|error| Status::unavailable(format!("{error:#}")))
+    }
+
     /// The machine of run `run` let go late of the device `name` whose unplug
     /// was answered NotGivenUp: that unplug is done now, and the change told.
     fn let_go_late(&self, run: u64, kind: crate::proto::saved::Kind, name: &str) {
@@ -782,6 +809,7 @@ impl Shared {
         held: &mut Held,
         state: Option<&Saved>,
         paused: bool,
+        again: Option<(crate::vm::kept::saver::Saver, crate::vm::kept::Kit)>,
     ) -> anyhow::Result<()> {
         let named: Vec<&str> = held
             .fittings
@@ -792,6 +820,25 @@ impl Shared {
         let began = std::time::Instant::now();
         crate::vm::virtio::tap::keep_only(&named);
         let (endings, ended) = mpsc::unbounded_channel();
+        let kept = held.fittings.kept.clone();
+        let from = match kept.as_ref().and_then(|kept| kept.goes_on.as_ref()) {
+            Some(goes_on) => {
+                let claim = crate::vm::kept::claim::Claim::new(&goes_on.from);
+                let state = claim.state()?;
+                if !state.assets.is_empty() {
+                    let taken = state.assets.parse()?;
+                    let found = carried(&held.fittings, &taken, &self.assets)
+                        .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+                    held.assets = Some(found);
+                }
+                Some((state, claim))
+            }
+            None => None,
+        };
+        let seen = match kept {
+            Some(_) => self.assets_name(held)?,
+            None => String::new(),
+        };
         let assets = held
             .shown(&self.assets)
             .context("cannot make the machine's assets")?
@@ -813,6 +860,30 @@ impl Shared {
             out: self.out.clone(),
             endings,
         };
+        if let Some((saver, kit)) = again {
+            // A machine that cannot start again ends, as one that was not protected does: nobody is to take it over.
+            let started = match Vm::start_again(setup, kit) {
+                Ok(vm) => vm,
+                Err(error) => {
+                    let _ = saver.end();
+                    return Err(error);
+                }
+            };
+            started.keep_on(saver, &held.machine, seen)?;
+            self.install(held, started, ended);
+            return Ok(());
+        }
+        if let (Some((state, claim)), Some(kept)) = (from, kept) {
+            let vm = Vm::start_paused(setup, Beginning::GoOn(Box::new(state), &claim))?;
+            vm.keep(&held.machine, &kept, seen)?;
+            // What it goes on from is used up: were it to start again, it starts from its boot block.
+            held.fittings.kept = Some(proto::Kept {
+                goes_on: None,
+                ..kept
+            });
+            self.install(held, vm, ended);
+            return Ok(());
+        }
         let start = if paused { Vm::start_paused } else { Vm::start };
         let vm = match state {
             None => start(setup, Beginning::Boot)?,
@@ -835,6 +906,14 @@ impl Shared {
         };
         self.install(held, vm, ended);
         Ok(())
+    }
+
+    /// The name of the assets the machine of `held` sees, kept here under it; empty when it has none.
+    fn assets_name(&self, held: &mut Held) -> anyhow::Result<String> {
+        match held.shown(&self.assets)? {
+            Some(shown) => Ok(shown.seen(&self.assets)?.0.to_string()),
+            None => Ok(String::new()),
+        }
     }
 
     /// Builds the machine `held` names as `shape`, with all but its state,
@@ -989,6 +1068,13 @@ impl Shared {
         if !matches!(ending, Ending::Reset) {
             vm.going();
         }
+        // A protected machine whose guest restarts goes on being saved: its disks and nets go into its next run. One that ends
+        // has its last save confirmed first, so that nobody takes it over.
+        let mut again = None;
+        match ending {
+            Ending::Reset => again = vm.take_apart(),
+            Ending::PowerOff | Ending::Crash(_) => vm.end(),
+        }
         self.let_go(run, vm);
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
@@ -1000,6 +1086,15 @@ impl Shared {
         if held.run != run || held.vm.is_some() {
             self.ended.notify_all();
             return;
+        }
+        let restarts = held.phase == Phase::Running && !leaving.is_gone();
+        if let Some((saver, _)) = again.take_if(|_| !restarts)
+            && let Err(error) = saver.end()
+        {
+            tracing::error!(
+                error = format!("{error:#}"),
+                "the machine's last save is not confirmed: another server may take the machine over"
+            );
         }
         match ending {
             // A stop given while it waited: the machine stays stopped, as
@@ -1022,7 +1117,7 @@ impl Shared {
             }
             Ending::Reset if held.phase == Phase::Running => {
                 tracing::info!(machine = %held.machine.id, "the machine restarts itself");
-                if let Err(error) = self.boot(held, None, false) {
+                if let Err(error) = self.boot(held, None, false, again) {
                     tracing::error!(
                         error = format!("{error:#}"),
                         "the machine cannot start again"
@@ -1331,7 +1426,7 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             }
             let state = held.fittings.state.take();
-            if let Err(error) = shared.boot(held, state.as_ref(), paused) {
+            if let Err(error) = shared.boot(held, state.as_ref(), paused, None) {
                 held.fittings.state = state;
                 return Err(cannot_start(format!("{error:#}")));
             }
@@ -1519,9 +1614,11 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             }
             if let Some(vm) = &held.vm {
+                vm.end();
                 vm.going();
             }
             held.vm = None;
+            held.fittings.kept = None;
             held.phase = Phase::Stopped;
             let reply = busy(held);
             shared.publish(&holding);
@@ -1542,6 +1639,7 @@ impl vmm_server::Vmm for Orders {
             if held.ending {
                 return Err(ending());
             }
+            unprotected(held)?;
             let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
@@ -1600,6 +1698,7 @@ impl vmm_server::Vmm for Orders {
             if held.ending {
                 return Err(ending());
             }
+            unprotected(held)?;
             let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
@@ -1816,6 +1915,7 @@ impl vmm_server::Vmm for Orders {
             if held.ending {
                 return Err(ending());
             }
+            unprotected(held)?;
             match held.phase {
                 Phase::Stopped | Phase::Running | Phase::Paused => {}
                 Phase::Hibernated => return Err(wrong_phase(held.phase)),
@@ -1846,6 +1946,7 @@ impl vmm_server::Vmm for Orders {
             if held.ending {
                 return Err(ending());
             }
+            unprotected(held)?;
             let most = held.machine.most;
             if cpus.is_some_and(|cpus| cpus > most.cpus)
                 || memory.is_some_and(|memory| memory > most.memory.0)
@@ -1915,6 +2016,7 @@ impl vmm_server::Vmm for Orders {
             if held.ending {
                 return Err(ending());
             }
+            unprotected(held)?;
             let running = match (held.phase, &held.vm) {
                 (Phase::Running, Some(vm)) => Some(vm),
                 (Phase::Stopped, _) => None,
@@ -2002,6 +2104,7 @@ impl vmm_server::Vmm for Orders {
             if held.ending {
                 return Err(ending());
             }
+            unprotected(held)?;
             let running = match (held.phase, &held.vm) {
                 (Phase::Running, Some(vm)) => Some(vm),
                 (Phase::Stopped, _) => None,
@@ -2069,16 +2172,108 @@ impl vmm_server::Vmm for Orders {
 
     async fn protect(
         &self,
-        _request: Request<proto::ProtectRequest>,
+        request: Request<proto::ProtectRequest>,
     ) -> Result<Response<proto::Busy>, Status> {
-        Err(Status::unimplemented("a machine cannot be protected yet"))
+        let kept = request
+            .into_inner()
+            .kept
+            .ok_or_else(|| Status::invalid_argument("nothing says how to protect the machine"))?;
+        let run = self
+            .blocking(move |shared| {
+                let mut holding = lock(&shared.holding);
+                let Holding::Busy(held) = &mut *holding else {
+                    return Err(unoccupied());
+                };
+                if held.ending {
+                    return Err(ending());
+                }
+                let assets = shared
+                    .assets_name(held)
+                    .map_err(|error| Status::unavailable(format!("{error:#}")))?;
+                let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
+                    return Err(wrong_phase(held.phase));
+                };
+                if vm.kept_now().is_some() {
+                    return Err(Status::failed_precondition(
+                        "the machine is protected already",
+                    ));
+                }
+                vm.protect(&held.machine, &held.fittings, &kept, assets)
+                    .map_err(|error| {
+                        Status::unavailable(format!("the machine cannot be protected: {error:#}"))
+                    })?;
+                held.fittings.kept = Some(proto::Kept {
+                    goes_on: None,
+                    ..kept
+                });
+                Ok(held.run)
+            })
+            .await?;
+        // The full copy takes as long as the machine has memory, and nothing else waits for it.
+        let deadline = tokio::time::Instant::now() + PROTECTING;
+        loop {
+            let late = tokio::time::Instant::now() >= deadline;
+            let done = self
+                .blocking(move |shared| {
+                    let mut holding = lock(&shared.holding);
+                    let Holding::Busy(held) = &mut *holding else {
+                        return Err(unoccupied());
+                    };
+                    let now = held.vm.as_ref().and_then(Vm::kept_now);
+                    let (Some(now), true) = (now, held.run == run && !held.ending) else {
+                        return Err(ending());
+                    };
+                    if now.confirmed > 0 {
+                        let reply = busy(held);
+                        shared.publish(&holding);
+                        return Ok(Some(reply));
+                    }
+                    if late {
+                        // Its keepers may have most of it: it is given up only as any protected machine is.
+                        return Err(Status::unavailable(format!(
+                            "the machine is not protected yet: two keepers did not have it within {PROTECTING:?}; it goes on until they do or it is protected no more"
+                        )));
+                    }
+                    Ok(None)
+                })
+                .await?;
+            if let Some(reply) = done {
+                return Ok(Response::new(reply));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn unprotect(
         &self,
         _request: Request<proto::UnprotectRequest>,
     ) -> Result<Response<proto::Busy>, Status> {
-        Err(Status::unimplemented("a machine cannot be protected yet"))
+        self.blocking(|shared| {
+            let ahead = match &*lock(&shared.holding) {
+                Holding::Busy(held) if !held.ending => match &held.vm {
+                    Some(vm) if vm.kept_now().is_some() => vm.kept_devices(),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            for device in ahead {
+                if let Err(error) = device.settle_ahead() {
+                    tracing::warn!(error = format!("{error:#}"), "what a protected machine wrote is not written to its volume while it goes on: it stands still for it");
+                }
+            }
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            if held.ending {
+                return Err(ending());
+            }
+            shared.unprotect(held)?;
+            let reply = busy(held);
+            shared.publish(&holding);
+            Ok(Response::new(reply))
+        })
+        .await
     }
 }
 

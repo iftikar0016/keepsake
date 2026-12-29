@@ -9,6 +9,9 @@ use vm_superio::{Serial, Trigger};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::bus::Device;
+use super::kept::door::{self, Door};
+use super::kept::gate::{Bell, Kept, Sealed, Shut};
+use super::virtio::Positions;
 use crate::proto::saved;
 
 pub struct Raise(pub EventFd);
@@ -44,6 +47,8 @@ struct Shared {
     /// The bytes written that the reader has not taken yet.
     waiting: AtomicUsize,
     dropped: AtomicU64,
+    /// A protected machine's output that is not to be read yet.
+    back: Mutex<Back>,
     machine: Mutex<Option<String>>,
 }
 
@@ -62,6 +67,7 @@ pub fn output() -> (Output, Written) {
         written: Mutex::new(Vec::new()),
         waiting: AtomicUsize::new(0),
         dropped: AtomicU64::new(0),
+        back: Mutex::default(),
         machine: Mutex::new(None),
     });
     (
@@ -208,16 +214,100 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What a protected machine wrote to its console and no confirmed save knows of yet. It counts among the bytes that wait.
+#[derive(Default)]
+struct Back {
+    /// Rung for what is held back: none while nothing is.
+    bell: Option<Bell>,
+    open: Vec<u8>,
+    sealed: std::collections::VecDeque<(u64, Vec<u8>)>,
+}
+
+/// The console of a machine, as its saver sees it. Its door is for what of the monitor touches a device beside the device's
+/// own threads and the processors: every save shuts it first, and so never finds such work half-way.
+pub struct Console {
+    out: Output,
+    bell: Bell,
+    door: Arc<Door>,
+}
+
+impl Console {
+    pub fn new(out: Output, bell: Bell, door: Arc<Door>) -> Self {
+        Self { out, bell, door }
+    }
+
+    fn give(&self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            lock(&self.out.shared.written).extend_from_slice(bytes);
+            let _ = self.out.wake.try_send(());
+        }
+    }
+}
+
+impl Kept for Console {
+    fn shut(&self) -> Box<dyn Shut + '_> {
+        Box::new(Closed {
+            console: self,
+            _closed: self.door.close(),
+        })
+    }
+
+    fn let_go(&self, save: u64) {
+        let mut back = lock(&self.out.shared.back);
+        while let Some((_, bytes)) = back.sealed.pop_front_if(|(sealed, _)| *sealed <= save) {
+            self.give(&bytes);
+        }
+    }
+
+    fn hold(&self, on: bool) {
+        let mut back = lock(&self.out.shared.back);
+        if on {
+            back.bell = Some(self.bell.clone());
+            return;
+        }
+        let was = std::mem::take(&mut *back);
+        for (_, bytes) in &was.sealed {
+            self.give(bytes);
+        }
+        self.give(&was.open);
+    }
+}
+
+struct Closed<'a> {
+    console: &'a Console,
+    _closed: door::Closed<'a>,
+}
+
+impl Shut for Closed<'_> {
+    fn positions(&self) -> Positions {
+        Vec::new()
+    }
+
+    fn seal(&mut self, save: u64) -> Sealed {
+        let mut back = lock(&self.console.out.shared.back);
+        back.bell = Some(self.console.bell.clone());
+        let open = std::mem::take(&mut back.open);
+        if !open.is_empty() {
+            back.sealed.push_back((save, open));
+        }
+        Sealed::default()
+    }
+}
+
 pub struct Out(pub Output);
 
 impl io::Write for Out {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let shared = &self.0.shared;
+        let mut back = lock(&shared.back);
         {
             let mut written = lock(&shared.written);
             let room = WAITING.saturating_sub(shared.waiting.load(Ordering::Relaxed));
             let kept = bytes.len().min(room);
-            written.extend_from_slice(&bytes[..kept]);
+            match back.bell {
+                Some(_) => back.open.extend_from_slice(&bytes[..kept]),
+                None => written.extend_from_slice(&bytes[..kept]),
+            }
             shared.waiting.fetch_add(kept, Ordering::Relaxed);
             if kept < bytes.len() {
                 shared
@@ -225,7 +315,12 @@ impl io::Write for Out {
                     .fetch_add((bytes.len() - kept) as u64, Ordering::Relaxed);
             }
         }
-        let _ = self.0.wake.try_send(());
+        match &back.bell {
+            Some(bell) => bell.ring(),
+            None => {
+                let _ = self.0.wake.try_send(());
+            }
+        }
         Ok(bytes.len())
     }
 
@@ -357,6 +452,32 @@ mod tests {
         byte_by_byte(&mut out, 10);
         assert_eq!(written.recv().await.map(|bytes| bytes.len()), Some(10));
         assert_eq!(written.shared.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// Rule 2 of a protected machine: what it wrote is read only once a save taken after it is confirmed.
+    #[test]
+    fn a_protected_machine_s_output_is_read_once_a_save_after_it_is_confirmed() {
+        let (output, mut written) = output();
+        let mut out = Out(output.clone());
+        let console = Console::new(output, Bell::default(), Arc::default());
+        let mut say = |bytes: &[u8]| out.write_all(bytes).expect("a write is taken");
+        say(b"a");
+        let _ = console.shut().seal(1);
+        say(b"b");
+        let _ = console.shut().seal(2);
+        say(b"c");
+        assert_eq!(
+            written.taken(),
+            Some(b"a".to_vec()),
+            "before the first save"
+        );
+        console.let_go(1);
+        assert_eq!(written.taken(), None, "written after save 1");
+        console.let_go(2);
+        assert_eq!(written.taken(), Some(b"b".to_vec()));
+        assert_eq!(written.taken(), None, "no save has it yet");
+        console.hold(false);
+        assert_eq!(written.taken(), Some(b"c".to_vec()), "protected no more");
     }
 
     #[test]

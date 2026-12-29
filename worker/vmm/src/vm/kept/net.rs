@@ -10,8 +10,6 @@ mod outbox;
 mod receive;
 mod ring;
 mod send;
-#[cfg(feature = "testing")]
-pub mod trial;
 
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
