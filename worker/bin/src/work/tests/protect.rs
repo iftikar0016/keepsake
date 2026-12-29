@@ -683,6 +683,24 @@ async fn a_silent_servers_machine_goes_on_at_the_keeper_that_claimed_it_and_ends
     three.end().await;
 }
 
+/// The server that fell silent may have claimed the machine itself and never come to run it: the cluster still has the machine
+/// where it ran before.
+#[tokio::test]
+async fn a_takeover_is_from_the_server_the_cluster_knows_whoever_claimed_the_machine_meanwhile() {
+    let mut three = Three::protected().await;
+    three.sides[0].stop().await;
+    three.sides[0].vmm_dies("m");
+    three.keepers.claims("worker-1", "m", "worker-2");
+    three
+        .until("it runs on the other", |three| {
+            three.never_booted();
+            !three.sides[1].vmms("m").is_empty()
+        })
+        .await;
+    assert_eq!(three.m().on, Some("worker-1".into()));
+    three.end().await;
+}
+
 #[tokio::test]
 async fn a_takeover_the_cluster_refuses_runs_nothing() {
     let three = Three::protected().await;

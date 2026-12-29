@@ -4,6 +4,7 @@
 //! packets there. Nothing sent to the machine during the switch is left on
 //! this worker's tap, where it would be lost when this worker's vmm ends.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -240,7 +241,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// pointed: what carrying added is kept to undo it while the machine is
     /// still on its way, and needs no undoing once it runs here. Says how
     /// long it took.
-    pub(super) fn carried_here(&self, request: &crate::proto::CarryRequest) -> anyhow::Result<u64> {
+    pub(super) fn carried_here(
+        self: &Arc<Self>,
+        request: &crate::proto::CarryRequest,
+    ) -> anyhow::Result<u64> {
         let started = Instant::now();
         let id = MachineId::from(request.machine.as_str());
         if self.keeps_flows(&id, request) {
