@@ -17,6 +17,7 @@
 # them, CONTROLS the addresses of the control nodes, MACHINE_memory and MACHINE_bank the machines, PORT_memory and PORT_bank their public ports at EDGE. Each round is a
 # line in results.jsonl.
 set -Eeuo pipefail; trap 'echo "cut.sh stopped at line $LINENO" >&2' ERR
+trap 'jobs -p | xargs -r kill 2> /dev/null || true' EXIT # Judges of a round that broke off would disturb the next one's.
 cd "$(dirname "$0")"; . ~/virtax/env; . ~/proof.env; how=$1 rounds=${2:-1}
 # Where a machine runs, as the keeper with the highest term says: a control node that was just started may still tell of before.
 state() { local server; for server in "${!NODES[@]}"; do timeout 3 ssh -o ConnectTimeout=1 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null & done; wait; }
@@ -28,12 +29,19 @@ whole() { local server had; for _ in $(seq 360); do had=0
     for server in "${!NODES[@]}"; do had=$((had + $(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null | grep -c "save .*  connected" || true))); done
     [ $had = $((2 * ${#NODES[@]})) ] && return; sleep 0.5; done; echo "not every keeper has both machines whole after three minutes"; return 1; }
 # The monitor that writes what the machine's disk is told: one that only stands by for it does not.
-kill_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && kill -9 \$p; done'"; }
-freeze_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && { kill -STOP \$p; sleep 4; kill -CONT \$p; }; done'"; }
+kill_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && kill -9 \$p; done; true'"; }
+freeze_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && { kill -STOP \$p; sleep 4; kill -CONT \$p; }; done; true'"; }
 # Nothing gets from this server to the other two and their control nodes any more, or back.
 split() { local server others=(); for server in "${!NODES[@]}"; do [ "$server" = "$1" ] || others+=("${NODES[$server]#*@}"); done; others+=($CONTROLS); others=$(IFS=,; echo "${others[*]}")
-  ssh "${NODES[$1]}" "sudo sh -c 'nft -f - && sleep 12; nft delete table ip cut_off'" <<< "table ip cut_off { chain in { type filter hook input priority -300; iifname != \"lo\" ip saddr { $others } drop; }
-    chain out { type filter hook output priority -300; oifname != \"lo\" ip daddr { $others } drop; } }"; }
+  ssh "${NODES[$1]}" "sudo sh -c 'nft -f - && sleep 12; nft delete table ip cut_off'" <<RULES
+table ip cut_off {
+  chain in { type filter hook input priority -300; iifname != "lo" ip saddr { $others } drop
+  }
+  chain out { type filter hook output priority -300; oifname != "lo" ip daddr { $others } drop
+  }
+}
+RULES
+}
 for round in $(seq "$rounds"); do
   whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [ "$how" = all ] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
