@@ -753,17 +753,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 else {
                     continue;
                 };
-                // Placed here is not running here: after a power cut this worker knows no connections until the machine goes on,
-                // and that word would take the place of what the three servers wrote down.
-                let runs = self
-                    .parts
-                    .sockets
-                    .read()
-                    .expect("the sockets are not poisoned")
-                    .contains_key(id);
-                if !runs {
-                    continue;
-                }
                 let nets = self.nets_of(id, machine);
                 let Ok(Some(connections)) = self.connections_on(&nets) else {
                     continue;
@@ -789,8 +778,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Whether this worker's network knows the open connections of `machine`: while it runs here protected. One that is to go on
-    /// here and does not run yet has none here, and that must not take the place of what was told.
+    /// Whether this worker's network knows the open connections of `machine`: while it runs here protected. Placed here is not
+    /// running here: after a power cut this worker knows none until the machine goes on, and that word would take the place of
+    /// what the three servers wrote down.
     pub(super) fn knows_flows(&self, id: &MachineId, machine: &Machine) -> bool {
         let runs = |sockets: std::sync::RwLockReadGuard<'_, BTreeMap<MachineId, PathBuf>>| {
             sockets.contains_key(id)
