@@ -15,6 +15,8 @@ struct Kept3 {
     asked: Vec<(String, Ask)>,
     /// The machines it forgot, and how many disks each worker had let go when it was asked to.
     forgot: BTreeMap<String, usize>,
+    /// No other keeper is in reach: this one forgets a machine, and cannot say that it is over.
+    alone: bool,
     /// Why every claim is refused, while it is.
     no: Option<String>,
 }
@@ -106,7 +108,12 @@ impl Keepers {
                     return self.claimed(&has.machines[&machine], At::default());
                 }
                 if has.forgot.contains_key(&machine) {
-                    return Answer::Dropped;
+                    return match has.alone {
+                        true => Answer::No {
+                            why: String::from("no other keeper is in reach"),
+                        },
+                        false => Answer::Dropped,
+                    };
                 }
                 let Some(saves) = has
                     .machines
@@ -137,7 +144,12 @@ impl Keepers {
                     .map(|here| here.lock().unwrap().dropped.len())
                     .sum();
                 has.forgot.insert(machine, let_go);
-                Answer::Dropped
+                match has.alone {
+                    true => Answer::No {
+                        why: String::from("no other keeper is in reach"),
+                    },
+                    false => Answer::Dropped,
+                }
             }
             Ask::State => Answer::State {
                 machines: has
@@ -585,12 +597,7 @@ async fn while_its_keepers_say_no_a_protected_machine_waits_and_says_why_and_is_
         assert!(three.sides[0].vmms("m").is_empty());
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let why = crate::waiting::reason(&"m".into(), crate::waiting::Source::Worker);
-    assert!(
-        why.as_ref()
-            .is_some_and(|why| why.contains("only one of three is there")),
-        "{why:?}"
-    );
+    says_why(&three, "only one of three is there").await;
     assert_eq!(three.m().phase, Phase::Running, "it is not said stopped");
     assert_eq!(
         three.sides[0].drops(),
@@ -685,6 +692,16 @@ async fn a_takeover_the_cluster_refuses_runs_nothing() {
     assert_eq!(three.keepers.claims_of("worker-1"), 0);
     assert_eq!(three.m().on, Some("worker-0".into()));
     three.end().await;
+}
+
+/// Waited for: the reasons are the program's own, and other tests here have a machine of this name too.
+async fn says_why(three: &Three, why: &str) {
+    three
+        .until(&format!("the machine says {why:?}"), |_| {
+            crate::waiting::reason(&"m".into(), crate::waiting::Source::Worker)
+                .is_some_and(|said| said.contains(why))
+        })
+        .await;
 }
 
 fn stop(three: &Three) {
@@ -902,5 +919,22 @@ async fn a_keeper_forgets_a_machine_the_cluster_does_not_have_it_keep_and_no_oth
         })
         .await;
     assert!(three.keepers.has("m"));
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_stop_lets_no_disk_go_while_only_one_keeper_forgot_the_machine_and_says_so() {
+    let three = Three::protected().await;
+    three.keepers.has.lock().unwrap().alone = true;
+    stop(&three);
+    three
+        .until("one keeper forgot it", |three| !three.keepers.has("m"))
+        .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_ne!(three.m().phase, Phase::Stopped);
+    assert_eq!(three.sides[0].drops(), 0);
+    says_why(&three, "no other keeper is in reach").await;
+    three.keepers.has.lock().unwrap().alone = false;
+    stopped(&three).await;
     three.end().await;
 }

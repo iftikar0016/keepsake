@@ -281,7 +281,7 @@ fn protected(kept: &virtax::Protected, on: Option<&virtax::NodeName>) -> String 
         return String::from("being ended: what was kept is written to its disks");
     }
     let mut by: Vec<String> = kept
-        .by
+        .keepers
         .iter()
         .map(|worker| match Some(worker) == on {
             true => format!("{worker} (runs it)"),
@@ -293,7 +293,7 @@ fn protected(kept: &virtax::Protected, on: Option<&virtax::NodeName>) -> String 
         return String::from("not yet: it is once it runs and two other workers can take it");
     };
     let by = format!("by {} and {last}", by.join(", "));
-    match kept.now {
+    match kept.now() {
         true => by,
         false => format!("not yet: it is being saved, {by}"),
     }

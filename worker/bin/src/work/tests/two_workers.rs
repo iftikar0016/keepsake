@@ -2222,6 +2222,13 @@ mod slowed {
             self.0.runs_there(worker, machine)
         }
 
+        fn take_over(
+            &self,
+            over: crate::state::TakeOver,
+        ) -> impl Future<Output = Result<Result<(), String>, String>> + Send {
+            self.0.take_over(over)
+        }
+
         fn bring_back(
             &self,
             machine: &MachineId,

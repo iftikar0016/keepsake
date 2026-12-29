@@ -79,6 +79,10 @@ const NOT_AN_ORDER: &[(&str, &str)] = &[
         "virtax.control.inside.Written.joined",
         "the spec's Written: the first thing said to a join, how many bytes of what was typed the command read; not where a thing stands",
     ),
+    (
+        "virtax.cluster.LiveLeft.sequence",
+        "where the log of a protected machine's volume ends, which is taken out of every answer (`answered`); not where a thing stands",
+    ),
 ];
 
 /// No message an answer of the control API can carry is one the cluster

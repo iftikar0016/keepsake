@@ -2194,7 +2194,9 @@ async fn a_machine_is_protected_and_unprotected_and_says_by_whom() {
     );
     let not_yet = said(&get).await;
     assert!(
-        not_yet.contains("Protected: not yet: it is being saved, by worker-1 (runs it), worker-3 and worker-2\n"),
+        not_yet.contains(
+            "Protected: not yet: it is being saved, by worker-1 (runs it), worker-3 and worker-2\n"
+        ),
         "{not_yet}"
     );
     assert_eq!(

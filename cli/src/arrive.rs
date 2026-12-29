@@ -159,7 +159,7 @@ fn arrived(machine: &Machine, until: &Until) -> bool {
     match until {
         Until::Phase(wanted) => machine.phase == *wanted,
         Until::Protected(wanted) => {
-            machine.protected.as_ref().map(|kept| kept.now) == wanted.then_some(true)
+            machine.protected.as_ref().map(|kept| kept.now()) == wanted.then_some(true)
         }
         Until::Moved { .. } => {
             machine.moving.is_none()

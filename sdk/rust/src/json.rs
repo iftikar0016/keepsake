@@ -295,9 +295,9 @@ impl Serialize for Machine {
 impl Serialize for crate::Protected {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = object(serializer)?;
-        out.field("now", &self.now)?;
+        out.field("keepers", &self.keepers)?;
+        out.field("term", &self.term)?;
         out.field("ending", &self.ending)?;
-        out.field("by", &self.by)?;
         out.end()
     }
 }

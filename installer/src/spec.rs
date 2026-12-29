@@ -1442,11 +1442,7 @@ fn check_file_pools(workers: &[WorkerNode]) -> Result<()> {
     )
 }
 
-fn check_spans(
-    elect_after: Option<f64>,
-    still: Option<f64>,
-    at_most: Option<f64>,
-) -> Result<()> {
+fn check_spans(elect_after: Option<f64>, still: Option<f64>, at_most: Option<f64>) -> Result<()> {
     for (name, given) in [
         ("cluster.elect_after", elect_after),
         ("cluster.move_still", still),

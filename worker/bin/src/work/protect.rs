@@ -131,15 +131,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// The machine is kept no more: its keeper forgets it, and has the other two forget it.
-    async fn forget_kept(&self, id: &MachineId) -> anyhow::Result<()> {
+    /// The machine is kept no more: its keeper forgets it, once another one did too. Alone it says no, and is asked again:
+    /// what only one forgot, the other two could still go on from.
+    async fn forget_kept(self: &Arc<Self>, id: &MachineId) -> anyhow::Result<()> {
         if !self.is_kept_here(id) {
             return Ok(());
         }
         let machine = id.0.clone();
         match self.keeper(&Ask::Drop { machine }).await? {
             Answer::Dropped => {}
-            other => bail!("its keeper does not let go of it: {other:?}"),
+            other => {
+                self.look_again(id, AGAIN);
+                bail!(
+                    "two of its three keepers are to forget what they kept of it, and do not yet: {other:?}"
+                )
+            }
         }
         self.keep_kept(id, None);
         self.forget_scratch(id);
