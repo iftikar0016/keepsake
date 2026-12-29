@@ -6,7 +6,8 @@
 //! it has here is written down as a copy's ([`HeldMachine::standby`](super::HeldMachine)), so that a worker started again lets
 //! it go and makes another. Whatever is not right about one, the machine goes on without it, as if there had been none.
 
-use std::path::PathBuf;
+use std::collections::btree_map::Entry;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,25 +52,29 @@ pub(super) struct StandsBy<P: Processes> {
     token: String,
 }
 
-impl<P: Processes> StandsBy<P> {
-    pub(super) async fn end(self, id: &MachineId) {
-        if let Err(error) = self.vmm.end().await {
-            tracing::warn!(%id, "a vmm that stood by for the machine does not end: {error:#}");
-        }
-    }
-}
-
 impl<P: Processes> Standing<P> {
-    /// Whether a copy of what it copies is a copy of `machine` as it is now. Which worker it runs on, and in which term, makes
-    /// no difference.
-    fn copies(&self, machine: &Machine) -> bool {
+    /// What makes a copy of what it copies no copy of `machine` as it is now, if anything does. Which worker it runs on, and in which term, makes
+    /// no difference. Nor does what its init is told as it boots, `begin`: a machine that goes on booted long ago, and the
+    /// environment in it is in another order each time the record is read.
+    fn differs(&self, machine: &Machine) -> Option<&'static str> {
         let token = |machine: &Machine| machine.protected.as_ref().map(|kept| kept.token.clone());
-        token(&self.of) == token(machine)
-            && self.of.shape == machine.shape
-            && self.of.most == machine.most
-            && self.of.boot == machine.boot
-            && self.of.disks == machine.disks
-            && self.of.begin == machine.begin
+        [
+            (token(&self.of) == token(machine), "protection"),
+            (self.of.shape == machine.shape, "shape"),
+            (self.of.most == machine.most, "most it may grow to"),
+            (self.of.boot == machine.boot, "way to boot"),
+            (self.of.disks == machine.disks, "disks"),
+        ]
+        .into_iter()
+        .find_map(|(same, what)| (!same).then_some(what))
+    }
+
+    /// Has it end, and says why, once.
+    fn leaves(&self, id: &MachineId, why: &str) {
+        if !self.leave.is_cancelled() {
+            tracing::info!(%id, "the copy of the machine that stands by here ends: {why}");
+            self.leave.cancel();
+        }
     }
 }
 
@@ -92,13 +97,19 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
         let node = self.shared.node();
         let mut standbys = lock(&self.shared.standbys);
         for (id, standing) in standbys.iter() {
-            let still = state.machines.get(id).is_some_and(|machine| {
-                standing.copies(machine)
-                    && (wants_standby(machine, &node) || goes_on_here(machine, &node))
-            });
-            if !still {
-                standing.leave.cancel();
-            }
+            let why = match state.machines.get(id) {
+                None => String::from("the machine is no more"),
+                // Its start here takes the copy, and judges whether it will do. Ended meanwhile, it would be missing there.
+                Some(machine) if goes_on_here(machine, &node) => continue,
+                Some(machine) if !wants_standby(machine, &node) => String::from(
+                    "the machine is not wanted running, is protected no more, or has other keepers",
+                ),
+                Some(machine) => match standing.differs(machine) {
+                    Some(what) => format!("the machine's {what} is another one now"),
+                    None => continue,
+                },
+            };
+            standing.leaves(id, &why);
         }
         // What this worker has of a machine as its own, or had until it was taken over, goes first.
         let (own, left): (Vec<MachineId>, Vec<MachineId>) = {
@@ -140,7 +151,10 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
             if !wants_standby(&standing.of, &node) {
                 standing.leave.cancel();
             }
-            if standbys.insert(id.clone(), Arc::clone(&standing)).is_none() {
+            // Never in the place of another one, whose vmm nobody would know any more. One that was left here by an earlier
+            // run of this worker, and is wanted again, is in both of the lists.
+            if let Entry::Vacant(none) = standbys.entry(id.clone()) {
+                none.insert(Arc::clone(&standing));
                 tokio::spawn(Arc::clone(&self.shared).stand_by(id, standing));
             }
         }
@@ -183,17 +197,25 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             };
             if let Some(socket) = socket {
                 let since = Instant::now();
-                while crate::vmm::listened(&socket) {
+                let gone = loop {
+                    if !crate::vmm::listened(&socket) {
+                        break true;
+                    }
                     tokio::select! {
-                        () = standing.leave.cancelled() => break,
+                        () = standing.leave.cancelled() => break false,
                         () = tokio::time::sleep(LOOKED) => {}
                     }
-                }
+                };
                 {
                     // Held until it ended: a start of the machine waits for that, and finds its memory free.
                     let mut by = standing.by.lock().await;
                     match by.take() {
-                        Some(stood) => stood.end(&id).await,
+                        Some(stood) => {
+                            if gone {
+                                tracing::warn!(%id, "the vmm that stood by for the machine is gone");
+                            }
+                            self.end_stood(&id, stood).await;
+                        }
                         // It is the machine's own vmm now.
                         None => break,
                     }
@@ -201,7 +223,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 if standing.leave.is_cancelled() {
                     break;
                 }
-                tracing::warn!(%id, "the vmm that stood by for the machine is gone: another one is made");
                 if since.elapsed() > AGAIN[1] {
                     pause = AGAIN[0];
                 }
@@ -233,12 +254,49 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if !self.is_standby(id) {
             return;
         }
-        let cleared = Hand::new(self, self.parts.cluster.position())
-            .give_up_machine(id, Leaving::Superseded, VmmLog::Kept)
-            .await;
-        if let Err(error) = cleared {
+        let cleared = async {
+            // One given up while it was made may be ending still, with the memory that is let go here.
+            self.end_copies(id, None).await?;
+            Hand::new(self, self.parts.cluster.position())
+                .give_up_machine(id, Leaving::Superseded, VmmLog::Kept)
+                .await
+        };
+        if let Err(error) = cleared.await {
             tracing::warn!(%id, "what a copy of the machine had here is not let go yet: {error:#}");
         }
+    }
+
+    pub(super) async fn end_stood(&self, id: &MachineId, stood: StandsBy<P>) {
+        let socket = stood.vmm.socket().to_owned();
+        match stood.vmm.end().await {
+            Ok(()) => {
+                lock(&self.asked_to_stand_by).remove(&socket);
+            }
+            Err(error) => {
+                tracing::warn!(%id, "a vmm that stood by for the machine does not end: {error:#}");
+            }
+        }
+    }
+
+    /// Ends every vmm that was asked to stand by for machine `id`, but for `this` one, whatever is known of it otherwise. One
+    /// that lives while the machine is made here may lay its saves over the memory of the one that runs.
+    async fn end_copies(&self, id: &MachineId, this: Option<&Path>) -> anyhow::Result<()> {
+        let others: Vec<PathBuf> = lock(&self.asked_to_stand_by)
+            .iter()
+            .filter(|(socket, of)| *of == id && Some(socket.as_path()) != this)
+            .map(|(socket, _)| socket.clone())
+            .collect();
+        for socket in others {
+            tracing::warn!(%id, socket = %socket.display(), "a vmm that was asked to stand by for the machine may live still: it is ended before anything else of the machine is made here");
+            self.gate.may_end()?;
+            self.parts
+                .processes
+                .end(&socket, crate::vmm::ENDING)
+                .await
+                .context("a copy of the machine still stands by here, and does not end")?;
+            lock(&self.asked_to_stand_by).remove(&socket);
+        }
+        Ok(())
     }
 
     fn is_standby(&self, id: &MachineId) -> bool {
@@ -248,9 +306,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
 impl<C: Cluster, P: Processes> Hand<C, P> {
     async fn make_standby(&mut self, id: &MachineId, of: &Machine) -> anyhow::Result<StandsBy<P>> {
-        if self.shared.is_standby(id) {
-            bail!("what an earlier copy had here is still in use");
+        if lock(&self.held).0.contains_key(id) {
+            bail!("what was here of the machine before is still in use");
         }
+        self.shared.end_copies(id, None).await?;
         if let Some(why) = self.shared.too_little_for(id, of.shape.memory, [], false) {
             bail!("{why}");
         }
@@ -272,6 +331,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Arc::clone(&self.parts.processes),
             Arc::clone(&self.gate),
         );
+        lock(&self.asked_to_stand_by).insert(vmm.socket().to_owned(), id.clone());
         let (asked, _) = self.shared.handed(id, of, held.taps, None);
         let keeper: PathBuf = self
             .shared
@@ -299,33 +359,75 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         })
     }
 
+    /// The copy that stands by here for machine `id`, if one does: known to nobody else from here on, and made anew no more.
+    async fn takes_standing(&self, id: &MachineId) -> Option<StandsBy<P>> {
+        let standing = lock(&self.shared.standbys).remove(id)?;
+        let mut by = match standing.by.try_lock() {
+            Ok(by) => by,
+            // It is being made: that is given up, and what it had is let go before the machine is made here.
+            Err(_) => {
+                standing.leaves(
+                    id,
+                    "it is still being made, or ends already, and the machine is to go on here",
+                );
+                standing.by.lock().await
+            }
+        };
+        standing.leave.cancel();
+        by.take()
+    }
+
+    /// Before machine `id` boots here: no copy of it stands by, and nothing is left of one.
+    pub(super) async fn none_stands_by(&mut self, id: &MachineId) -> anyhow::Result<()> {
+        if let Some(stood) = self.takes_standing(id).await {
+            tracing::info!(%id, "the copy of the machine that stands by here ends: the machine boots here");
+            self.shared.end_stood(id, stood).await;
+        }
+        self.shared.end_copies(id, None).await?;
+        if self.shared.is_standby(id) {
+            self.give_up_machine(id, Leaving::Stays, VmmLog::Kept)
+                .await?;
+            if let Some(entry) = lock(&self.held).0.get_mut(id) {
+                entry.standby = false;
+            }
+        }
+        Ok(())
+    }
+
     /// The copy that stands by here for machine `id`, which is to go on here as its keepers know it by `token`. It and what it
-    /// has are the machine's from here on. None when there is none that will do; then nothing is left of it.
+    /// has are the machine's from here on. None when there is none that will do; then no vmm is left of it. Fails while one is
+    /// that does not end.
     pub(super) async fn standing_for(
         &mut self,
         id: &MachineId,
         wanted: &Machine,
         token: &str,
-    ) -> Option<StandsBy<P>> {
-        let standing = lock(&self.shared.standbys).remove(id);
-        let mut stood = None;
-        if let Some(standing) = standing {
-            let mut by = match standing.by.try_lock() {
-                Ok(by) => by,
-                // It is being made: that is given up, and what it had is let go before the machine is made here.
-                Err(_) => {
-                    standing.leave.cancel();
-                    standing.by.lock().await
-                }
-            };
-            stood = by.take();
-            standing.leave.cancel();
-        }
+    ) -> anyhow::Result<Option<StandsBy<P>>> {
+        let stood = self.takes_standing(id).await;
         // Whatever comes of it, what is here is no copy's any more: only this start lets go of it.
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
             entry.standby = false;
         }
-        let mut stood = stood?;
+        let this = stood.as_ref().map(|stood| stood.vmm.socket().to_owned());
+        self.shared.end_copies(id, this.as_deref()).await?;
+        let Some(stood) = stood else {
+            tracing::warn!(%id, "no copy of the machine stands by here for it to go on in");
+            return Ok(None);
+        };
+        let used = self.if_it_will_do(id, wanted, token, stood).await;
+        if used.is_none() {
+            self.shared.end_copies(id, None).await?;
+        }
+        Ok(used)
+    }
+
+    async fn if_it_will_do(
+        &self,
+        id: &MachineId,
+        wanted: &Machine,
+        token: &str,
+        mut stood: StandsBy<P>,
+    ) -> Option<StandsBy<P>> {
         match self.will_do(id, wanted, token, &mut stood).await {
             Ok(()) => {
                 if let Some(entry) = lock(&self.held).0.get_mut(id) {
@@ -335,7 +437,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             Err(why) => {
                 tracing::warn!(%id, "the copy of the machine that stands by here is not used: {why:#}");
-                stood.end(id).await;
+                self.shared.end_stood(id, stood).await;
                 None
             }
         }
@@ -402,10 +504,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Ok((phase, busy)) => {
                 tracing::info!(%id, took_us = started.elapsed().as_micros(), "the machine goes on in the vmm that stood by for it");
                 let socket = stood.vmm.handed();
+                lock(&self.asked_to_stand_by).remove(&socket);
                 Ok(self.runs_on(wanted, socket, stood.orders, phase, &busy))
             }
             Err(error) => {
-                stood.end(id).await;
+                self.shared.end_stood(id, stood).await;
                 Err(error)
             }
         }

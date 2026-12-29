@@ -1205,6 +1205,9 @@ pub struct Protected {
     pub term: u64,
     /// Whether it is being unprotected.
     pub ending: bool,
+    /// Those of the three that are away, or still get their copy, and have for some seconds. It is protected all the same, but
+    /// if another one fails before they are back, it may have to wait.
+    pub behind: Vec<NodeName>,
 }
 
 impl Protected {
@@ -1249,6 +1252,7 @@ impl Machine {
                 keepers: kept.keepers.into_iter().map(NodeName::from).collect(),
                 term: kept.term,
                 ending: kept.ending,
+                behind: kept.behind.into_iter().map(NodeName::from).collect(),
             }),
         })
     }

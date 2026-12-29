@@ -86,6 +86,7 @@ fn kept(term: u64) -> Reported {
         machine: String::from("m1"),
         term,
         token: String::from("the first time"),
+        behind: vec![String::from("w3"), String::from("w4")],
         volumes: vec![proto::KeptVolume {
             volume: String::from("d1"),
             left: Some(proto::LiveLeft {
@@ -241,6 +242,17 @@ fn a_running_machine_gets_its_own_worker_and_two_others_as_keepers_and_its_ends_
     assert_eq!(keeping(&state).term, 1);
     assert_eq!(keeping(&state).volumes[0].left.as_ref().unwrap().end, 4096);
     assert_eq!(keeping(&state).token, "the first time");
+    assert_eq!(
+        keeping(&state).behind,
+        ["w3"],
+        "only a keeper can be behind"
+    );
+    let mut over_there = state.clone();
+    done(&mut over_there, over("w1", "w3", 2));
+    assert!(
+        keeping(&over_there).behind.is_empty(),
+        "it goes on there all the same, and its worker says anew"
+    );
     let mut again = state.clone();
     done(&mut again, protect());
     assert!(again == state, "asked again, nothing changes");

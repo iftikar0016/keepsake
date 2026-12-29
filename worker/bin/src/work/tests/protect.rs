@@ -3,6 +3,7 @@
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use virtax_keeper::wire::{Answer, Ask, At, HEAD, Head, Kept, Kind, said, says};
+use virtax_machine::proto as model;
 
 use super::*;
 use crate::state::{LiveLeft, Protected};
@@ -1477,6 +1478,15 @@ async fn open_connections_told_before_a_takeover_are_known_before_the_machine_ru
             }
         };
         tokio::join!(three.goes_to(1), trying);
+        if refuses {
+            // The vmm that fails to start it counts as one that has it.
+            three
+                .until("it was started again", |_| {
+                    let events = starts.events.lock().unwrap();
+                    events.iter().filter(|did| *did == "start").count() > 1
+                })
+                .await;
+        }
         let events = starts.events.lock().unwrap().clone();
         let mut known = false;
         for did in &events {
@@ -1713,4 +1723,242 @@ async fn a_storage_server_that_started_again_follows_the_disks_of_kept_machines_
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(follows(&three), before + 1, "and once");
     three.end().await;
+}
+
+/// What a machine's init is told, as a new reading of the machine's record has it: the environment in it is in another order
+/// each time.
+fn begins() -> Vec<u8> {
+    struct None;
+    impl crate::inside::Secrets for None {
+        fn secret(&self, _: &model::SecretRef) -> Result<Option<Vec<u8>>, crate::inside::Gone> {
+            Ok(Option::None)
+        }
+
+        fn store(&self, _: &str) -> Result<Vec<(String, Vec<u8>)>, crate::inside::Gone> {
+            Ok(Vec::new())
+        }
+    }
+    let value = |value: &str| model::EnvValue {
+        env_value: Some(model::env_value::EnvValue::Value(value.to_owned())),
+    };
+    let inside = model::Inside {
+        environment: Some(model::Environment {
+            env: ["PATH", "LANG", "GPG_KEY", "PYTHON_VERSION", "HOME", "TERM"]
+                .map(|name| (name.to_owned(), value(name)))
+                .into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    crate::inside::begin("m", "memory", &inside, Vec::new(), &None).bytes
+}
+
+/// The server that died led the cluster too: the first proposal of the takeover gets no answer, the second is agreed. The copy
+/// that stood by all the while is what the machine goes on in, however the record reads by then.
+#[tokio::test]
+async fn a_takeover_agreed_only_at_the_second_try_goes_on_in_the_copy_that_stood_by() {
+    let mut three = Three::standing_by().await;
+    three.change(|m| m.begin = Some(begins()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let anew = begins();
+    three.sides[1].local.loses_an_answer(anew.clone());
+    three.goes_to(1).await;
+    assert_eq!(three.m().begin, Some(anew));
+    assert_eq!(three.sides[1].standbys("m"), (0, true));
+    assert!(
+        three.sides[1]
+            .processes
+            .ended_within
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_copy_stays_when_only_the_words_of_the_machines_record_change() {
+    let three = Three::standing_by().await;
+    for lags in [false, true, false, true] {
+        three.change(|m| {
+            m.begin = Some(begins());
+            m.protected.as_mut().unwrap().behind = match lags {
+                true => vec!["worker-2".into()],
+                false => Vec::new(),
+            };
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for side in &three.sides[1..] {
+        assert_eq!(side.standbys("m"), (1, false));
+        assert!(side.processes.ended_within.lock().unwrap().is_empty());
+    }
+    three.end().await;
+}
+
+#[tokio::test]
+async fn the_record_names_a_keeper_that_is_behind_for_seconds_and_only_that_one() {
+    let mut three = Three::protected().await;
+    let away = |three: &Three, away: bool| {
+        let mut all = three.sides[0].processes.starts.away.lock().unwrap();
+        match away {
+            true => all.insert(String::from("worker-2")),
+            false => all.remove("worker-2"),
+        };
+    };
+    let look = |three: &Three| {
+        let shared = three.sides[0].shared.as_ref().unwrap();
+        shared.look_at_once(&"m".into());
+    };
+    let behind = |three: &Three| three.m().protected.unwrap().behind;
+    // One that is back at once is not worth a word.
+    away(&three, true);
+    look(&three);
+    for step in 0..320 {
+        if step == 70 {
+            away(&three, false);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(behind(&three).is_empty());
+    }
+    let since = Instant::now();
+    away(&three, true);
+    look(&three);
+    three
+        .until("the record says who is behind", |three| {
+            behind(three) == ["worker-2".into()]
+        })
+        .await;
+    assert!(since.elapsed() >= Duration::from_secs(2));
+    assert!(three.term() > 0, "it is protected all the same");
+    away(&three, false);
+    look(&three);
+    three
+        .until("the record says it no more", |three| {
+            behind(three).is_empty()
+        })
+        .await;
+    assert!(since.elapsed() >= Duration::from_secs(4));
+    // Even with one that is behind another one goes on with it.
+    three.change(|m| m.protected.as_mut().unwrap().behind = vec!["worker-1".into()]);
+    three.goes_to(1).await;
+    three.end().await;
+}
+
+/// As after a power cut of the worker's server: a copy is written down, and wanted still. There is one then, not two of which
+/// one is known to nobody, and it is what the machine goes on in.
+#[tokio::test]
+async fn a_worker_that_starts_again_with_a_copy_written_down_has_one_and_the_machine_goes_on_in_it()
+{
+    for vmm_lives in [true, false] {
+        let mut three = Three::standing_by().await;
+        three.sides[1].stop().await;
+        if !vmm_lives {
+            three.sides[1].vmm_dies("m");
+        }
+        three.sides[1].start().await;
+        three
+            .until("a new copy is ready", |three| {
+                let shared = three.sides[1].shared.as_ref().unwrap();
+                three.sides[1].standbys("m") == (1, false)
+                    && shared.asked_to_stand_by.lock().unwrap().len() == 1
+            })
+            .await;
+        // As long as it takes for a second one to be made, if any is.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(three.sides[1].standbys("m"), (1, false));
+        three.goes_to(1).await;
+        assert_eq!(three.sides[1].standbys("m"), (0, true));
+        assert_eq!(three.sides[1].vmms("m").len(), 1);
+        assert_eq!(three.sides[1].memory.0.lock().unwrap().regions.len(), 1);
+        three.end().await;
+    }
+}
+
+/// Whatever the books say: a copy that nobody knows any more is ended before the machine is made where it stood by.
+#[tokio::test]
+async fn a_copy_that_was_forgotten_is_ended_before_the_machine_is_made_here() {
+    let mut three = Three::standing_by().await;
+    let shared = Arc::clone(three.sides[1].shared.as_ref().unwrap());
+    let starts = three.sides[1].processes.starts.clone();
+    let forgotten = shared
+        .standbys
+        .lock()
+        .unwrap()
+        .remove(&MachineId::from("m"));
+    three.goes_to(1).await;
+    assert_eq!(three.sides[1].standbys("m"), (0, false));
+    assert_eq!(three.sides[1].vmms("m").len(), 1);
+    assert_eq!(
+        three.sides[1].processes.ended_within.lock().unwrap().len(),
+        1
+    );
+    assert_eq!(*starts.events.lock().unwrap(), ["start"]);
+    drop(forgotten);
+    three.end().await;
+}
+
+/// While its guest starts again, the vmm of a protected machine may say that it keeps nothing. That is no reason to begin with
+/// it anew, nor to have it forgotten, not even when it is being unprotected.
+#[tokio::test]
+async fn a_protected_machine_whose_vmm_does_not_say_so_for_a_while_is_neither_begun_anew_nor_forgotten()
+ {
+    for (ends, written_down) in [(false, true), (false, false), (true, true)] {
+        let three = Three::protected().await;
+        let begun = |three: &Three| {
+            let has = three.keepers.has.lock().unwrap();
+            has.machines
+                .get("m")
+                .map(|saves| (saves.begun.as_ref().unwrap().token.clone(), saves.term))
+        };
+        let before = begun(&three);
+        assert!(before.is_some());
+        let (starts, shared) = (
+            three.sides[0].processes.starts.clone(),
+            Arc::clone(three.sides[0].shared.as_ref().unwrap()),
+        );
+        starts
+            .restarting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if !written_down {
+            // Its keeper heard that it has the machine whole before anybody else did.
+            shared
+                .held
+                .lock()
+                .unwrap()
+                .0
+                .get_mut(&MachineId::from("m"))
+                .unwrap()
+                .kept = Some(false);
+            three.change(|m| m.protected.as_mut().unwrap().term = 0);
+        }
+        if ends {
+            three.change(|m| m.protected.as_mut().unwrap().ending = true);
+        }
+        for _ in 0..10 {
+            shared.look_at_once(&"m".into());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(begun(&three), before);
+            assert!(
+                shared.held.lock().unwrap().0[&MachineId::from("m")]
+                    .kept
+                    .is_some()
+            );
+            assert_eq!(three.term() > 0, written_down);
+        }
+        starts
+            .restarting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        shared.look_at_once(&"m".into());
+        three
+            .until("it goes on as it was", |three| match ends {
+                true => three.m().protected.is_none() && begun(three).is_none(),
+                false => three.term() > 0,
+            })
+            .await;
+        if !ends {
+            assert_eq!(begun(&three), before);
+        }
+        three.end().await;
+    }
 }

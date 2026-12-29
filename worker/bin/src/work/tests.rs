@@ -1335,6 +1335,10 @@ struct StartsOf {
     standby_late: std::sync::atomic::AtomicBool,
     /// The vmms that stand by fail to go on.
     standby_fails: std::sync::atomic::AtomicBool,
+    /// The guests start again: their vmms do not say that they are kept.
+    restarting: std::sync::atomic::AtomicBool,
+    /// The keepers that do not follow the machines these vmms save.
+    away: Mutex<BTreeSet<String>>,
     /// What these vmms were asked and their worker made ready, in order.
     events: Mutex<Vec<String>>,
 }
@@ -1372,11 +1376,20 @@ impl FakeVmm {
                 && !self.9.load(std::sync::atomic::Ordering::SeqCst),
             why_ended: held.why_ended.clone(),
             faulted: held.why_ended.is_some(),
-            kept: held.kept.as_ref().map(|kept| vmm::KeptNow {
-                term: kept.term,
-                confirmed: held.confirmed,
-                ..Default::default()
-            }),
+            kept: held
+                .kept
+                .as_ref()
+                .filter(|_| !self.6.restarting.load(std::sync::atomic::Ordering::SeqCst))
+                .map(|kept| vmm::KeptNow {
+                    term: kept.term,
+                    confirmed: held.confirmed,
+                    follow: {
+                        let away = self.6.away.lock().unwrap();
+                        let keepers = kept.keepers.iter().map(|keeper| keeper.name.clone());
+                        keepers.filter(|keeper| !away.contains(keeper)).collect()
+                    },
+                    ..Default::default()
+                }),
             standby: held.stands_by.then(|| vmm::StandbyNow {
                 term: 1,
                 save: 7,
@@ -1753,6 +1766,9 @@ impl Vmm for FakeVmm {
         &self,
         _: Request<vmm::UnprotectRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
+        if self.6.restarting.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::failed_precondition("the machine is not protected"));
+        }
         self.0.lock().unwrap().kept = None;
         self.busy()
     }
