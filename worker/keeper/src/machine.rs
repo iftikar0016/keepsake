@@ -72,6 +72,11 @@ impl Pace {
         self.hurry.fetch_max(until, Ordering::AcqRel);
     }
 
+    /// Nobody waits any more.
+    fn calm(&self) {
+        self.hurry.store(0, Ordering::Release);
+    }
+
     fn is_hurried(&self) -> bool {
         now() < self.hurry.load(Ordering::Acquire)
     }
@@ -611,6 +616,7 @@ impl Machine {
         self.order(Order::Whole(Box::new(files), done))?;
         wait.recv()
             .context("the files of this machine are given up")?;
+        self.pace.calm();
         held.newest = Some(at);
         held.damaged = None;
         held.recent.clear();
@@ -641,7 +647,9 @@ impl Machine {
         let (done, wait) = channel();
         self.pace.hurry(Duration::from_secs(5));
         self.order(Order::Copy(to.try_clone()?, done))?;
-        Ok(wait.recv().context("the files are given up")??)
+        let sent = wait.recv().context("the files are given up")?;
+        self.pace.calm();
+        Ok(sent?)
     }
 
     /// Makes the directory of a claim, as of the newest save.
@@ -649,9 +657,9 @@ impl Machine {
         let (done, wait) = channel();
         self.pace.hurry(Duration::from_secs(5));
         self.order(Order::HandOut(term.to_string(), done))?;
-        wait.recv()
-            .context("the files are given up")?
-            .context("the directory of the claim cannot be made")
+        let made = wait.recv().context("the files are given up")?;
+        self.pace.calm();
+        made.context("the directory of the claim cannot be made")
     }
 
     /// Whether what it had is lost: its promise says nothing of what was confirmed.

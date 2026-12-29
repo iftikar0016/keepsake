@@ -336,7 +336,7 @@ impl Cluster {
         monitors.push(Monitor::start(
             &self.world,
             server,
-            &["a", "b", "c"][server].to_owned(),
+            ["a", "b", "c"][server],
             claimed,
         ));
         monitors.retain(|monitor| !monitor.over());

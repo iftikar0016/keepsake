@@ -301,6 +301,8 @@ pub enum Answer {
     },
     /// The machine may run here, in `term`, with these keepers. `dir` holds what it goes on from; nothing, and `at` 0, for
     /// one that begins to be kept.
+    /// The save it goes on from may be one that was never confirmed: its packets go out only once the first save of the new
+    /// term is confirmed, like everything the machine says from now on.
     Claimed {
         term: u64,
         at: At,
