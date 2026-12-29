@@ -170,11 +170,21 @@ impl Outbox {
         state.copied = 0;
     }
 
-    /// These go out before anything else.
+    /// What was said in the save the machine goes on from. Rule 2: that save may never have been confirmed, one keeper is
+    /// enough to go on from it. So these are said again, before anything else, and go out with the first save taken here.
     pub fn first(&self, packets: Vec<Vec<u8>>) {
         let mut state = self.state();
         for data in packets.into_iter().rev() {
-            state.put_first(Said { pair: 0, data });
+            let said = Said { pair: 0, data };
+            state.bytes += said.cost();
+            state.copied += said.data.len();
+            if state.copied > COPIED {
+                state.copies = None;
+            } else if let Some(copies) = &mut state.copies {
+                let data = said.data.clone();
+                copies.insert(0, Packet { net: 0, data });
+            }
+            state.open.push_front(said);
         }
     }
 

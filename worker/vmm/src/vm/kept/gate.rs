@@ -29,7 +29,9 @@ pub trait Kept: Send + Sync {
     fn hold(&self, _on: bool) {}
 
     /// The machine goes on from a save, and these packets were sealed in it or shortly before: whether they ever went out is
-    /// not known, so they go out now. Whoever gets one twice throws the second away, as with any network.
+    /// not known, so they are said again. Not at once: the save they come from may never have been confirmed. They are part of
+    /// the next save, and go out with it before anything else. Whoever gets one twice throws the second away, as with any
+    /// network. Called before the device's first save.
     fn again(&self, _packets: Vec<Vec<u8>>) {}
 
     /// For a full copy to a keeper: reads into `into` the next run of sectors, at `from` or after it, that were written since

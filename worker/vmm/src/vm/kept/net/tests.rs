@@ -147,9 +147,6 @@ fn a_packet_waits_for_the_save_that_knows_of_it() {
     outbox.confirmed(8);
     write();
     assert_eq!(numbers(&mut world), [2, 3]);
-    outbox.first(vec![packet(10, 60), packet(11, 60)]);
-    write();
-    assert_eq!(numbers(&mut world), [10, 11], "those of before go first");
     outbox.hold(false);
     write();
     assert_eq!(numbers(&mut world), [4, 5], "protected no more");
@@ -157,6 +154,26 @@ fn a_packet_waits_for_the_save_that_knows_of_it() {
     assert!(outbox.put(0, packet(6, 60)));
     write();
     assert_eq!(numbers(&mut world), [0; 0]);
+}
+
+/// Rule 2 where a machine goes on: the save it goes on from may never have been confirmed. What that save said waits for the
+/// first save here, which has it too, and then goes before everything else.
+#[test]
+fn what_the_save_before_said_goes_out_with_the_first_save_here() {
+    let (ours, mut world) = tap();
+    let (taps, outbox) = ([ours], Outbox::new(true));
+    let write = || outbox.write(&taps, &[]);
+    outbox.first(vec![packet(10, 60), packet(11, 60)]);
+    assert!(outbox.put(0, packet(1, 60)));
+    write();
+    assert_eq!(numbers(&mut world), [0; 0], "nothing here is confirmed yet");
+    let sealed: Vec<_> = outbox.seal(42).into_iter().map(|said| said.data).collect();
+    assert_eq!(sealed, [packet(10, 60), packet(11, 60), packet(1, 60)]);
+    write();
+    assert_eq!(numbers(&mut world), [0; 0]);
+    outbox.confirmed(42);
+    write();
+    assert_eq!(numbers(&mut world), [10, 11, 1]);
 }
 
 /// A save has all of the packets said since the last, or none.
