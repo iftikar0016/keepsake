@@ -168,15 +168,21 @@ impl Store {
         }
         laying.push((sector, end));
         drop(laying);
-        let mut laid = Laid {
+        let laid = Laid {
             store: self,
             sector,
             end,
             data,
         };
-        if let Err(error) = self.scratch.write_all_at(&laid.data, sector * SECTOR) {
-            laid.data.clear();
-            return Err(error);
+        let mut done = 0;
+        while done < laid.data.len() {
+            let at = sector * SECTOR + done as u64;
+            match self.scratch.write_at(&laid.data[done..], at) {
+                Ok(0) => return laid.cut_off(done, std::io::ErrorKind::WriteZero.into()),
+                Ok(more) => done += more,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return laid.cut_off(done, error),
+            }
         }
         Ok(laid)
     }
@@ -292,6 +298,12 @@ impl Store {
 }
 
 impl Laid<'_> {
+    /// Only the first `done` bytes are in the scratch: the machine may read those, so they are told all the same.
+    fn cut_off<T>(mut self, done: usize, error: std::io::Error) -> std::io::Result<T> {
+        self.data.truncate(done / SECTOR as usize * SECTOR as usize);
+        Err(error)
+    }
+
     /// The sectors are written: the next save has them, and whoever reads them finds them.
     pub fn tell(self) {}
 }
@@ -326,4 +338,42 @@ fn read_or_zeroes(file: &File, mut into: &mut [u8], mut at: u64) -> std::io::Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    use super::*;
+
+    /// A write that fails half-way has changed what the machine reads: the next save must have just that.
+    #[test]
+    fn what_a_failed_write_did_leave_is_in_the_next_save() {
+        // Its second page has no room, as on a disk that is full.
+        // SAFETY: a new descriptor of our own, from a name that outlives the call.
+        let scratch = unsafe {
+            File::from_raw_fd(libc::memfd_create(
+                c"scratch".as_ptr(),
+                libc::MFD_ALLOW_SEALING,
+            ))
+        };
+        scratch.set_len(4096).unwrap();
+        // SAFETY: a plain call on an open descriptor.
+        let sealed =
+            unsafe { libc::fcntl(scratch.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
+        assert_eq!(sealed, 0);
+        let store = Store::of(scratch, None, 64);
+        store.lay(0, vec![1; 4096]).unwrap().tell();
+        assert_eq!(store.seal(1).len(), 1);
+        assert!(store.lay(4, vec![2; 4096]).is_err());
+        let mut kept = vec![1; 4096];
+        for write in store.seal(2) {
+            kept[(write.sector * SECTOR) as usize..][..write.data.len()]
+                .copy_from_slice(&write.data);
+        }
+        let mut reads = vec![0; 4096];
+        store.read(Place::Scratch, 0, &mut reads).unwrap();
+        assert!(reads == kept, "the machine reads what no save has");
+        assert_eq!(store.place(8, 64), (Place::Volume, 64));
+    }
 }
