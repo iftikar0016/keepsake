@@ -83,6 +83,9 @@ pub struct ClusterConfig {
     pub default_issuer: Option<String>,
     /// Seconds without a heartbeat before a node is considered dead (defaults to 30)
     pub dead_after: Option<u64>,
+    /// Seconds without the leader before the control nodes elect another; a fraction such as 0.3, for nodes in one place
+    /// (defaults to 1)
+    pub elect_after: Option<f64>,
     /// Seconds a moved machine's existing outbound connections keep forwarding via its old worker (defaults to 3600)
     pub left_behind: Option<u64>,
     /// Seconds a moving machine is held still for the switch, what a move aims at; a fraction such as 0.05 (defaults to 0.05)
@@ -725,7 +728,11 @@ impl ClusterSpec {
 
         check_host_services_apart(&self.cluster.host_services)?;
         check_control_count(self.control.len())?;
-        check_move_still(self.cluster.move_still, self.cluster.move_still_at_most)?;
+        check_spans(
+            self.cluster.elect_after,
+            self.cluster.move_still,
+            self.cluster.move_still_at_most,
+        )?;
 
         let mut names = BTreeSet::new();
         for node in &self.control {
@@ -1435,8 +1442,13 @@ fn check_file_pools(workers: &[WorkerNode]) -> Result<()> {
     )
 }
 
-fn check_move_still(still: Option<f64>, at_most: Option<f64>) -> Result<()> {
+fn check_spans(
+    elect_after: Option<f64>,
+    still: Option<f64>,
+    at_most: Option<f64>,
+) -> Result<()> {
     for (name, given) in [
+        ("cluster.elect_after", elect_after),
         ("cluster.move_still", still),
         ("cluster.move_still_at_most", at_most),
     ] {

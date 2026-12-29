@@ -327,25 +327,23 @@ async fn unanswered(raft: &Raft, since: tokio::time::Instant, counted: Counted) 
     }
 }
 
-/// How long after a majority of the control nodes last answered this
-/// leader it answers a report from its own state, as one that changes
-/// nothing: half as long as the others wait before they choose another
-/// leader, so that none can have been chosen yet.
-const LEASED_FOR: std::time::Duration =
-    std::time::Duration::from_millis(crate::raft::ELECTION_TIMEOUT_MAX / 2);
-
 /// Whether the leader `metrics` are of has been answered by a majority of
-/// the control nodes within [`LEASED_FOR`], or is the only one: what its
+/// the control nodes within `leased_for`, or is the only one: what its
 /// state says of a report that changes nothing is what the cluster's says.
 /// A leader cut off from the others proposes the report instead, which
-/// openraft refuses once its lease is over.
-fn leased(metrics: &openraft::RaftMetrics<crate::raft::Types>) -> bool {
+/// openraft refuses once its lease is over. `leased_for` is the shortest the
+/// others wait before they choose another leader, so that none can have been
+/// chosen yet.
+fn leased(
+    metrics: &openraft::RaftMetrics<crate::raft::Types>,
+    leased_for: std::time::Duration,
+) -> bool {
     use openraft::Instant as _;
     metrics.membership_config.membership().voter_ids().count() < 2
         || metrics
             .last_quorum_acked
             .as_ref()
-            .is_some_and(|answered| answered.elapsed() < LEASED_FOR)
+            .is_some_and(|answered| answered.elapsed() < leased_for)
 }
 
 #[cfg(test)]
@@ -1415,12 +1413,13 @@ impl nodes_server::Nodes for Nodes {
         if !raft.is_leader() {
             return Err(NotProposed::NoLeader.status());
         }
+        let leased_for = std::time::Duration::from_millis(raft.config().election_timeout_min);
         let (idle, leased) = {
             let metrics = raft.metrics();
             let metrics = metrics.borrow_watched();
             (
                 metrics.last_log_index == metrics.last_applied.map(|applied| applied.index),
-                leased(&metrics),
+                leased(&metrics, leased_for),
             )
         };
         let (agreed, state) = self.repository.agreed();

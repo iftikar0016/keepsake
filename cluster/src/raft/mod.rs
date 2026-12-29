@@ -33,6 +33,7 @@ pub(crate) use network::pieces;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -127,6 +128,10 @@ pub enum Unstarted {
     Raft(#[source] anyhow::Error),
 }
 
+/// How long a control node hears nothing of the leader before it asks to lead
+/// itself, unless the configuration says; it waits up to twice as long, each
+/// time another while, so that two of them rarely ask at once.
+pub const ELECT_AFTER: Duration = Duration::from_millis(1000);
 pub const ELECTION_TIMEOUT_MAX: u64 = 2000;
 
 pub async fn start(
@@ -134,7 +139,7 @@ pub async fn start(
     keep: &Path,
     network: Network,
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
-    start_applying(name, keep, network, crate::APPLIES).await
+    start_applying(name, keep, network, crate::APPLIES, ELECT_AFTER).await
 }
 
 /// Why a node of a build that applies `applies` does not start on `keep`:
@@ -283,8 +288,9 @@ pub(crate) async fn start_applying(
     keep: &Path,
     network: Network,
     applies: crate::proto::Applies,
+    elect_after: Duration,
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
-    Box::pin(started(name, keep, network, applies)).await
+    Box::pin(started(name, keep, network, applies, elect_after)).await
 }
 
 async fn started(
@@ -292,6 +298,7 @@ async fn started(
     keep: &Path,
     network: Network,
     applies: crate::proto::Applies,
+    elect_after: Duration,
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
     if let Some(why) = older_keep(keep, applies).map_err(Unstarted::State)? {
         return Err(Unstarted::State(std::io::Error::other(why)));
@@ -310,11 +317,12 @@ async fn started(
     .map_err(Unstarted::State)?;
     let shared = machine.shared();
     shared.follow_log(log.figured());
+    let elect_after = u64::try_from(elect_after.as_millis()).unwrap_or(ELECTION_TIMEOUT_MAX);
     let config = openraft::Config {
         cluster_name: "virtax".to_owned(),
-        heartbeat_interval: 250,
-        election_timeout_min: 1000,
-        election_timeout_max: ELECTION_TIMEOUT_MAX,
+        heartbeat_interval: elect_after / 4,
+        election_timeout_min: elect_after,
+        election_timeout_max: elect_after * 2,
         allow_log_reversion: Some(true),
         max_payload_entries: crate::sizes::ENTRIES_AT_ONCE,
         ..Default::default()

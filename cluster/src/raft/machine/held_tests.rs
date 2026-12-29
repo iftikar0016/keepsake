@@ -417,15 +417,17 @@ async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_agai
             crate::proof::NodeProof::new(None).expect("a key a call can carry"),
         )
     };
-    let (raft, shared) = super::super::start_applying(&name, &keep, network(), FIRST)
-        .await
-        .expect("a raft node on the build that could not follow starts again");
+    let (raft, shared) =
+        super::super::start_applying(&name, &keep, network(), FIRST, super::super::ELECT_AFTER)
+            .await
+            .expect("a raft node on the build that could not follow starts again");
     assert!(shared.held().is_some_and(|why| why.contains("rules 6")));
     raft.shutdown().await.expect("it stops");
     drop(raft);
-    let (raft, shared) = super::super::start_applying(&name, &keep, network(), NEWER)
-        .await
-        .expect("a raft node on a build that can follow starts");
+    let (raft, shared) =
+        super::super::start_applying(&name, &keep, network(), NEWER, super::super::ELECT_AFTER)
+            .await
+            .expect("a raft node on a build that can follow starts");
     assert_eq!(shared.held(), None);
     assert_eq!(
         names(&shared.current().state),
@@ -562,11 +564,14 @@ async fn refused_and_left(keep: &std::path::Path) -> String {
     let network = super::super::Network::new(
         crate::proof::NodeProof::new(None).expect("a key a call can carry"),
     );
-    let refused = match super::super::start_applying(&name, keep, network, FIRST).await {
-        Err(super::super::Unstarted::State(why)) => why.to_string(),
-        Err(other) => panic!("refused for another reason: {other:?}"),
-        Ok(_) => panic!("a node started on a keep it cannot read"),
-    };
+    let refused =
+        match super::super::start_applying(&name, keep, network, FIRST, super::super::ELECT_AFTER)
+            .await
+        {
+            Err(super::super::Unstarted::State(why)) => why.to_string(),
+            Err(other) => panic!("refused for another reason: {other:?}"),
+            Ok(_) => panic!("a node started on a keep it cannot read"),
+        };
     assert_eq!(files(keep), before, "the keep is left as it was");
     assert!(!keep.join("log").exists(), "no log is made");
     refused

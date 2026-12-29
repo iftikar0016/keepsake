@@ -276,8 +276,14 @@ impl Cluster {
     ) -> Result<Self, Unstarted> {
         let proof = NodeProof::new(Some(&common.node_key))?;
         let network = raft::Network::new(proof.clone());
-        let (raft, shared) =
-            raft::start_applying(node.name(), keep, network.clone(), applies).await?;
+        let (raft, shared) = raft::start_applying(
+            node.name(),
+            keep,
+            network.clone(),
+            applies,
+            common.elect_after(),
+        )
+        .await?;
         if let Node::Control(_) = node
             && let Some(why) = shared.held()
         {
