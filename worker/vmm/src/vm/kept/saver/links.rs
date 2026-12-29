@@ -795,7 +795,7 @@ impl Links {
     }
 
     /// Sends the next slice of a full copy. The first frame of a copy is always one of its own kinds, which tells the keeper
-    /// that what it had is over.
+    /// that the saves after it belong to a copy.
     fn copy(
         &self,
         index: usize,

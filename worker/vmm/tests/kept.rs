@@ -841,6 +841,11 @@ async fn taken_over(trial: &mut Try, mut monitor: Monitor, rounds: usize) -> Mon
             trial.goes_on("a keeper started again").await;
             trial.is_ready(&mut standby).await;
         }
+        let began = Instant::now();
+        while watched.as_ref().is_some_and(|watched| !watched.now().ready) {
+            assert!(began.elapsed() < WITHIN, "the one looked at is not ready");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         tokio::time::sleep(Duration::from_millis(roll(60))).await;
         let died = monitor.program.dies();
         let claimed = trial.keeper(on).claim(NAME, None, WITHIN).unwrap();

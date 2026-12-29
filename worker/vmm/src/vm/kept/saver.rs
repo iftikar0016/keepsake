@@ -108,7 +108,8 @@ pub struct Saver {
 
 impl Saver {
     /// Begins to save the machine, which may be running. With `kept.goes_on` the keepers have what it goes on from; without,
-    /// they get a full copy first, and until the first save is confirmed what the machine says goes out at once.
+    /// they get a full copy first. What the machine says goes out at once until the first save is taken, and from then on
+    /// waits: until two keepers have the full copy nobody hears it, as what its disks are told is with this vmm alone.
     ///
     /// With `kept.goes_on` the processors must not have run yet: what they wrote before this is in no log. What the vmm wrote
     /// is marked, and goes into the first save.
