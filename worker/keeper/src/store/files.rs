@@ -279,9 +279,15 @@ impl Files {
         let mut disks = Vec::new();
         for (number, disk) in shape.disks.iter().enumerate() {
             let words = disk.sectors.div_ceil(64);
+            // What a connection says. Memory that cannot be had for it is an error, and not the end of the keeper.
+            let size = disk.sectors.checked_mul(SECTOR as u64);
+            let size = size.ok_or_else(|| io::Error::other("a disk larger than any is"))?;
+            Vec::<u64>::new()
+                .try_reserve_exact(words as usize)
+                .map_err(io::Error::other)?;
             disks.push(Sectors {
                 dirty: Dirty::default(),
-                data: file(&disk_name(number, turn), disk.sectors * SECTOR as u64)?,
+                data: file(&disk_name(number, turn), size)?,
                 map: file(&map_name(number, turn), words * 8)?,
                 bits: vec![0; words as usize],
             });
@@ -526,4 +532,28 @@ pub struct All {
     /// Each disk's data and map.
     pub disks: Vec<(Vec<u8>, Vec<u64>)>,
     pub state: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// What a machine is made of comes from a connection: no size in it ends the keeper, or is taken for a smaller one.
+    #[test]
+    fn a_disk_larger_than_any_is_refused() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let place = crate::disk::Dir::new(dir.path().to_owned()).unwrap();
+        for sectors in [(1 << 54) - 1, 1 << 55, u64::MAX] {
+            let shape = Shape {
+                memory: Vec::new(),
+                disks: vec![Disk {
+                    name: "d".into(),
+                    sectors,
+                }],
+            };
+            assert!(Files::create(&place, 1, shape).is_err(), "{sectors}");
+        }
+    }
 }
