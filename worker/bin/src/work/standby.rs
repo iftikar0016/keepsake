@@ -189,10 +189,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                         () = tokio::time::sleep(LOOKED) => {}
                     }
                 }
-                match standing.by.lock().await.take() {
-                    Some(stood) => stood.end(&id).await,
-                    // It is the machine's own vmm now.
-                    None => break,
+                {
+                    // Held until it ended: a start of the machine waits for that, and finds its memory free.
+                    let mut by = standing.by.lock().await;
+                    match by.take() {
+                        Some(stood) => stood.end(&id).await,
+                        // It is the machine's own vmm now.
+                        None => break,
+                    }
                 }
                 if standing.leave.is_cancelled() {
                     break;
