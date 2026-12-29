@@ -1371,6 +1371,11 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
         }
         .into());
     }
+    // A protected machine would go on with two keepers, and nobody would be told: the next server that dies stops it.
+    if let Some(machine) = protect::kept_by(state, &change.node) {
+        return Err(machine);
+    }
+    let member = member_at(state, &change.node)?;
     let dead = member.health() == proto::Health::Dead;
     let held: Vec<String> = state
         .table::<Volumes>()
