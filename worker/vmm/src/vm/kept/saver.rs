@@ -229,6 +229,17 @@ impl Saver {
         self.taking.take()?.join().ok()
     }
 
+    /// Gives up a machine that no keeper has whole yet, and that nobody can go on with: only this vmm has what its disks were
+    /// told, and is to write it to its volumes. Says whether it is given up; if not, everything goes on.
+    pub fn gives_up(&mut self) -> bool {
+        let given_up = self.links.give_up();
+        if given_up {
+            self.no_more();
+            self.links.let_out();
+        }
+        given_up
+    }
+
     /// The machine ended by itself or was stopped, and its processors stay stopped: takes a last save, waits until it is
     /// confirmed, and tells every keeper that nobody is to take the machine over. Fails after a while without two keepers that
     /// wrote that down.

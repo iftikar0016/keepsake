@@ -2411,7 +2411,10 @@ impl vmm_server::Vmm for Orders {
         self.blocking(|shared| {
             let ahead = match &*lock(&shared.holding) {
                 Holding::Busy(held) if !held.ending => match &held.vm {
-                    Some(vm) if vm.kept_now().is_some() => vm.kept_devices(),
+                    // Only what is in a confirmed save is written ahead.
+                    Some(vm) if vm.kept_now().is_some_and(|now| now.confirmed > 0) => {
+                        vm.kept_devices()
+                    }
                     _ => Vec::new(),
                 },
                 _ => Vec::new(),

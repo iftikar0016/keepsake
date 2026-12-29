@@ -629,6 +629,51 @@ async fn protection_ends_though_a_save_is_under_way() {
     drop(monitor.program);
 }
 
+/// Stopped before any keeper has it whole, only its monitor has what its disk was told since its protection began.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn a_machine_stopped_before_its_keepers_have_it_loses_nothing_of_its_disk() {
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    let begin = wire::Begin {
+        token: "token".into(),
+        keepers: trial.named.clone(),
+    };
+    let claimed = trial.keeper(0).claim(NAME, Some(begin), WITHIN).unwrap();
+    trial.keepers.clear();
+    let kept = Some(trial.kept(&claimed, 0));
+    let mut client = monitor.client.clone();
+    let protecting = tokio::spawn(async move { client.protect(ProtectRequest { kept }).await });
+    let volume = || std::fs::read(trial.dir.path().join("volume")).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = volume();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(before == volume(), "it is written beside the volume");
+    let began = Instant::now();
+    monitor
+        .client
+        .stop(StopRequest { grace: None })
+        .await
+        .unwrap();
+    println!("virtax-try: stopped in {:?}", began.elapsed());
+    assert!(
+        before != volume(),
+        "what it wrote is lost\n{}",
+        trial.logs()
+    );
+    protecting.abort();
+    // The console of a run that is over holds nothing of the next one's back.
+    trial.heard.cut_off();
+    trial.heard.starts_again();
+    monitor
+        .client
+        .start(StartRequest::default())
+        .await
+        .unwrap_or_else(|error| panic!("{error}\n{}", trial.logs()));
+    trial.goes_on("a start after it").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs /dev/kvm, a C compiler, the guest's kernel (VIRTAX_TRY_KERNEL) and virtax-keeper built (VIRTAX_TRY_KEEPER)"]
 async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {

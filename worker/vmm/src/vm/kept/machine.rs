@@ -343,9 +343,15 @@ impl Vm {
     /// Protects the machine no more. It stands still while its last save is confirmed, what its disks were told to write is
     /// written to its volumes, and two of its keepers forget it: in this order, as nobody may go on from what the keepers have
     /// once the machine writes to its volumes itself. If any of it fails the machine goes on protected.
+    ///
+    /// One that no keeper has whole yet needs none of that: nobody can go on with it.
     pub fn unprotect(&self, machine: &Machine, fittings: &Fittings) -> anyhow::Result<()> {
         let mut saver = lock(&self.saver);
-        let kept = saver.as_ref().context("the machine is not protected")?;
+        let kept = saver.as_mut().context("the machine is not protected")?;
+        if kept.gives_up() {
+            drop(saver.take());
+            return self.exchange_back(machine, fittings, true);
+        }
         let _ = self.processors.pause();
         let over = kept
             .last()
@@ -556,10 +562,21 @@ impl Vm {
     /// The machine ended by itself or is stopped: it runs no more, and if it is protected, its last save is confirmed and
     /// nobody takes it over.
     pub fn end(&self) {
-        let Some(saver) = lock(&self.saver).take() else {
+        let Some(mut saver) = lock(&self.saver).take() else {
             return;
         };
         let _ = self.processors.pause();
+        if saver.gives_up() {
+            drop(saver);
+            let settled = lock(&self.root).settle();
+            if let Err(error) = settled {
+                tracing::error!(
+                    error = format!("{error:#}"),
+                    "what the machine wrote since it began to be saved is not in its volumes, and lost"
+                );
+            }
+            return;
+        }
         if let Err(error) = saver.end() {
             tracing::error!(
                 error = format!("{error:#}"),
