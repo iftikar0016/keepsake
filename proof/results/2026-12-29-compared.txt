@@ -1,0 +1,12 @@
+1 memory: save 7323 of term 5, 31410 pages, 96 sectors of its disk: 0 differ
+1 bank: save 6445 of term 2, 48242 pages, 7264 sectors of its disk: 0 differ
+2 memory: save 12010 of term 12, 31443 pages, 232 sectors of its disk: 0 differ
+2 bank: save 10577 of term 8, 48614 pages, 11616 sectors of its disk: 0 differ
+3 memory: save 15302 of term 19, 31492 pages, 320 sectors of its disk: 0 differ
+3 bank: save 13401 of term 14, 49238 pages, 14400 sectors of its disk: 0 differ
+4 memory: save 19076 of term 26, 31534 pages, 408 sectors of its disk: 0 differ
+4 bank: save 16684 of term 20, 49884 pages, 17784 sectors of its disk: 0 differ
+5 memory: save 22333 of term 33, 31540 pages, 496 sectors of its disk: 0 differ
+5 bank: save 19471 of term 26, 50037 pages, 20712 sectors of its disk: 0 differ
+6 memory: save 26681 of term 40, 31559 pages, 584 sectors of its disk: 0 differ
+6 bank: save 23330 of term 32, 50300 pages, 24392 sectors of its disk: 0 differ
