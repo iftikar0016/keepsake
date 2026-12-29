@@ -28,6 +28,8 @@ fn ms(ms: u64) -> Duration {
 struct World {
     saves: Mutex<BTreeMap<At, Image>>,
     confirmed: Mutex<At>,
+    /// What each term went on from.
+    bases: Mutex<BTreeMap<u64, At>>,
     claims: AtomicUsize,
     failed: Mutex<Option<String>>,
 }
@@ -40,7 +42,18 @@ impl World {
     fn confirm(&self, at: At) {
         let mut confirmed = self.confirmed.lock().unwrap();
         if at < *confirmed {
-            self.fail(format!("{at:?} was confirmed after {confirmed:?}"));
+            // A monitor that stood still reads late what was answered in time. That is right if those after it know that save.
+            let bases = self.bases.lock().unwrap();
+            let mut known = *confirmed;
+            while known.term > at.term {
+                known = bases[&known.term];
+            }
+            if known < at {
+                self.fail(format!(
+                    "{at:?} was confirmed after {confirmed:?}, which does not know it"
+                ));
+            }
+            return;
         }
         *confirmed = at;
         // The one a claim may go on from, and whatever is newer.
@@ -61,6 +74,8 @@ struct Monitor {
     now: Mutex<Now>,
     more: Condvar,
     over: AtomicBool,
+    /// It stands still, with its connections open.
+    frozen: AtomicBool,
     streams: Mutex<Vec<TcpStream>>,
     have: [AtomicU64; 3],
 }
@@ -73,6 +88,7 @@ impl Monitor {
         } else {
             Image::read(&claimed.dir)
         };
+        world.bases.lock().unwrap().insert(claimed.term, claimed.at);
         if !begins {
             let confirmed = *world.confirmed.lock().unwrap();
             if claimed.at < confirmed {
@@ -108,6 +124,7 @@ impl Monitor {
             }),
             more: Condvar::new(),
             over: AtomicBool::new(false),
+            frozen: AtomicBool::new(false),
             streams: Mutex::default(),
             have: Default::default(),
         });
@@ -130,6 +147,7 @@ impl Monitor {
             let mut dice = Dice(claimed.term * 77 + 5);
             while !of.over() {
                 sleep(ms(10));
+                of.thaws();
                 let mut now = of.now.lock().unwrap();
                 let after = now.at;
                 let at = At {
@@ -161,6 +179,12 @@ impl Monitor {
 
     fn over(&self) -> bool {
         self.over.load(Ordering::Acquire)
+    }
+
+    fn thaws(&self) {
+        while self.frozen.load(Ordering::Acquire) {
+            sleep(ms(1));
+        }
     }
 
     fn confirmed(&self) -> u64 {
@@ -215,6 +239,7 @@ impl Monitor {
         let (of, world, term) = (self.clone(), world.clone(), claimed.term);
         spawn(move || {
             while let Ok((head, _)) = receive(&mut hears) {
+                of.thaws();
                 match head.kind {
                     Kind::Refused => of.kill(),
                     Kind::Have => {
@@ -263,6 +288,7 @@ impl Monitor {
                 .find(|(after, ..)| *after == sent)
                 .cloned();
             drop(now);
+            self.thaws();
             let Some((_, at, frame)) = next else {
                 return Ok(());
             };
@@ -481,7 +507,7 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
             cluster.servers[server].lock().unwrap().start();
             cluster.servers[server].lock().unwrap().wait();
         };
-        let (what, time) = match dice.below(7) {
+        let (what, time) = match dice.below(8) {
             0 => {
                 cluster.servers[any].lock().unwrap().kill();
                 let time = cluster.goes_on("a keeper was killed");
@@ -554,6 +580,36 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
                     sleep(ms(5));
                 }
                 ("a keeper's files damaged", time)
+            }
+            6 => {
+                // The whole server stands still, and nothing is closed: as if the plug was pulled. Then it goes on, and its
+                // monitor does not know yet that another one runs the machine.
+                let monitors: Vec<_> = cluster
+                    .monitors
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|it| it.server == on)
+                    .cloned()
+                    .collect();
+                let freeze = |frozen: bool| {
+                    monitors
+                        .iter()
+                        .for_each(|it| it.frozen.store(frozen, Ordering::Release));
+                    let server = cluster.servers[on].lock().unwrap();
+                    let signal = if frozen { libc::SIGSTOP } else { libc::SIGCONT };
+                    // SAFETY: a signal to a child of ours that was not waited for.
+                    unsafe {
+                        libc::kill(server.child.as_ref().unwrap().id().cast_signed(), signal)
+                    };
+                };
+                freeze(true);
+                sleep(ms(30)); // What was on its way arrives.
+                let time = cluster.goes_on("a server stood still");
+                freeze(false);
+                sleep(ms(100));
+                assert!(monitors.iter().all(|it| it.over()), "two monitors run");
+                ("a server stands still, and comes back", time)
             }
             _ => {
                 // Two claim at once, while the machine runs.
