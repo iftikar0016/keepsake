@@ -811,8 +811,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     pub(super) async fn tell_flows(self: Arc<Self>) {
         let mut told: BTreeMap<(MachineId, NodeName), (crate::proto::Connections, Instant)> =
             BTreeMap::new();
+        // One telling at a time to each worker, and none waits for another's: a server that is dead takes a second to say
+        // nothing.
+        let mut telling: BTreeMap<NodeName, tokio::task::JoinHandle<Vec<_>>> = BTreeMap::new();
         loop {
             tokio::time::sleep(FLOWS_EVERY).await;
+            let over: Vec<NodeName> = telling
+                .iter()
+                .filter(|(_, telling)| telling.is_finished())
+                .map(|(to, _)| to.clone())
+                .collect();
+            for to in over {
+                if let Some(telling) = telling.remove(&to) {
+                    told.extend(telling.await.unwrap_or_default());
+                }
+            }
+            let mut to_tell: BTreeMap<NodeName, Vec<_>> = BTreeMap::new();
             let (state, node) = (self.parts.cluster.state(), self.node());
             told.retain(|(id, _), _| state.machines.contains_key(id));
             for (id, machine) in state.here(&node) {
@@ -830,20 +844,43 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 self.note_flows(id, carried(id, &node, &nets, connections.clone()));
                 for to in kept.keepers.iter().filter(|to| **to != node) {
                     let key = (id.clone(), to.clone());
-                    if told.get(&key).is_some_and(|(before, at)| {
-                        *before == connections && at.elapsed() < FLOWS_AGAIN
-                    }) {
+                    if telling.contains_key(to)
+                        || told.get(&key).is_some_and(|(before, at)| {
+                            *before == connections && at.elapsed() < FLOWS_AGAIN
+                        })
+                    {
                         continue;
                     }
-                    match self.tell_flows_to(id, &nets, to, connections.clone()).await {
-                        Ok(()) => {
-                            told.insert(key, (connections.clone(), Instant::now()));
-                        }
-                        Err(error) => {
-                            tracing::debug!(%id, %to, "the machine's connections are not told: {error:#}");
+                    to_tell.entry(to.clone()).or_default().push((
+                        id.clone(),
+                        nets.clone(),
+                        connections.clone(),
+                    ));
+                }
+            }
+            for (to, machines) in to_tell {
+                let (shared, name) = (Arc::clone(&self), to.clone());
+                let task = tokio::spawn(async move {
+                    let mut told = Vec::new();
+                    for (id, nets, connections) in machines {
+                        match shared
+                            .tell_flows_to(&id, &nets, &to, connections.clone())
+                            .await
+                        {
+                            Ok(()) => {
+                                told.push(((id, to.clone()), (connections, Instant::now())));
+                            }
+                            Err(error) => {
+                                tracing::debug!(%id, %to, "the machine's connections are not told: {error:#}");
+                                if error.is::<tokio::time::error::Elapsed>() {
+                                    break;
+                                }
+                            }
                         }
                     }
-                }
+                    told
+                });
+                telling.insert(name, task);
             }
         }
     }
