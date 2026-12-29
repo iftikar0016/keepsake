@@ -588,7 +588,7 @@ fn a_machine_that_was_gone_for_hours_has_the_right_time() {
 fn a_program_that_ran_as_the_machine_went_is_not_charged_for_the_hours() {
     let mut trial = Try::new(2);
     if let fitting::Boot::Kernel { command_line, .. } = &mut trial.boot {
-        *command_line = format!("{COMMAND_LINE} pairs").into();
+        *command_line = format!("{COMMAND_LINE} pairs");
     }
     gone_for_hours(trial);
 }
