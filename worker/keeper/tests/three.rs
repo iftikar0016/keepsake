@@ -1071,3 +1071,88 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
     cluster.start(1);
     assert_eq!(promises(9), None, "it forgot that it does not know");
 }
+
+/// A keeper whose files failed has the machine again once they no longer do, without being started again, and until then
+/// says nothing of it.
+#[test]
+fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let options = ["--half-mb", "1", "--started-ms", "600000"];
+    let mut server = Server::new(root.path(), "a", free_port(), &options);
+    server.start();
+    server.wait();
+    let mut image = Image::new(1024, SECTORS);
+    let mut dice = Dice(3);
+    let open = Open {
+        machine: "m".into(),
+        token: "one".into(),
+        term: 4,
+        on: "b".into(),
+        keepers: vec![Keeper {
+            name: "a".into(),
+            at: server.at.clone(),
+        }],
+        memory: image.memory_runs(),
+        disks: image.disks(),
+    };
+    let opens = || -> anyhow::Result<(TcpStream, Option<At>)> {
+        let mut stream = call(&server.at, &says(Kind::Open, 0, &open))?;
+        let (head, body) = receive(&mut stream)?;
+        assert_eq!(head.kind, Kind::Opened);
+        Ok((stream, said::<Opened>(&body)?.newest))
+    };
+    let number = |save| At { term: 4, save };
+    let copy = |stream: &mut TcpStream, image: &mut Image, save: u64, dice: &mut Dice| {
+        image.pieces(|piece| send(stream, &piece)).unwrap();
+        let frame = image.save(number(save), number(save - 1), 0, 3, 3, dice);
+        send(stream, &frame).unwrap();
+        send(stream, &frame_of_whole(number(save))).unwrap();
+        assert_eq!(receive(stream).unwrap().0.kind, Kind::Have);
+    };
+    let promises = |term| {
+        let promise = Ask::Promise {
+            machine: "m".into(),
+            token: "one".into(),
+            term,
+            to: "c".into(),
+            begin: false,
+            silent: false,
+        };
+        let (kind, body) = ask(&server.at, &promise);
+        (kind, said::<Answer>(&body).ok())
+    };
+    let (mut stream, _) = opens().unwrap();
+    copy(&mut stream, &mut image, 1, &mut dice);
+
+    // A save larger than a half has a file of its own, which cannot be made.
+    let in_the_way = server.dir.join("data/m/journal-large");
+    std::fs::create_dir(&in_the_way).unwrap();
+    let large = image.save(number(2), number(1), 0, 3000, 64, &mut dice);
+    send(&mut stream, &large).unwrap();
+    assert!(receive(&mut stream).is_err());
+    assert!(opens().is_err(), "it is left alone for a while");
+    assert!(matches!(promises(5), (_, Some(Answer::No { .. }))));
+    std::fs::remove_dir(&in_the_way).unwrap();
+
+    let start = Instant::now();
+    let (mut stream, newest) = loop {
+        match opens() {
+            Ok(opened) => break opened,
+            Err(_) => assert!(start.elapsed() < ms(15_000), "it never comes back"),
+        }
+        sleep(ms(50));
+    };
+    assert_eq!(newest, None);
+    let (_, answer) = promises(5);
+    let Some(Answer::No { why }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert!(why.contains("lost"), "{why}");
+    copy(&mut stream, &mut image, 3, &mut dice);
+    drop(stream);
+    assert_eq!(promises(4).0, Kind::Refused, "what it promised holds");
+    server.kill();
+    server.start();
+    server.wait();
+    assert_eq!(server.client().state().unwrap()[0].newest, Some(number(3)));
+}

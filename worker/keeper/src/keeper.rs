@@ -385,6 +385,7 @@ impl Keeper {
         }
         // What was kept under the token here is not over. No word of refusal: which of two tokens is the newer one is not known here, and who is refused ends.
         ensure!(about.token == open.token, "{}: another token", open.machine);
+        let machine = self.again(machine)?;
         let (number, opened) = match machine.open(open, &stream) {
             Ok(opened) => opened,
             Err(NotOpened::Refused(refused)) => {
@@ -398,7 +399,13 @@ impl Keeper {
                 stream.write_all(&says(Kind::Refused, 0, &refused))?;
                 return Ok(());
             }
-            Err(NotOpened::Later(error)) => return Err(error),
+            Err(NotOpened::Later(error)) => {
+                let why = format!("{error:#}");
+                if machine.is_news(&why) {
+                    crate::say!("{}: its monitor is not heard: {why}", open.machine);
+                }
+                return Ok(());
+            }
         };
         crate::say!(
             "{}: hears term {} on {}, newest save here {:?}",
@@ -421,6 +428,31 @@ impl Keeper {
             );
         }
         Ok(())
+    }
+
+    /// The machine, or if it was given up since its files failed, what can be read back of it: its promise. It says that the
+    /// rest is lost until its monitor sent a full copy, into new files.
+    fn again(&self, machine: Arc<Machine>) -> Result<Arc<Machine>> {
+        if !machine.is_given_up() {
+            return Ok(machine);
+        }
+        let _one = lock(&self.ending);
+        let name = &machine.name;
+        let there = self.machine(name).context("it is gone")?;
+        if !Arc::ptr_eq(&there, &machine) || !machine.may_be_read_again() {
+            return Ok(there);
+        }
+        let place = Arc::new(Dir::new(self.dir(name)?)?);
+        let store = match Store::read_lost(place.clone()) {
+            Ok(store) => store,
+            Err(error) => {
+                crate::say!("{name}: its files still fail: {error:#}");
+                return Ok(there);
+            }
+        };
+        let machine = Machine::new(name, place, store, self.options.half);
+        lock(&self.machines).insert(name.clone(), machine.clone());
+        Ok(machine)
     }
 
     fn take_in(

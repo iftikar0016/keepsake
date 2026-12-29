@@ -431,6 +431,15 @@ impl Store {
         Ok(Some(store))
     }
 
+    /// Reads a machine back whose files failed. What is in them does not count until there is a whole copy: that is written down
+    /// first, so a disk that takes nothing is found out here.
+    pub fn read_lost(place: Arc<dyn Place>) -> anyhow::Result<Self> {
+        let known = Known::read(Slots::open(&place, "about")?)?;
+        let known = known.ok_or_else(|| anyhow::anyhow!("nothing is known of it"))?;
+        known.change(|about| about.lost = true)?;
+        Self::read(place)?.ok_or_else(|| anyhow::anyhow!("it cannot be read back"))
+    }
+
     fn read_back(&mut self, about: &About, laid: At) -> anyhow::Result<()> {
         let mut files = Files::open(&*self.back.place, about.turn, about.shape.clone())?;
         let mut state = None;
