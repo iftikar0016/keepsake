@@ -762,6 +762,62 @@ async fn a_machine_whose_guest_starts_again_is_kept_all_the_while() {
     assert!(stopped.unwrap().into_inner().kept.is_none());
 }
 
+/// Whoever stands by has what it was given, and not what has its name by the time the first save comes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn who_stands_by_takes_nothing_that_came_in_the_place_of_what_it_was_given() {
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+
+    // Its memory is opened before it answers: one that is not there is refused at once.
+    let mut other = trial.spare().await;
+    let mut fittings = trial.fittings(monitor.tap, None);
+    fittings.memory = Some("mem_of_nobody".into());
+    let refused = other
+        .client
+        .standby(StandbyRequest {
+            machine: Some(trial.machine()),
+            fittings: Some(fittings),
+            keeper: trial.socket(1).display().to_string(),
+        })
+        .await
+        .expect_err("a memory that is not there");
+    assert!(refused.message().contains("memory"), "{refused}");
+    drop(other);
+
+    // No save has come yet. The tap of its name is another machine's now.
+    let mut standby = trial.spare().await;
+    if standby.tap == monitor.tap {
+        standby = trial.spare().await;
+    }
+    let asked = StandbyRequest {
+        machine: Some(trial.machine()),
+        fittings: Some(trial.fittings(standby.tap, None)),
+        keeper: trial.socket(1).display().to_string(),
+    };
+    standby.client.standby(asked).await.unwrap();
+    let tap = standby.tap;
+    assert!(ip(&format!("link del {tap}")));
+    assert!(ip(&format!(
+        "tuntap add dev {tap} mode tap multi_queue vnet_hdr"
+    )));
+    assert!(ip(&format!("link set {tap} up")));
+    trial.protect(&mut monitor, 0).await;
+    let began = Instant::now();
+    let ended = loop {
+        if let Some(ended) = standby.program.0.try_wait().unwrap() {
+            break ended;
+        }
+        assert!(began.elapsed() < WITHIN, "it goes on\n{}", trial.logs());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(ended.code(), Some(1), "{}", trial.logs());
+    let log = trial.logs();
+    assert!(log.contains("is not the one that was given"), "{log}");
+    trial.goes_on("a standby ended").await;
+}
+
 /// Stopped before any keeper has it whole: its volume has everything, as without protection.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "as the others"]

@@ -144,6 +144,46 @@ fn up(name: &str) -> io::Result<bool> {
     Ok(i32::from(flags) & libc::IFF_UP != 0)
 }
 
+/// A tap has the name of one that a vmm was given, and is another.
+#[derive(Debug, thiserror::Error)]
+#[error("the tap {0} is not the one that was given any more")]
+pub struct Another(String);
+
+/// Taps as they were when a vmm was given them: a queue is attached by a tap's name, which may be another one's by then.
+#[derive(Debug, Clone, Default)]
+pub struct Given(Vec<(String, u32)>);
+
+impl Given {
+    pub fn now<'a>(names: impl Iterator<Item = &'a str>) -> io::Result<Self> {
+        names
+            .map(|name| Ok((name.to_owned(), number(name)?)))
+            .collect::<io::Result<_>>()
+            .map(Self)
+    }
+
+    /// To be asked before queues are attached, so as to disturb no other tap, and after it: the host gives no number twice.
+    pub fn still(&self) -> Result<(), Another> {
+        match self
+            .0
+            .iter()
+            .find(|(name, was)| number(name).ok() != Some(*was))
+        {
+            Some((name, _)) => Err(Another(name.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The number the host has given the device `name`.
+fn number(name: &str) -> io::Result<u32> {
+    let name = std::ffi::CString::new(name).map_err(io::Error::other)?;
+    // SAFETY: a C string that outlives the call.
+    match unsafe { libc::if_nametoindex(name.as_ptr()) } {
+        0 => Err(io::Error::last_os_error()),
+        number => Ok(number),
+    }
+}
+
 impl Queues {
     /// Reads and drops every frame that waits unread in the queues, and says
     /// how many there were: what the machine was sent and never received.
