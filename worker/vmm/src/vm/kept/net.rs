@@ -118,7 +118,7 @@ impl Kept for Shared {
 
     fn again(&self, packets: Vec<Vec<u8>>) {
         self.outbox.first(packets);
-        self.write();
+        self.bell.ring();
     }
 }
 
