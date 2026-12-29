@@ -187,33 +187,88 @@ pub enum Order {
     Copy(TcpStream, Sender<io::Result<()>>),
 }
 
+/// What makes a save the one that the files are as of. More saves may be laid while it runs: they are in the journal, and are
+/// laid again if it comes to that.
+pub struct Settling {
+    place: Arc<dyn Place>,
+    known: Arc<Known>,
+    states: Arc<Mutex<Slots>>,
+    free: Arc<Free>,
+    files: Vec<Arc<dyn File>>,
+    at: At,
+    turn: u64,
+    shape: Shape,
+    /// The state and the last packets.
+    state: Vec<u8>,
+    then: Then,
+}
+
+enum Then {
+    Free(usize),
+    Whole(Sender<()>),
+    Nothing,
+}
+
+impl Settling {
+    /// The files first, then the state, then the word that both are as of this save. One after the other, in the order in
+    /// which they were made.
+    pub fn run(self) -> io::Result<()> {
+        if self.known.now().laid != Some(self.at) {
+            self.files.iter().try_for_each(|file| file.sync())?;
+            let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+            states.write(&self.state)?;
+            self.known.change(|about| {
+                about.laid = Some(self.at);
+                about.turn = self.turn;
+                about.shape = self.shape;
+            })?;
+            states.turn();
+        }
+        match self.then {
+            Then::Free(part) => self.free.free(part),
+            Then::Whole(done) => {
+                tidy(&*self.place, &self.known)?;
+                let _ = done.send(());
+            }
+            Then::Nothing => {}
+        }
+        Ok(())
+    }
+}
+
+/// Removes the files of copies that no longer count, or never did.
+fn tidy(place: &dyn Place, known: &Known) -> io::Result<()> {
+    let turn = known.now().turn;
+    for name in place.names()? {
+        if Files::of_another(&name, turn) {
+            place.remove(&name)?;
+        }
+    }
+    Ok(())
+}
+
 pub struct Back {
     place: Arc<dyn Place>,
     known: Arc<Known>,
-    states: Slots,
+    states: Arc<Mutex<Slots>>,
     pub files: Option<Files>,
     pub free: Arc<Free>,
 }
 
 impl Back {
-    /// Does one thing. After an error the machine is not to be touched again before it was read back from the disk.
-    pub fn follow(&mut self, order: Order) -> anyhow::Result<()> {
+    /// Does one thing, and says what is to be run for it, after all that was said before. After an error the machine is not
+    /// to be touched again before it was read back from the disk.
+    pub fn follow(&mut self, order: Order) -> anyhow::Result<Option<Settling>> {
         match order {
             Order::Lay(frame) => {
                 let files = self.files.as_mut();
                 let files = files.ok_or_else(|| anyhow::anyhow!("a save came before a copy"))?;
                 files.lay(frame.at, &frame.save()?)?;
             }
-            Order::Settle(part) => {
-                self.settle()?;
-                self.free.free(part);
-            }
+            Order::Settle(part) => return Ok(self.settling(Then::Free(part))),
             Order::Whole(files, done) => {
-                let old = self.files.replace(*files);
-                self.settle()?;
-                drop(old);
-                self.tidy()?;
-                let _ = done.send(());
+                self.files = Some(*files);
+                return Ok(self.settling(Then::Whole(done)));
             }
             Order::HandOut(name, done) => {
                 let _ = done.send(match &self.files {
@@ -228,37 +283,23 @@ impl Back {
                 });
             }
         }
-        Ok(())
+        Ok(None)
     }
 
-    /// The files first, then the state, then the word that both are as of this save.
-    fn settle(&mut self) -> io::Result<()> {
-        let Some(files) = &self.files else {
-            return Ok(());
-        };
-        if self.known.now().laid == Some(files.at) {
-            return Ok(());
-        }
-        files.sync()?;
-        self.states.write(&files.as_save())?;
-        self.known.change(|about| {
-            about.laid = Some(files.at);
-            about.turn = files.turn;
-            about.shape = files.shape.clone();
-        })?;
-        self.states.turn();
-        Ok(())
-    }
-
-    /// Removes the files of copies that no longer count, or never did.
-    fn tidy(&self) -> io::Result<()> {
-        let turn = self.known.now().turn;
-        for name in self.place.names()? {
-            if Files::of_another(&name, turn) {
-                self.place.remove(&name)?;
-            }
-        }
-        Ok(())
+    fn settling(&self, then: Then) -> Option<Settling> {
+        let files = self.files.as_ref()?;
+        Some(Settling {
+            place: self.place.clone(),
+            known: self.known.clone(),
+            states: self.states.clone(),
+            free: self.free.clone(),
+            files: files.all_files(),
+            at: files.at,
+            turn: files.turn,
+            shape: files.shape.clone(),
+            state: files.as_save(),
+            then,
+        })
     }
 }
 
@@ -285,13 +326,13 @@ impl Store {
     fn empty(place: Arc<dyn Place>, known: Known) -> io::Result<Self> {
         let known = Arc::new(known);
         let back = Back {
-            states: Slots::open(&place, "state")?,
+            states: Arc::new(Mutex::new(Slots::open(&place, "state")?)),
             place,
             known: known.clone(),
             files: None,
             free: Arc::new(Free::default()),
         };
-        back.tidy()?;
+        tidy(&*back.place, &back.known)?;
         Ok(Self {
             known,
             back,
@@ -321,8 +362,13 @@ impl Store {
     fn read_back(&mut self, about: &About, laid: At) -> anyhow::Result<()> {
         let mut files = Files::open(&*self.back.place, about.turn, about.shape.clone())?;
         let mut state = None;
+        let mut states = self
+            .back
+            .states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for slot in 0..2 {
-            if let Some((head, body)) = self.back.states.read(slot)?
+            if let Some((head, body)) = states.read(slot)?
                 && head.kind == Kind::Save
                 && let Ok(save) = Save::read(&body)
                 && (save.head.term, head.number) == (laid.term, laid.save)
@@ -337,7 +383,8 @@ impl Store {
                 laid.save
             )
         })?;
-        self.back.states.next = 1 - slot;
+        states.next = 1 - slot;
+        drop(states);
         let journal = Journal::open(
             self.back.place.clone(),
             &about.token,
@@ -351,7 +398,9 @@ impl Store {
             self.back.follow(Order::Lay(frame.clone()))?;
             self.recent.push(frame);
         }
-        self.back.settle()?;
+        if let Some(settling) = self.back.settling(Then::Nothing) {
+            settling.run()?;
+        }
         self.newest = self.back.files.as_ref().map(|files| files.at);
         self.journal = Some(journal);
         Ok(())

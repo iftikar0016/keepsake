@@ -65,7 +65,69 @@ fn within(first: u64, count: u64, size: u64) -> bool {
     first.checked_add(count).is_some_and(|end| end <= size)
 }
 
+/// Which pages of a file were written since they were last brought to the disk: one bit each.
+#[derive(Default)]
+struct Dirty(Vec<u64>);
+
+/// The pages of 64 times 4 words: 1 MiB, written to the disk in one go.
+const REGION: usize = 4;
+
+impl Dirty {
+    fn mark(&mut self, at: u64, length: u64) {
+        let (first, last) = (at / PAGE as u64, (at + length).div_ceil(PAGE as u64));
+        if self.0.len() * 64 < last as usize {
+            self.0.resize((last as usize).div_ceil(64), 0);
+        }
+        for page in first..last {
+            self.0[(page / 64) as usize] |= 1 << (page % 64);
+        }
+    }
+
+    /// The regions with such pages, each with the number of runs that they make. None of them is dirty afterwards.
+    fn take(&mut self, file: &Arc<dyn File>) -> Vec<Region> {
+        let mut regions = Vec::new();
+        for (number, words) in self.0.chunks_mut(REGION).enumerate() {
+            let runs = words
+                .iter()
+                .map(|word| (word & !(word << 1)).count_ones())
+                .sum();
+            if runs != 0 {
+                regions.push(Region {
+                    file: file.clone(),
+                    at: (number * PART) as u64,
+                    runs,
+                });
+                words.fill(0);
+            }
+        }
+        regions
+    }
+}
+
+/// A part of a file that is to be brought to the disk.
+pub struct Region {
+    file: Arc<dyn File>,
+    at: u64,
+    runs: u32,
+}
+
+/// From so many runs on, a disk writes the whole region sooner than each of them.
+const SCATTERED: u32 = 48;
+
+impl Region {
+    /// Brings it to the disk. Nothing else writes to the file meanwhile.
+    pub fn write_out(&self) -> io::Result<()> {
+        if self.runs >= SCATTERED {
+            let mut all = vec![0; PART.min((self.file.size()? - self.at) as usize)];
+            self.file.read_at(self.at, &mut all)?;
+            self.file.write_at(self.at, &all)?;
+        }
+        self.file.ahead(self.at, PART as u64)
+    }
+}
+
 struct Sectors {
+    dirty: Dirty,
     data: Arc<dyn File>,
     map: Arc<dyn File>,
     /// What `map` holds: one bit for each sector that `data` has.
@@ -79,7 +141,10 @@ impl Sectors {
         }
         let at = sector * SECTOR as u64;
         match data {
-            Some(data) => self.data.write_at(at, data)?,
+            Some(data) => {
+                self.dirty.mark(at, data.len() as u64);
+                self.data.write_at(at, data)?;
+            }
             None => clear(&*self.data, at, count * SECTOR as u64)?,
         }
         let (first, last) = (
@@ -156,6 +221,7 @@ pub struct Files {
     /// The save that these files are as of.
     pub at: At,
     memory: Arc<dyn File>,
+    dirty: Dirty,
     disks: Vec<Sectors>,
     state: Vec<u8>,
     confirmed: u64,
@@ -214,6 +280,7 @@ impl Files {
         for (number, disk) in shape.disks.iter().enumerate() {
             let words = disk.sectors.div_ceil(64);
             disks.push(Sectors {
+                dirty: Dirty::default(),
                 data: file(&disk_name(number, turn), disk.sectors * SECTOR as u64)?,
                 map: file(&map_name(number, turn), words * 8)?,
                 bits: vec![0; words as usize],
@@ -224,6 +291,7 @@ impl Files {
             turn,
             shape,
             at: At::default(),
+            dirty: Dirty::default(),
             disks,
             state: Vec::new(),
             confirmed: 0,
@@ -278,14 +346,15 @@ impl Files {
             self.memory.wipe()?;
         }
         for (page, data) in save.pages() {
+            self.dirty.mark(page.page * PAGE as u64, PAGE as u64);
             let mut left = page.chunks;
             let mut data = data;
             while left != 0 {
                 let first = left.trailing_zeros() as usize;
                 let count = (left >> first).trailing_ones() as usize;
                 let (run, rest) = data.split_at(count * CHUNK);
-                self.memory
-                    .write_at(page.page * PAGE as u64 + (first * CHUNK) as u64, run)?;
+                let at = page.page * PAGE as u64 + (first * CHUNK) as u64;
+                self.memory.write_at(at, run)?;
                 data = rest;
                 left &= !((u64::MAX >> (64 - count)) << first);
             }
@@ -342,13 +411,27 @@ impl Files {
         )
     }
 
-    pub fn sync(&self) -> io::Result<()> {
-        self.memory.sync()?;
-        for disk in &self.disks {
-            disk.data.sync()?;
-            disk.map.sync()?;
+    /// What was laid since this was last asked, in the order of its places.
+    pub fn regions(&mut self) -> Vec<Region> {
+        let mut regions = self.dirty.take(&self.memory);
+        for disk in &mut self.disks {
+            regions.extend(disk.dirty.take(&disk.data));
         }
-        Ok(())
+        regions
+    }
+
+    /// All files, each to be flushed.
+    pub fn all_files(&self) -> Vec<Arc<dyn File>> {
+        let mut files = vec![self.memory.clone()];
+        for disk in &self.disks {
+            files.push(disk.data.clone());
+            files.push(disk.map.clone());
+        }
+        files
+    }
+
+    pub fn sync(&self) -> io::Result<()> {
+        self.all_files().iter().try_for_each(|file| file.sync())
     }
 
     /// The files of a claim: see PLAN.md, section 3.

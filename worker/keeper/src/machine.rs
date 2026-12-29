@@ -6,20 +6,25 @@ use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::disk::{Blocks, Place};
 use crate::rules::{self, Opens};
-use crate::store::{Files, Frame, Free, Journal, Known, Order, Shape, Store, word};
+use crate::store::{Files, Frame, Free, Journal, Known, Order, Settling, Shape, Store, word};
 use crate::wire::{At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, says};
 
 /// The last saves stay in memory up to this size, for a keeper that is a few behind.
 const RECENT: usize = 32 << 20;
 /// How much of a full copy is written before it is flushed: so the last flush, for which saves wait, is short.
 const COPIED: u64 = 64 << 20;
+/// What one half of the journal holds is brought to the disk while the other fills, spread out until that one is so full (of a
+/// thousand): the disk has room for the next save at any time, and there is some time left when it is slower than thought.
+const SPREAD: u64 = 650;
+/// And at least one region in so long, also when hardly any saves come.
+const SLOWEST: Duration = Duration::from_millis(20);
 
 pub(crate) fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
@@ -52,6 +57,47 @@ impl Default for Times {
     }
 }
 
+/// What the thread that lays saves has to know of what else goes on.
+#[derive(Default)]
+struct Pace {
+    /// How full the half is that is written now, of a thousand.
+    filled: AtomicU64,
+    /// Until this time somebody waits for all saves to be laid.
+    hurry: AtomicU64,
+}
+
+impl Pace {
+    fn hurry(&self, within: Duration) {
+        let until = now() + within.as_millis() as u64;
+        self.hurry.fetch_max(until, Ordering::AcqRel);
+    }
+
+    fn is_hurried(&self) -> bool {
+        now() < self.hurry.load(Ordering::Acquire)
+    }
+
+    /// Brings what was laid to the disk little by little. Nothing is laid meanwhile, so that what is flushed at the end is not
+    /// more than this. If somebody waits, all of it is left to that flush.
+    fn write_out(&self, files: &mut Files) -> std::io::Result<()> {
+        let regions = files.regions();
+        for (done, region) in regions.iter().enumerate() {
+            let start = Instant::now();
+            while done as u64 * 1000 / regions.len() as u64
+                >= self.filled.load(Ordering::Acquire) * 1000 / SPREAD
+                && start.elapsed() < SLOWEST
+                && !self.is_hurried()
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if self.is_hurried() {
+                break;
+            }
+            region.write_out()?;
+        }
+        Ok(())
+    }
+}
+
 /// Milliseconds since the program started.
 pub(crate) fn now() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -65,6 +111,15 @@ enum Since {
     Promised(u64),
     Closed(u64),
     Hearing,
+}
+
+/// The files of a machine cannot be written.
+fn give_up(machine: &Weak<Machine>, free: &Free, error: &anyhow::Error) {
+    // First of all nobody waits for these threads any more: who does may hold the machine.
+    free.stop();
+    if let Some(machine) = machine.upgrade() {
+        machine.fail(&format!("its files cannot be written: {error:#}"));
+    }
 }
 
 struct Connection {
@@ -141,6 +196,7 @@ pub struct Machine {
     pub claiming: AtomicBool,
     /// No claim for silence before this time: the last one failed.
     pub not_before: AtomicU64,
+    pace: Arc<Pace>,
     copies: AtomicU64,
     making: Mutex<()>,
     half: u64,
@@ -187,23 +243,44 @@ impl Machine {
             claim: Mutex::new(()),
             claiming: AtomicBool::new(false),
             not_before: AtomicU64::new(0),
+            pace: Arc::default(),
             copies: AtomicU64::new(0),
             making: Mutex::new(()),
             half,
         });
+        // One thread lays, one flushes: laying need not wait for the disk when somebody waits for it.
+        let (settle, settling) = channel::<Settling>();
         let of = Arc::downgrade(&machine);
-        let back = std::thread::spawn(move || {
-            for order in work {
-                if let Err(error) = back.follow(order) {
-                    // First of all nobody waits for this thread any more: who holds the machine may do so.
-                    back.free.stop();
-                    drop(back);
-                    if let Some(machine) = of.upgrade() {
-                        machine.fail(&format!("its files cannot be written: {error:#}"));
-                    }
+        let free = back.free.clone();
+        let settler = std::thread::spawn(move || {
+            for settling in settling {
+                if let Err(error) = settling.run() {
+                    give_up(&of, &free, &error.into());
                     return;
                 }
             }
+        });
+        let of = Arc::downgrade(&machine);
+        let pace = machine.pace.clone();
+        let back = std::thread::spawn(move || {
+            let free = back.free.clone();
+            let mut follow = move |order| -> Result<()> {
+                if let (Order::Settle(_), Some(files)) = (&order, &mut back.files) {
+                    pace.write_out(files)?;
+                }
+                if let Some(settling) = back.follow(order)? {
+                    settle.send(settling).ok().context("the disk failed")?;
+                }
+                Ok(())
+            };
+            for order in work {
+                if let Err(error) = follow(order) {
+                    give_up(&of, &free, &error);
+                    break;
+                }
+            }
+            drop(follow);
+            let _ = settler.join();
         });
         *lock(&machine.back) = Some(back);
         machine
@@ -396,6 +473,8 @@ impl Machine {
         }
         held.claimed = None;
         held.since = Since::Promised(now());
+        // Somebody goes on from what is here, soon.
+        self.pace.hurry(Duration::from_secs(1));
         Ok(held.newest)
     }
 
@@ -442,7 +521,10 @@ impl Machine {
                 continue;
             }
             let start = Instant::now();
-            let written = match journal.write(&mut frame) {
+            let written = journal.write(&mut frame);
+            let (filled, lags) = journal.filled();
+            self.pace.filled.store(filled, Ordering::Release);
+            let written = match written {
                 Ok(written) => written,
                 Err(error) => {
                     self.fail_held(
@@ -468,6 +550,12 @@ impl Machine {
             }
             for order in written.orders(&frame) {
                 self.order(order)?;
+            }
+            drop(held);
+            if lags && filled > 800 {
+                // The disk does not keep up. The monitor hears later of this save and takes fewer of them, each with more
+                // changes to the same pages: better than none at all for as long as the other half takes.
+                std::thread::sleep(Duration::from_millis((filled - 800) / 5));
             }
             return Ok(());
         }
@@ -498,6 +586,7 @@ impl Machine {
             "a copy of save {at:?} would lead back from {newest:?}"
         );
         let (done, wait) = channel();
+        self.pace.hurry(Duration::from_secs(5));
         self.order(Order::Whole(Box::new(files), done))?;
         wait.recv()
             .context("the files of this machine are given up")?;
@@ -529,6 +618,7 @@ impl Machine {
 
     pub fn copy_to(&self, to: &TcpStream) -> Result<()> {
         let (done, wait) = channel();
+        self.pace.hurry(Duration::from_secs(5));
         self.order(Order::Copy(to.try_clone()?, done))?;
         Ok(wait.recv().context("the files are given up")??)
     }
@@ -536,6 +626,7 @@ impl Machine {
     /// Makes the directory of a claim, as of the newest save.
     pub fn hand_out(&self, term: u64) -> Result<PathBuf> {
         let (done, wait) = channel();
+        self.pace.hurry(Duration::from_secs(5));
         self.order(Order::HandOut(term.to_string(), done))?;
         wait.recv()
             .context("the files are given up")?
@@ -607,6 +698,7 @@ impl Machine {
     pub fn stop(&self) {
         self.fail("it is protected no more");
         self.place.close();
+        self.pace.hurry(Duration::from_hours(1));
         lock(&self.orders).take();
         let back = lock(&self.back).take();
         if let Some(back) = back {

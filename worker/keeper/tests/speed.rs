@@ -1,0 +1,117 @@
+//! How long a save takes from its last byte to its `Have`, on a real disk: `cargo test --test speed -- --ignored --nocapture`
+
+mod common;
+
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use common::{Dice, Image, Server, receive, send};
+use virtax_keeper::wire::*;
+
+fn ticks(pid: u32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    after[11].parse::<u64>().unwrap() + after[12].parse::<u64>().unwrap()
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn a_save_of_300_kb() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut server = Server::new(root.path(), "a", 17510, &["--started-ms", "600000"]);
+    server.start();
+    server.wait();
+    let pages = (1 << 30) / PAGE;
+    let mut image = Image::new(pages, 1 << 16);
+    let mut dice = Dice(7);
+    let keepers = vec![Keeper {
+        name: "a".into(),
+        at: server.at.clone(),
+    }];
+    let mut stream = TcpStream::connect(&server.at).unwrap();
+    stream.set_nodelay(true).unwrap();
+    let open = Open {
+        machine: "m".into(),
+        token: "t".into(),
+        term: 1,
+        on: "a".into(),
+        keepers,
+        memory: image.memory_runs(),
+        disks: image.disks(),
+    };
+    send(&mut stream, &says(Kind::Open, 0, &open)).unwrap();
+    assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
+    for chunk in image.memory.chunks_mut(8) {
+        chunk.copy_from_slice(&dice.roll().to_le_bytes());
+    }
+    let start = Instant::now();
+    image.pieces(|frame| send(&mut stream, &frame)).unwrap();
+    let mut at = At { term: 1, save: 1 };
+    send(
+        &mut stream,
+        &image.save(at, At::default(), 0, 600, 8, &mut dice),
+    )
+    .unwrap();
+    send(&mut stream, &frame(Kind::Whole, 1, &[])).unwrap();
+    assert_eq!(receive(&mut stream).unwrap().0.number, 1);
+    println!(
+        "a full copy of 1 GiB: {:.1} s",
+        start.elapsed().as_secs_f64()
+    );
+
+    let pid = server.child.as_ref().unwrap().id();
+    for (name, every, of) in [
+        ("100 a second, in 128 MB of its memory", 10_000, 32 << 10),
+        ("100 a second, anywhere in its memory", 10_000, pages),
+        ("as fast as it goes, in 128 MB", 0, 32 << 10),
+    ] {
+        let before = ticks(pid);
+        let start = Instant::now();
+        let mut took = Vec::new();
+        let mut size = 0;
+        while start.elapsed() < Duration::from_secs(15) {
+            let next = start + Duration::from_micros(every * took.len() as u64);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            let after = at;
+            at.save += 1;
+            let bytes = image.save_in(of, at, after, after.save, 600, 8, &mut dice);
+            size += bytes.len();
+            send(&mut stream, &bytes).unwrap();
+            let sent = Instant::now();
+            let (head, _) = receive(&mut stream).unwrap();
+            assert_eq!((head.kind, head.number), (Kind::Have, at.save));
+            took.push(sent.elapsed().as_micros());
+        }
+        let count = took.len();
+        let ran = ticks(pid) - before;
+        let first: Vec<u128> = took.clone();
+        took.sort_unstable();
+        println!(
+            "{name}: {count} saves of {} KB: half within {} us, 99 in 100 within {} us, the longest {} us; {} us of processor each",
+            size / count / 1000,
+            took[count / 2],
+            took[count * 99 / 100],
+            took[count - 1],
+            ran as usize * 10_000 / count,
+        );
+        let slow: Vec<_> = first
+            .iter()
+            .enumerate()
+            .filter(|(_, took)| **took > 20_000)
+            .take(8)
+            .collect();
+        println!("  over 20 ms: {slow:?}");
+    }
+    println!("{:?}", server.client().state().unwrap());
+    server.kill();
+    let start = Instant::now();
+    server.start();
+    server.wait();
+    println!("read back in {} ms", start.elapsed().as_millis());
+    assert_eq!(server.client().state().unwrap()[0].newest, Some(at));
+}

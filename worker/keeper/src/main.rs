@@ -13,7 +13,7 @@ virtax-keeper serve [OPTIONS]        keeps the saves of protected machines
   --listen ADDRESS     where monitors and other keepers reach it (0.0.0.0:7410)
   --data DIRECTORY     (/var/lib/virtax/keeper)
   --socket PATH        for this server's worker (/run/virtax/keeper.sock)
-  --half-mb N          size of each half of a machine's journal (64)
+  --half-mb N          size of each half of a machine's journal (128)
   --silence-ms N       a server is taken for dead after hearing nothing for so long (250)
   --line-ms N          and so much later by the second keeper in line (150)
   --closed-ms N        after its connection was closed without a last word (1000)
@@ -31,7 +31,7 @@ fn main() -> Result<()> {
         data: "/var/lib/virtax/keeper".into(),
         socket: SOCKET.into(),
         times: Times::default(),
-        half: 64 << 20,
+        half: 128 << 20,
     };
     let mut plain = Vec::new();
     while let Some(option) = given.next() {

@@ -19,6 +19,9 @@ pub trait File: Send + Sync {
     fn write_through(&self, at: u64, data: &[u8]) -> io::Result<()>;
     /// The whole file reads as zeros, at the size it had. On the disk as with `write_at`.
     fn wipe(&self) -> io::Result<()>;
+    /// Brings what was written to these bytes under way to the disk, and waits until it is there. That alone promises nothing:
+    /// it leaves less for the next `sync` to do at once.
+    fn ahead(&self, at: u64, length: u64) -> io::Result<()>;
     fn sync(&self) -> io::Result<()>;
     fn size(&self) -> io::Result<u64>;
 }
@@ -245,6 +248,25 @@ impl File for Real {
                 libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
                 0,
                 size.cast_signed(),
+            )
+        };
+        if done == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn ahead(&self, at: u64, length: u64) -> io::Result<()> {
+        // SAFETY: a plain system call on a file of ours, with no memory given to it.
+        let done = unsafe {
+            libc::sync_file_range(
+                self.file.as_raw_fd(),
+                at.cast_signed(),
+                length.cast_signed(),
+                libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                    | libc::SYNC_FILE_RANGE_WRITE
+                    | libc::SYNC_FILE_RANGE_WAIT_AFTER,
             )
         };
         if done == 0 {

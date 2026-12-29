@@ -852,7 +852,7 @@ impl Keeper {
                 Some(at)
             }
         };
-        if machine.newest() < base {
+        if machine.newest() != base {
             return Err(NotClaimed::No(anyhow!("what was fetched is not {base:?}")));
         }
         if base.is_none() && !begin {

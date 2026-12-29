@@ -216,6 +216,9 @@ impl File for SimFile {
             Ok(())
         })
     }
+    fn ahead(&self, _: u64, _: u64) -> io::Result<()> {
+        self.0.with(Inside::step)
+    }
     fn sync(&self) -> io::Result<()> {
         self.0.with(|inside| {
             inside.step()?;
@@ -375,6 +378,7 @@ struct Trial {
     disk: Sim,
     store: Store,
     orders: VecDeque<Order>,
+    settling: VecDeque<Settling>,
     subject: Subject,
     term: u64,
     /// The newest save it answered for, and the highest promise it gave.
@@ -385,9 +389,19 @@ struct Trial {
 }
 
 impl Trial {
+    /// One step of what goes on in the background: laying, and settling at the same time.
     fn back(&mut self) -> anyhow::Result<()> {
-        if let Some(order) = self.orders.pop_front() {
-            self.store.back.follow(order)?;
+        if self.orders.is_empty() || self.dice.one_in(3) {
+            if let Some(settling) = self.settling.pop_front() {
+                settling.run()?;
+            }
+        } else if let Some(order) = self.orders.pop_front() {
+            if let (Order::Settle(_), Some(files)) = (&order, &mut self.store.back.files) {
+                for region in files.regions() {
+                    region.write_out()?;
+                }
+            }
+            self.settling.extend(self.store.back.follow(order)?);
         }
         Ok(())
     }
@@ -395,7 +409,10 @@ impl Trial {
     fn put(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         let mut frame = Frame::of(bytes)?;
         while self.store.journal.as_ref().unwrap().needs(&frame).is_some() {
-            anyhow::ensure!(!self.orders.is_empty(), "nothing will free the journal");
+            anyhow::ensure!(
+                !self.orders.is_empty() || !self.settling.is_empty(),
+                "nothing will free the journal"
+            );
             self.back()?;
         }
         let journal = self.store.journal.as_mut().unwrap();
@@ -462,7 +479,7 @@ impl Trial {
         }
         let (done, _answer) = channel();
         self.orders.push_back(Order::Whole(Box::new(files), done));
-        while !self.orders.is_empty() {
+        while !self.orders.is_empty() || !self.settling.is_empty() {
             self.back()?;
         }
         self.store.newest = Some(self.subject.at);
@@ -519,6 +536,7 @@ impl Trial {
     /// Reads back what is left, and compares.
     fn check(&mut self) -> Result<(), String> {
         self.orders.clear();
+        self.settling.clear();
         self.disk.cut(&mut self.dice);
         // Sometimes the power goes again while the journal is read.
         while self.dice.one_in(3) {
@@ -588,6 +606,7 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
         store: Store::begin(Arc::new(disk.clone()), about).unwrap(),
         disk,
         orders: VecDeque::new(),
+        settling: VecDeque::new(),
         subject: Subject::new(),
         term: 1,
         had: None,

@@ -293,6 +293,15 @@ impl Journal {
         Frame::of(&bytes[..length]).ok()
     }
 
+    /// How full the half is that is written now, of a thousand, and whether the other one still waits to be free.
+    #[must_use]
+    pub fn filled(&self) -> (u64, bool) {
+        (
+            self.at * 1000 / self.size,
+            self.free.held().0[1 - self.half],
+        )
+    }
+
     /// How much of it holds saves that the files do not have for good yet.
     #[must_use]
     pub fn used(&self) -> u64 {
