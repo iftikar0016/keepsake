@@ -1395,6 +1395,8 @@ struct Shared<C, P: Processes> {
     /// The machines kept here that run elsewhere and whose disks are
     /// followed, and the open connections their workers last told.
     followed_kept: Mutex<BTreeSet<MachineId>>,
+    /// The conversation with the storage server on which they were.
+    followed_on: Mutex<u64>,
     kept_flows: Mutex<BTreeMap<MachineId, crate::proto::CarryRequest>>,
     /// Held while they are written down.
     noting_flows: Mutex<()>,
@@ -4036,6 +4038,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 node_key: None,
                 watched: Mutex::default(),
                 followed_kept: Mutex::default(),
+                followed_on: Mutex::default(),
                 kept_flows: Mutex::default(),
                 noting_flows: Mutex::default(),
                 standbys: Mutex::default(),

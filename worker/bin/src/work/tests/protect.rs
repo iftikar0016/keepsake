@@ -1618,3 +1618,22 @@ async fn disks_opened_for_a_machine_that_went_on_to_another_worker_are_given_up(
     assert!(shared.volumes_coming_over().is_empty());
     three.end().await;
 }
+
+/// Else the machine's disks are read from the pool when it goes on here, however long ago the storage server started again.
+#[tokio::test]
+async fn a_storage_server_that_started_again_follows_the_disks_of_kept_machines_again() {
+    let three = Three::standing_by().await;
+    let follows = |three: &Three| {
+        let orders = three.sides[1].disk_orders();
+        orders.iter().filter(|(what, _)| *what == "follow").count()
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = follows(&three);
+    restart_storage(&three.sides[1].here);
+    three
+        .until("they are followed again", |three| follows(three) > before)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(follows(&three), before + 1, "and once");
+    three.end().await;
+}

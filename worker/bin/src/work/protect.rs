@@ -666,7 +666,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .map(|(id, _)| id.clone())
             .collect();
         let before = std::mem::replace(&mut *lock(&self.followed_kept), now.clone());
-        for id in now.difference(&before) {
+        // A storage server that started again follows nothing: it is told anew, once it says what it holds.
+        let heard = &self.parts.link.heard;
+        let talks = heard.conversations();
+        let anew = !heard.read(crate::link::Heard::warms_wait)
+            && std::mem::replace(&mut *lock(&self.followed_on), talks) != talks;
+        for id in now.iter().filter(|id| anew || !before.contains(*id)) {
             if let Some(machine) = state.machines.get(id) {
                 self.follow_disks(id, &volumes_of(machine));
             }
