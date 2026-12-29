@@ -476,6 +476,29 @@ impl Try {
         monitor
     }
 
+    /// Waits until its monitor says that these keepers have all of the machine and are given every save, and no other.
+    async fn keep_up(&self, monitor: &mut Monitor, keepers: &[usize]) {
+        let (names, began) = (
+            keepers.iter().map(|at| &self.named[*at].name),
+            Instant::now(),
+        );
+        let names: Vec<_> = names.cloned().collect();
+        loop {
+            let answer = monitor.client.holding(HoldingRequest::default()).await;
+            let holding = answer.unwrap().into_inner().holding;
+            let Some(holding_answer::Holding::Busy(busy)) = holding else {
+                panic!("the monitor has no machine");
+            };
+            let now = busy.kept.expect("it is protected");
+            if now.follow == names {
+                return;
+            }
+            let logs = || format!("{now:?}, not {names:?}\n{}", self.logs());
+            assert!(began.elapsed() < WITHIN, "{}", logs());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Waits until it is ready to go on.
     async fn is_ready(&self, standby: &mut Monitor) -> Duration {
         let began = Instant::now();
@@ -745,19 +768,13 @@ async fn what_its_saves_say_is_what_a_full_copy_finds() {
         std::fs::remove_dir_all(home.join("data")).unwrap();
         trial.keepers[lost] = trial.start_keeper(lost);
         trial.keeper_is_up(lost);
-        let began = Instant::now();
-        loop {
-            let answer = monitor.client.holding(HoldingRequest::default()).await;
-            if let Some(holding_answer::Holding::Busy(busy)) = answer.unwrap().into_inner().holding
-                && busy.kept.is_some_and(|now| now.whole.len() == 3)
-            {
-                break;
-            }
-            assert!(began.elapsed() < WITHIN, "{}", trial.logs());
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        trial.keep_up(&mut monitor, &[0, 1, 2]).await;
         trial.goes_on("a keeper got a full copy").await;
         monitor.program.dies();
+        // The last save may have reached one keeper alone: the first claim that asks it brings the others up to it.
+        for keeper in 0..3 {
+            trial.keeper(keeper).claim(NAME, None, WITHIN).unwrap();
+        }
         let has = [0, 1, 2].map(|keeper| {
             let claimed = trial.keeper(keeper).claim(NAME, None, WITHIN).unwrap();
             let memory = std::fs::read(claimed.dir.join("memory")).unwrap();
@@ -780,6 +797,30 @@ async fn what_its_saves_say_is_what_a_full_copy_finds() {
         trial.goes_on("the comparison").await;
     }
     println!("virtax-try: six times all three keepers had the same, page by page");
+    drop(monitor.program);
+}
+
+/// A keeper that dies or comes back is no surprise to a machine, and its monitor says which of them keep up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn its_monitor_says_which_keepers_keep_up() {
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    trial.protect(&mut monitor, 0).await;
+    let connection = Connection::open();
+    trial.keep_up(&mut monitor, &[0, 1, 2]).await;
+    for gone in [2, 0, 1] {
+        let stay: Vec<usize> = (0..3).filter(|keeper| *keeper != gone).collect();
+        trial.keepers[gone] = Program(Command::new("true").spawn().unwrap());
+        trial.keep_up(&mut monitor, &stay).await;
+        trial.goes_on("a keeper died").await;
+        connection.goes_on("a keeper died").await;
+        trial.keepers[gone] = trial.start_keeper(gone);
+        trial.keep_up(&mut monitor, &[0, 1, 2]).await;
+        connection.goes_on("a keeper came back").await;
+    }
+    connection.close();
     drop(monitor.program);
 }
 
