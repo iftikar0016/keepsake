@@ -10,7 +10,7 @@
 # without a name until a flush brings them into the image, and are gone with the server.
 set -Eeuo pipefail; trap 'echo "strict-disk.sh stopped at line $LINENO" >&2' ERR
 how=$1 disks=/etc/strict-disks units=(virtax-worker virtax-storage virtax-control virtax-keeper)
-for need in nbdkit nbd-client rsync; do command -v $need > /dev/null || { sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nbdkit nbd-client rsync; } > /dev/null 2>&1; done
+for need in nbdkit nbd-client; do command -v $need > /dev/null || { sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nbdkit nbd-client; } > /dev/null 2>&1; done
 sudo systemctl stop "${units[@]}"; sudo pkill -x virtax-vmm || true; sleep 1
 sudo tee /usr/local/sbin/strict-disk > /dev/null <<'S'
 #!/bin/sh
@@ -27,10 +27,10 @@ S
 sudo chmod 755 /usr/local/sbin/strict-disk
 printf '[Unit]\nDescription=Disks that forget what was not flushed\nBefore=%s\nConditionPathExists=/etc/strict-disks\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/sbin/strict-disk up\n[Install]\nWantedBy=multi-user.target\nRequiredBy=%s\n' "${units[*]/%/.service}" "${units[*]/%/.service}" | sudo tee /etc/systemd/system/strict-disk.service > /dev/null
 back() { # back N AT: what is on the disk goes where the disk was
-  sudo rsync -aS "$2/" "$2.back/"; sudo strict-disk down "$1"; sudo rmdir "$2"; sudo mv "$2.back" "$2"; sudo rm "/strict/$1.img"; sudo sed -i "/^$1 /d" $disks; }
+  sudo cp -a "$2" "$2.back"; sudo rm -rf "$2.back/lost+found"; sudo strict-disk down "$1"; sudo rmdir "$2"; sudo mv "$2.back" "$2"; sudo rm "/strict/$1.img"; sudo sed -i "/^$1 /d" $disks; }
 put() { # put N AT CACHE: what is there goes on a disk of its own, flushed, and only then the disk begins to lie, if it is to
   sudo mkdir -p /strict; sudo truncate -s 30G "/strict/$1.img"; sudo mv "$2" "$2.own"; sudo mkdir "$2"
-  echo "$1 $2 writeback" | sudo tee -a $disks > /dev/null; sudo strict-disk up "$1"; sudo rsync -aS "$2.own/" "$2/"; sudo sync -f "$2"; sudo rm -r "$2.own"
+  echo "$1 $2 writeback" | sudo tee -a $disks > /dev/null; sudo strict-disk up "$1"; sudo cp -a "$2.own/." "$2/"; sudo sync -f "$2"; sudo rm -r "$2.own"
   [ "$3" = writeback ] || { sudo strict-disk down "$1"; sudo sed -i "s|^$1 .*|$1 $2 $3|" $disks; sudo strict-disk up "$1"; }; }
 at() { grep -q "^$1 " $disks 2> /dev/null; }
 ! at 1 || back 1 /var/lib/virtax/keeper
