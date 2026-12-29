@@ -25,7 +25,12 @@ fn ticks(pid: u32) -> u64 {
 #[ignore = "a measurement"]
 fn a_save_of_300_kb() {
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let mut server = Server::new(root.path(), "a", 17510, &["--started-ms", "600000"]);
+    let mut server = Server::new(
+        root.path(),
+        "a",
+        common::free_port(),
+        &["--started-ms", "600000"],
+    );
     server.start();
     server.wait();
     let pages = (1 << 30) / PAGE;

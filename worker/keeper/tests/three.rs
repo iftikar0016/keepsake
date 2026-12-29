@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
 
-use common::{Dice, Image, Server, receive, send};
+use common::{Dice, Image, Server, free_port, receive, send};
 use virtax_keeper::client::Claimed;
 use virtax_keeper::wire::*;
 
@@ -76,6 +76,8 @@ struct Monitor {
     over: AtomicBool,
     /// It stands still, with its connections open.
     frozen: AtomicBool,
+    /// It takes no saves, and goes on speaking with its keepers.
+    quiet: AtomicBool,
     streams: Mutex<Vec<TcpStream>>,
     have: [AtomicU64; 3],
 }
@@ -125,6 +127,7 @@ impl Monitor {
             more: Condvar::new(),
             over: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
+            quiet: AtomicBool::new(false),
             streams: Mutex::default(),
             have: Default::default(),
         });
@@ -148,6 +151,9 @@ impl Monitor {
             while !of.over() {
                 sleep(ms(10));
                 of.thaws();
+                if of.quiet.load(Ordering::Acquire) {
+                    continue;
+                }
                 let mut now = of.now.lock().unwrap();
                 let after = now.at;
                 let at = At {
@@ -316,6 +322,47 @@ struct Cluster {
 }
 
 impl Cluster {
+    fn new(root: &std::path::Path, options: &[&str]) -> Arc<Self> {
+        let servers = ["a", "b", "c"].map(|name| Server::new(root, name, free_port(), options));
+        Arc::new(Self {
+            world: Arc::default(),
+            servers: servers.map(Mutex::new).into(),
+            up: (0..3).map(|_| AtomicBool::new(true)).collect(),
+            monitors: Mutex::default(),
+        })
+    }
+
+    fn at(&self, server: usize) -> String {
+        self.servers[server].lock().unwrap().at.clone()
+    }
+
+    fn start(&self, server: usize) {
+        let mut server = self.servers[server].lock().unwrap();
+        server.start();
+        server.wait();
+    }
+
+    /// The machine begins to be kept, and runs on the first server.
+    fn begin(&self, token: &str) -> Arc<Monitor> {
+        let begin = Begin {
+            token: token.into(),
+            keepers: self.keepers(),
+        };
+        let claimed = self.client(0).claim("m", Some(begin), ms(5000)).unwrap();
+        assert_eq!((claimed.term, claimed.at), (1, At::default()));
+        let first = Monitor::start(&self.world, 0, "a", claimed);
+        self.monitors.lock().unwrap().push(first.clone());
+        first
+    }
+
+    fn keepers(&self) -> Vec<Keeper> {
+        let keepers = (0..3).map(|it| Keeper {
+            name: ["a", "b", "c"][it].into(),
+            at: self.at(it),
+        });
+        keepers.collect()
+    }
+
     fn client(&self, server: usize) -> virtax_keeper::client::Client {
         self.servers[server].lock().unwrap().client()
     }
@@ -415,7 +462,14 @@ fn a_stranger(at: &str, dice: &mut Dice) {
             begin: true,
             silent: false,
         }),
-        2 => ask(Ask::Forget { machine, token }),
+        2 => ask(Ask::Forget {
+            machine,
+            token,
+            at: At {
+                term: u64::MAX,
+                save: u64::MAX,
+            },
+        }),
         _ => ask(Ask::Drop { machine }),
     };
     let _ = send(&mut stream, &bytes);
@@ -437,29 +491,7 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
         "--started-ms",
         "1500",
     ];
-    let servers: Vec<_> = (0..3u16)
-        .map(|it| {
-            Server::new(
-                root.path(),
-                ["a", "b", "c"][usize::from(it)],
-                17410 + it,
-                &options,
-            )
-        })
-        .collect();
-    let keepers: Vec<_> = servers
-        .iter()
-        .map(|it| Keeper {
-            name: it.name.clone(),
-            at: it.at.clone(),
-        })
-        .collect();
-    let cluster = Arc::new(Cluster {
-        world: Arc::default(),
-        servers: servers.into_iter().map(Mutex::new).collect(),
-        up: (0..3).map(|_| AtomicBool::new(true)).collect(),
-        monitors: Mutex::default(),
-    });
+    let cluster = Cluster::new(root.path(), &options);
     for server in 0..3 {
         cluster.servers[server].lock().unwrap().start();
         cluster.servers[server].lock().unwrap().wait();
@@ -476,14 +508,7 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
             }
         });
     }
-    let begin = Begin {
-        token: "secret".into(),
-        keepers,
-    };
-    let claimed = cluster.client(0).claim("m", Some(begin), ms(5000)).unwrap();
-    assert_eq!((claimed.term, claimed.at), (1, At::default()));
-    let first = Monitor::start(&cluster.world, 0, "a", claimed);
-    cluster.monitors.lock().unwrap().push(first);
+    cluster.begin("secret");
     cluster.goes_on("the start");
 
     let mut dice = Dice(seed * 2 + 99);
@@ -648,4 +673,173 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
     for server in 0..3 {
         assert!(cluster.client(server).state().unwrap().is_empty());
     }
+}
+
+/// Asks a keeper what a monitor or another keeper would.
+fn ask(at: &str, ask: &Ask) -> (Kind, Vec<u8>) {
+    let mut stream = TcpStream::connect(at).unwrap();
+    send(&mut stream, &says(Kind::Ask, 0, ask)).unwrap();
+    let (head, body) = receive(&mut stream).unwrap();
+    (head.kind, body)
+}
+
+/// The end of being kept, on three keepers of which some are away: nobody goes on from what is over, and nobody takes for over
+/// what goes on.
+#[test]
+fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // Only this test's workers claim.
+    let never = "600000";
+    let options = [
+        "--half-mb",
+        "2",
+        "--silence-ms",
+        never,
+        "--closed-ms",
+        never,
+        "--taken-ms",
+        never,
+        "--started-ms",
+        never,
+    ];
+    let cluster = Cluster::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let kill = |server: usize| cluster.servers[server].lock().unwrap().kill();
+    let claim = |server: usize| cluster.client(server).claim("m", None, ms(10_000));
+    let is_over = |server: usize| {
+        claim(server)
+            .unwrap_err()
+            .is::<virtax_keeper::client::Dropped>()
+    };
+    let kept = |server: usize| !cluster.client(server).state().unwrap().is_empty();
+    let forget = |server: usize, token: &str, at: At| {
+        let (machine, token) = ("m".to_owned(), token.to_owned());
+        let (kind, body) = ask(&cluster.at(server), &Ask::Forget { machine, token, at });
+        match kind {
+            Kind::Refused => "refused",
+            _ => match said::<Answer>(&body).unwrap() {
+                Answer::Dropped => "dropped",
+                _ => "no",
+            },
+        }
+    };
+    // The last save, confirmed by all that are there.
+    let last = |monitor: &Monitor| {
+        monitor.quiet.store(true, Ordering::Release);
+        sleep(ms(50));
+        let at = monitor.now.lock().unwrap().at;
+        let start = Instant::now();
+        while monitor.confirmed() < at.save {
+            assert!(start.elapsed() < ms(5000), "the last save is not confirmed");
+            sleep(ms(1));
+        }
+        at
+    };
+    let again = |token: &str| {
+        cluster.world.saves.lock().unwrap().clear();
+        cluster.world.bases.lock().unwrap().clear();
+        *cluster.world.confirmed.lock().unwrap() = At::default();
+        let monitor = cluster.begin(token);
+        cluster.goes_on("a beginning");
+        monitor
+    };
+
+    // Only one keeper heard that it is over. The monitor goes on, and so does whoever claims it.
+    let monitor = again("one");
+    let at = last(&monitor);
+    kill(1);
+    kill(2);
+    assert_eq!(forget(0, "one", at), "dropped");
+    cluster.start(1);
+    monitor.quiet.store(false, Ordering::Release);
+    cluster.goes_on("one keeper forgot it");
+    cluster.start(2);
+    kill(0);
+    cluster.goes_on("the one that forgot it is away");
+    cluster.start(0);
+    cluster.goes_on("it is back");
+    monitor.kill();
+    cluster.run(0);
+    cluster.goes_on("a claim on the server whose keeper forgot it");
+
+    // An earlier term cannot end what a later one runs.
+    assert_eq!(forget(1, "one", at), "refused");
+    let monitor = cluster.monitors.lock().unwrap().last().unwrap().clone();
+
+    // Two keepers heard it, and one of them was killed right after it said so. The third was away.
+    let at = last(&monitor);
+    kill(2);
+    monitor.kill();
+    assert_eq!(forget(0, "one", at), "dropped");
+    kill(0);
+    assert_eq!(forget(1, "one", at), "dropped");
+    kill(1);
+    (0..3).for_each(|server| cluster.start(server));
+    assert!(!kept(0) && !kept(1) && kept(2));
+    kill(1);
+    assert!(is_over(2), "the one that was away goes on");
+    assert!(!kept(2) && is_over(2) && is_over(0));
+    // Whoever still runs it is refused.
+    let open = |token: &str, term| Open {
+        machine: "m".into(),
+        token: token.into(),
+        term,
+        on: "a".into(),
+        keepers: cluster.keepers(),
+        memory: Vec::new(),
+        disks: Vec::new(),
+    };
+    let opens = |server: usize, token: &str, term| {
+        let mut stream = TcpStream::connect(cluster.at(server)).unwrap();
+        send(&mut stream, &says(Kind::Open, 0, &open(token, term))).unwrap();
+        (receive(&mut stream).unwrap().0.kind, stream)
+    };
+    assert_eq!(opens(2, "one", at.term).0, Kind::Refused);
+    cluster.start(1);
+
+    // It is kept again, ends, and its worker drops it while one keeper is away.
+    let monitor = again("two");
+    assert_eq!(opens(1, "one", at.term).0, Kind::Refused);
+    let at = last(&monitor);
+    monitor.kill();
+    kill(2);
+    for server in 0..2 {
+        let (kind, mut stream) = opens(server, "two", at.term);
+        assert_eq!(kind, Kind::Opened);
+        send(&mut stream, &frame(Kind::End, at.save, &[])).unwrap();
+        let (head, _) = receive(&mut stream).unwrap();
+        assert_eq!((head.kind, head.number), (Kind::End, at.save));
+    }
+    kill(1);
+    assert!(
+        cluster.client(0).forget("m").is_err(),
+        "one keeper is not enough"
+    );
+    cluster.start(1);
+    cluster.client(0).forget("m").unwrap();
+    kill(1);
+    cluster.start(2);
+    assert!(is_over(2) && is_over(0));
+    // The first keeper tells those that were away.
+    cluster.start(1);
+    sleep(ms(5500));
+    kill(0);
+    kill(2);
+    assert!(is_over(1));
+    cluster.start(0);
+    cluster.start(2);
+
+    // One keeper heard it, and somebody claims before the monitor goes on: it is over, for the monitor too.
+    let monitor = again("three");
+    let at = last(&monitor);
+    kill(2);
+    assert_eq!(forget(0, "three", at), "dropped");
+    assert!(is_over(1));
+    cluster.start(2);
+    let start = Instant::now();
+    while !monitor.over() {
+        assert!(start.elapsed() < ms(5000), "the monitor goes on");
+        sleep(ms(5));
+    }
+    again("four").kill();
 }

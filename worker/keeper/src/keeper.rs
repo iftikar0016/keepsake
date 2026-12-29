@@ -13,18 +13,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{Deserialize, Serialize};
 
 use crate::disk::Dir;
 use crate::machine::{
-    Claimed, For, From, Intake, Machine, NotOpened, NotPromised, Times, have, lock, now, read,
+    Claimed, FOR_GOOD, For, From, Intake, Machine, NotOpened, NotPromised, Times, lock, now, read,
     send_since,
 };
 use crate::rules;
-use crate::store::{About, Shape, Store};
+use crate::store::{About, Shape, Store, word};
 use crate::wire::{
-    Answer, Ask, At, Begin, HEAD, Head, Keeper as Name, Kind, MOST, Open, Opened, Refused, said,
-    says,
+    Answer, Ask, At, HEAD, Head, Keeper as Name, Kind, MOST, Open, Opened, Refused, said, says,
 };
 
 /// The most that is read from somebody who has not shown a machine's token.
@@ -50,19 +48,11 @@ pub struct Options {
     pub half: u64,
 }
 
-/// A machine that is protected no more. Its token opens nothing again.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Forgotten {
-    machine: String,
-    token: String,
-    /// Where keepers listen that have not been told yet.
-    left: Vec<String>,
-}
-
 pub struct Keeper {
     options: Options,
     machines: Mutex<HashMap<String, Arc<Machine>>>,
-    forgotten: Mutex<Vec<Forgotten>>,
+    /// One machine at a time ends or begins to be kept.
+    ending: Mutex<()>,
     watchers: Mutex<Vec<UnixStream>>,
 }
 
@@ -71,14 +61,9 @@ pub fn serve(options: Options) -> Result<()> {
     let _ = now();
     fs::create_dir_all(&options.data).context("the data directory cannot be made")?;
     fs::set_permissions(&options.data, fs::Permissions::from_mode(0o700))?;
-    let forgotten = match fs::read(options.data.join("forgotten.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("forgotten.json is damaged")?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error).context("forgotten.json cannot be read"),
-    };
     let keeper = Arc::new(Keeper {
         machines: Mutex::default(),
-        forgotten: Mutex::new(forgotten),
+        ending: Mutex::default(),
         watchers: Mutex::default(),
         options,
     });
@@ -179,7 +164,6 @@ impl Keeper {
             !machine.is_empty()
                 && machine.len() <= 128
                 && !machine.starts_with('.')
-                && machine != "forgotten.json"
                 && machine.bytes().all(plain),
             "that is no machine's name"
         );
@@ -195,11 +179,6 @@ impl Keeper {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".gone-") {
-                // Its removal was cut off.
-                fs::remove_dir_all(entry.path())?;
-                continue;
-            }
             let of = self.clone();
             readers.push(std::thread::spawn(move || {
                 let start = Instant::now();
@@ -265,16 +244,15 @@ impl Keeper {
                 shape: Shape::default(),
                 turn: 0,
                 laid: None,
+                forgotten: None,
+                left: Vec::new(),
+                past: Vec::new(),
             },
         )?;
         let machine = Machine::new(name, place, store, self.options.half);
         machines.insert(name.to_owned(), machine.clone());
         crate::say!("{name}: begins to be kept");
         Ok(machine)
-    }
-
-    fn is_forgotten(&self, token: &str) -> bool {
-        lock(&self.forgotten).iter().any(|it| it.token == token)
     }
 
     // What comes over the network.
@@ -304,7 +282,9 @@ impl Keeper {
     }
 
     fn hear_monitor(&self, mut stream: TcpStream, open: &Open) -> Result<()> {
-        if self.is_forgotten(&open.token) {
+        let machine = self.machine_or_new(&open.machine, &open.token, &open.keepers)?;
+        let about = machine.known.now();
+        if about.past.iter().any(|past| past.token == open.token) {
             let refused = Refused {
                 why: "this machine is protected no more under that token".into(),
                 term: 0,
@@ -313,13 +293,8 @@ impl Keeper {
             stream.write_all(&says(Kind::Refused, 0, &refused))?;
             return Ok(());
         }
-        let machine = self.machine_or_new(&open.machine, &open.token, &open.keepers)?;
         // No word of refusal: which of two tokens is the newer one is not known here, and who is refused ends.
-        ensure!(
-            machine.known.now().token == open.token,
-            "{}: another token",
-            open.machine
-        );
+        ensure!(about.token == open.token, "{}: another token", open.machine);
         let (number, opened) = match machine.open(open, &stream) {
             Ok(opened) => opened,
             Err(NotOpened::Refused(refused)) => {
@@ -374,8 +349,8 @@ impl Keeper {
             machine.works(true);
             let taken = intake.take(&head, blocks);
             machine.works(false);
-            if let Some(number) = taken? {
-                have(stream, number)?;
+            if let Some(kind) = taken? {
+                stream.write_all(&word(kind, head.number))?;
             }
         }
     }
@@ -394,8 +369,17 @@ impl Keeper {
                 begin,
                 silent,
             } => {
-                if begin && !self.is_forgotten(&token) && self.machine(&machine).is_none() {
-                    self.machine_or_new(&machine, &token, &[])?;
+                if begin {
+                    self.begin(&machine, &token, &[])?;
+                }
+                let found = self.machine(&machine);
+                let about = found.as_ref().map(|found| found.known.now());
+                let over = about.as_ref().is_some_and(|about| {
+                    about.past.iter().any(|past| past.token == token)
+                        || about.token == token && about.forgotten == Some(FOR_GOOD)
+                });
+                if over {
+                    return Ok(stream.write_all(&says(Kind::Answer, 0, &Answer::Dropped))?);
                 }
                 let Some(found) = mine(&machine, &token) else {
                     let why = "nothing is known here of such a machine with that token".into();
@@ -407,11 +391,15 @@ impl Keeper {
                     For::AClaim
                 };
                 match found.promise(term, &to, wanted) {
-                    Ok(newest) => {
+                    Ok(given) => {
                         crate::say!(
-                            "{machine}: promised term {term} to {to}, newest save here {newest:?}"
+                            "{machine}: promised term {term} to {to}, newest save here {:?}",
+                            given.newest
                         );
-                        Answer::Promised { newest }
+                        Answer::Promised {
+                            newest: given.newest,
+                            forgotten: given.forgotten,
+                        }
                     }
                     Err(NotPromised::Promised(refused)) => {
                         return Ok(stream.write_all(&says(Kind::Refused, 0, &refused))?);
@@ -428,17 +416,21 @@ impl Keeper {
                     send_since(&found, after, stream)?;
                     Answer::Promised {
                         newest: found.newest(),
+                        forgotten: None,
                     }
                 }
                 None => Answer::No {
                     why: "nothing is known here of such a machine with that token".into(),
                 },
             },
-            Ask::Forget { machine, token } => {
-                if mine(&machine, &token).is_some() {
-                    self.forget(&machine, Vec::new())?;
+            Ask::Forget { machine, token, at } => {
+                match self.forget(&machine, &token, at, Vec::new()) {
+                    Ok(()) => Answer::Dropped,
+                    Err(NotPromised::Promised(refused)) => {
+                        return Ok(stream.write_all(&says(Kind::Refused, 0, &refused))?);
+                    }
+                    Err(NotPromised::No(why)) => Answer::No { why },
                 }
-                Answer::Dropped
             }
             _ => Answer::No {
                 why: "only this server's worker may ask that, through the socket".into(),
@@ -449,87 +441,72 @@ impl Keeper {
 
     // A machine that is protected no more.
 
-    /// Removes everything of a machine here, and notes which keepers are still to be told.
-    fn forget(&self, name: &str, left: Vec<String>) -> Result<()> {
-        let mut machines = lock(&self.machines);
-        let Some(machine) = machines.get(name).cloned() else {
+    /// Everything up to `at` is in the volumes: writes that down, with the keepers that are still to be told, and removes what
+    /// was kept. A keeper that was away meanwhile, or asks later, is told so.
+    fn forget(
+        &self,
+        name: &str,
+        token: &str,
+        at: At,
+        left: Vec<String>,
+    ) -> Result<(), NotPromised> {
+        let failed = |error: anyhow::Error| NotPromised::No(format!("{error:#}"));
+        let _one = lock(&self.ending);
+        let found = self.machine(name);
+        let Some(machine) = found.filter(|machine| machine.known.now().token == token) else {
             return Ok(());
         };
-        {
-            // Noted first: whatever happens next, it does not come back.
-            let mut forgotten = lock(&self.forgotten);
-            forgotten.push(Forgotten {
-                machine: name.to_owned(),
-                token: machine.known.now().token,
-                left,
-            });
-            while forgotten.len() > 1000 {
-                forgotten.remove(0);
-            }
-            self.write_forgotten(&forgotten)?;
+        if machine.known.now().forgotten == Some(at) && !machine.is_connected() {
+            // Asked twice.
+            return Ok(());
         }
-        machine.stop();
-        let gone = self.options.data.join(format!(".gone-{name}-{}", now()));
-        fs::rename(self.dir(name)?, &gone)?;
-        fs::remove_dir_all(&gone)?;
-        machines.remove(name);
-        crate::say!("{name}: kept no more");
+        machine.forget(at, left)?;
+        // What stays of it is the word that it is over.
+        let place = Arc::new(
+            Dir::new(self.dir(name).map_err(failed)?).map_err(|error| failed(error.into()))?,
+        );
+        let store = Store::read(place.clone()).map_err(failed)?;
+        let store = store.ok_or_else(|| failed(anyhow!("it cannot be read back")))?;
+        let machine = Machine::new(name, place, store, self.options.half);
+        lock(&self.machines).insert(name.to_owned(), machine);
+        crate::say!("{name}: kept no more, everything up to {at:?} is in its volumes");
         Ok(())
     }
 
-    fn write_forgotten(&self, forgotten: &[Forgotten]) -> Result<()> {
-        let path = self.options.data.join("forgotten.json");
-        let new = self.options.data.join("forgotten.new");
-        let mut file = fs::File::create(&new)?;
-        file.write_all(&serde_json::to_vec(forgotten)?)?;
-        file.sync_all()?;
-        fs::rename(&new, &path)?;
-        fs::File::open(&self.options.data)?.sync_all()?;
-        Ok(())
-    }
-
-    /// Tells the keepers that were not told yet, all of them or those of one machine.
-    fn tell_forgotten(&self, machine: Option<&str>) {
-        let mut asks = Vec::new();
-        for it in lock(&self.forgotten).iter() {
-            if machine.is_none_or(|machine| machine == it.machine) {
-                asks.extend(
-                    it.left
-                        .iter()
-                        .map(|at| (it.machine.clone(), it.token.clone(), at.clone())),
-                );
-            }
-        }
-        let told: Vec<_> = std::thread::scope(|scope| {
-            let telling: Vec<_> = asks
-                .iter()
-                .map(|(machine, token, at)| {
-                    scope.spawn(move || {
+    /// Tells the keepers that were not told yet, of all machines or of one.
+    fn tell_forgotten(&self, only: Option<&str>) {
+        let machines: Vec<_> = lock(&self.machines).values().cloned().collect();
+        std::thread::scope(|scope| {
+            for machine in machines {
+                if only.is_some_and(|only| only != machine.name) {
+                    continue;
+                }
+                let about = machine.known.now();
+                let now = about.forgotten.map(|at| (about.token, at, about.left));
+                let past = about
+                    .past
+                    .into_iter()
+                    .map(|past| (past.token, FOR_GOOD, past.left));
+                for (token, at, left) in now.into_iter().chain(past) {
+                    for keeper in left {
                         let ask = Ask::Forget {
-                            machine: machine.clone(),
+                            machine: machine.name.clone(),
                             token: token.clone(),
+                            at,
                         };
-                        matches!(question(at, &ask), Ok((Reply::Said(Answer::Dropped), _)))
-                    })
-                })
-                .collect();
-            telling
-                .into_iter()
-                .map(|it| it.join().unwrap_or(false))
-                .collect()
-        });
-        if !told.contains(&true) {
-            return;
-        }
-        let mut forgotten = lock(&self.forgotten);
-        for ((_, token, at), _) in asks.iter().zip(told).filter(|(_, told)| *told) {
-            for it in forgotten.iter_mut().filter(|it| it.token == *token) {
-                it.left.retain(|left| left != at);
+                        let machine = machine.clone();
+                        scope.spawn(move || {
+                            if matches!(
+                                question(&keeper, &ask),
+                                Ok((Reply::Said(Answer::Dropped), _))
+                            ) {
+                                machine.told(ask, &keeper);
+                            }
+                        });
+                    }
+                }
             }
-        }
-        if let Err(error) = self.write_forgotten(&forgotten) {
-            crate::say!("forgotten.json cannot be written: {error:#}");
-        }
+        });
     }
 
     fn others(&self, machine: &Machine) -> Vec<Name> {
@@ -538,16 +515,44 @@ impl Keeper {
         keepers
     }
 
+    /// The worker wrote everything to the volumes. That holds against whatever may still come only once two keepers noted it.
     fn drop_machine(&self, name: &str) -> Result<()> {
-        if let Some(machine) = self.machine(name) {
-            let left = self
-                .others(&machine)
-                .into_iter()
-                .map(|keeper| keeper.at)
-                .collect();
-            self.forget(name, left)?;
+        let Some(machine) = self.machine(name) else {
+            return Ok(());
+        };
+        let about = machine.known.now();
+        if about.forgotten != Some(FOR_GOOD) {
+            self.end(&machine, FOR_GOOD)?;
+        } else {
             self.tell_forgotten(Some(name));
         }
+        self.two_forgot(name)
+    }
+
+    /// Forgets it here, and has the others forget it.
+    fn end(&self, machine: &Machine, at: At) -> Result<()> {
+        let left = self
+            .others(machine)
+            .into_iter()
+            .map(|keeper| keeper.at)
+            .collect();
+        self.forget(&machine.name, &machine.known.now().token, at, left)
+            .map_err(|error| match error {
+                NotPromised::Promised(refused) => anyhow!(refused.why),
+                NotPromised::No(why) => anyhow!(why),
+            })?;
+        self.tell_forgotten(Some(&machine.name));
+        Ok(())
+    }
+
+    fn two_forgot(&self, name: &str) -> Result<()> {
+        let left = self
+            .machine(name)
+            .map_or(0, |machine| machine.known.now().left.len());
+        ensure!(
+            left < 2,
+            "only this keeper has noted that the machine is protected no more: neither of the other two answers"
+        );
         Ok(())
     }
 
@@ -582,12 +587,30 @@ impl Keeper {
             Ask::Claim { machine, begin } => {
                 let begins = begin.is_some();
                 let found = match begin {
-                    Some(begin) => self.begin(&machine, &begin)?,
+                    Some(begin) => {
+                        ensure!(
+                            begin.keepers.len() == 3
+                                && begin.keepers.iter().any(|it| it.name == self.options.name),
+                            "a machine has three keepers, and the one asked is among them"
+                        );
+                        if let Some(there) = self.machine(&machine) {
+                            let about = there.known.now();
+                            if about.token != begin.token && about.forgotten != Some(FOR_GOOD) {
+                                // From when it was protected before. The worker speaks for the cluster, so the new token is
+                                // the right one.
+                                self.end(&there, FOR_GOOD)?;
+                            }
+                        }
+                        self.tell_forgotten(Some(&machine));
+                        self.begin(&machine, &begin.token, &begin.keepers)?
+                    }
                     None => self
                         .machine(&machine)
                         .context("this keeper has nothing of that machine")?,
                 };
-                let claimed = self.claim(&found, begins, None)?;
+                let Some(claimed) = self.claim(&found, begins, None)? else {
+                    return Ok(Answer::Dropped);
+                };
                 let about = found.known.now();
                 Answer::Claimed {
                     term: claimed.term,
@@ -603,7 +626,12 @@ impl Keeper {
             }
             Ask::State => {
                 let machines: Vec<_> = lock(&self.machines).values().cloned().collect();
-                let mut machines: Vec<_> = machines.iter().map(|machine| machine.state()).collect();
+                // One that was forgotten is there again once a monitor speaks of it.
+                let mut machines: Vec<_> = machines
+                    .iter()
+                    .filter(|it| it.known.now().forgotten.is_none() || it.is_connected())
+                    .map(|machine| machine.state())
+                    .collect();
                 machines.sort_by(|a, b| a.machine.cmp(&b.machine));
                 Answer::State { machines }
             }
@@ -611,19 +639,19 @@ impl Keeper {
         })
     }
 
-    fn begin(&self, name: &str, begin: &Begin) -> Result<Arc<Machine>> {
-        ensure!(
-            begin.keepers.len() == 3 && begin.keepers.iter().any(|it| it.name == self.options.name),
-            "a machine has three keepers, and the one asked is among them"
-        );
-        if let Some(there) = self.machine(name)
-            && there.known.now().token != begin.token
+    /// The machine under this token: the one that is here, a new one, or one that was forgotten and begins anew.
+    fn begin(&self, name: &str, token: &str, keepers: &[Name]) -> Result<Arc<Machine>> {
+        let _one = lock(&self.ending);
+        let machine = self.machine_or_new(name, token, keepers)?;
+        let about = machine.known.now();
+        if about.token != token
+            && about.forgotten.is_some()
+            && about.past.iter().all(|past| past.token != token)
         {
-            // From when it was protected before. The worker speaks for the cluster, so the new token is the right one.
-            self.drop_machine(name)?;
+            machine.begin_again(token, keepers)?;
+            crate::say!("{name}: begins to be kept again");
         }
-        self.tell_forgotten(Some(name));
-        self.machine_or_new(name, &begin.token, &begin.keepers)
+        Ok(machine)
     }
 
     fn watch(&self, watcher: UnixStream) {
@@ -678,7 +706,8 @@ impl Keeper {
         // From the first promise of its own on, nobody else sees to the machine: it goes on trying until somebody does.
         loop {
             match self.claim(machine, false, Some(was)) {
-                Ok(claimed) => {
+                Ok(None) => return,
+                Ok(Some(claimed)) => {
                     crate::say!(
                         "{}: {was} fell silent, claimed for this server in term {} from save {:?} in {} ms",
                         machine.name,
@@ -695,6 +724,9 @@ impl Keeper {
                     crate::say!("{}: {was} is silent, not claimed: {error:#}", machine.name)
                 }
             }
+            if machine.is_given_up() {
+                return;
+            }
             let wait = pause + some(pause);
             pause = (pause * 2).min(Duration::from_secs(2));
             if machine.known.now().to != self.options.name {
@@ -709,11 +741,20 @@ impl Keeper {
 
     // Claims: rule 4.
 
-    /// `was`: the server that fell silent, if this keeper claims by itself for that.
-    fn claim(&self, machine: &Arc<Machine>, begin: bool, was: Option<&str>) -> Result<Claimed> {
+    /// `was`: the server that fell silent, if this keeper claims by itself for that. `None` is the answer for a machine that is
+    /// kept no more.
+    fn claim(
+        &self,
+        machine: &Arc<Machine>,
+        begin: bool,
+        was: Option<&str>,
+    ) -> Result<Option<Claimed>> {
         let _one = lock(&machine.claim);
         if let Some(claimed) = machine.claimed() {
-            return Ok(claimed);
+            return Ok(Some(claimed));
+        }
+        if machine.known.now().forgotten == Some(FOR_GOOD) {
+            return Ok(None);
         }
         let me = &self.options.name;
         let before = machine.known.now();
@@ -741,10 +782,15 @@ impl Keeper {
             let term = above.max(about.term) + 1;
             let was = was.map(str::to_owned);
             match self.try_claim(machine, term, &others, begin, silent, was) {
-                Ok(claimed) => return Ok(claimed),
+                Ok(claimed) => return Ok(Some(claimed)),
                 Err(NotClaimed::Higher(there, error)) => {
                     above = above.max(there);
                     why = error;
+                }
+                Err(NotClaimed::Over(at)) => {
+                    self.end(machine, at)?;
+                    self.two_forgot(&machine.name)?;
+                    return Ok(None);
                 }
                 Err(NotClaimed::Crossed(error)) => {
                     silent = false;
@@ -790,12 +836,19 @@ impl Keeper {
         // Unless what this one had is lost: then its own promise counts for nothing, and both others are needed.
         let needed = if machine.is_damaged() { 2 } else { 1 };
         let mut promised = Vec::new();
+        let mut forgotten = Vec::new();
         let mut above = 0;
         let mut whys = Vec::new();
         for (place, reply) in &answers {
             match reply {
-                Ok(Reply::Said(Answer::Promised { newest })) => {
+                // Its worker, or this one's, wrote everything to the volumes.
+                Ok(Reply::Said(Answer::Dropped)) => return Err(NotClaimed::Over(FOR_GOOD)),
+                Ok(Reply::Said(Answer::Promised {
+                    newest,
+                    forgotten: at,
+                })) => {
                     promised.push((place, newest));
+                    forgotten.push((newest, at));
                     if promised.len() == needed {
                         break;
                     }
@@ -823,7 +876,10 @@ impl Keeper {
             });
         }
         let mine = match machine.promise(term, me, For::Itself) {
-            Ok(mine) => mine,
+            Ok(given) => {
+                forgotten.push((given.newest, given.forgotten));
+                given.newest
+            }
             Err(NotPromised::Promised(refused)) => {
                 // Two keepers that promised the same term to each other: neither can have it. One of them goes on.
                 let crossed = promised
@@ -838,6 +894,14 @@ impl Keeper {
             }
             Err(NotPromised::No(why)) => return Err(NotClaimed::No(anyhow!(why))),
         };
+        if rules::is_over(&forgotten) {
+            // A monitor ended it, or tried to, and nothing was confirmed since. Both that promised hear no lower term again;
+            // once both note that it is over up to this term, nobody ever goes on.
+            return Err(NotClaimed::Over(At {
+                term,
+                save: u64::MAX,
+            }));
+        }
         let from = rules::goes_on_from(mine, &promised);
         let from = from.ok_or_else(|| NotClaimed::No(anyhow!("too few promised")))?;
         let base = match from {
@@ -881,7 +945,7 @@ impl Keeper {
         };
         // The other one may have answered since.
         while let Ok((place, reply)) = answers.try_recv() {
-            if let Ok(Reply::Said(Answer::Promised { newest })) = reply {
+            if let Ok(Reply::Said(Answer::Promised { newest, .. })) = reply {
                 promised.push((place, newest));
             }
         }
@@ -1003,6 +1067,8 @@ enum NotClaimed {
     Higher(u64, anyhow::Error),
     /// Somebody else claimed at the same time, and this keeper goes on with a higher term.
     Crossed(anyhow::Error),
+    /// The machine is kept no more, and everything up to this save is in its volumes.
+    Over(At),
     No(anyhow::Error),
 }
 

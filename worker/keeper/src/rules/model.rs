@@ -8,8 +8,8 @@ use std::collections::{HashSet, VecDeque};
 
 use super::*;
 
-/// Monitors take so many saves in a term.
-const SAVES: u8 = 2;
+/// The number of a save that is newer than any of its term.
+const LAST: u64 = 15;
 const TERMS: usize = 3;
 const NAMES: [&str; 3] = ["a", "b", "c"];
 
@@ -25,6 +25,47 @@ enum Break {
     TakeTheOlder,
     /// Saves of a lower term than was promised are still written down.
     HearTheOld,
+    /// A keeper forgets the machine though it promised a later term.
+    ForgetForTheOld,
+    /// A keeper forgets the machine though it has something newer than what is in the volumes.
+    ForgetTheNewer,
+    /// One keeper that forgot the machine is taken as word enough that it is over.
+    OneForgot,
+    /// A claim that finds it over says so before a second keeper noted it.
+    OverAlone,
+}
+
+/// Everything there can be is too much to try at once: this is tried with more saves, or with the end of being kept.
+#[derive(Debug, Clone, Copy)]
+struct Scope {
+    /// Claims go up to this term.
+    terms: usize,
+    /// How many saves a monitor takes in each term.
+    saves: [u8; TERMS],
+    /// Monitors write everything to the volumes, and have the keepers forget the machine.
+    ends: bool,
+    broken: Break,
+}
+
+impl Scope {
+    fn long(broken: Break) -> Self {
+        Self {
+            terms: 3,
+            saves: [2, 2, 2],
+            ends: false,
+            broken,
+        }
+    }
+
+    fn ending(broken: Break) -> Self {
+        Self {
+            terms: 3,
+            // That the last one goes on at all is what counts there.
+            saves: [2, 1, 0],
+            ends: true,
+            broken,
+        }
+    }
 }
 
 /// A term and a save in one number: 0 is none.
@@ -47,6 +88,8 @@ struct Has {
     term: u8,
     to: u8,
     newest: Code,
+    /// It forgot the machine: everything up to this save is in the volumes.
+    forgotten: Code,
 }
 
 impl Has {
@@ -62,12 +105,17 @@ impl Has {
 struct Claim {
     /// What each keeper answered: 0 nothing yet, otherwise its newest save plus one.
     promised: [u8; 3],
+    /// And at which save it forgot the machine.
+    forgotten: [Code; 3],
     /// Once this server's own keeper promised: what the claim goes on from.
     base: Option<Code>,
     /// Which keeper has it.
     from: u8,
     /// The monitor may run.
     done: bool,
+    /// Nothing goes on: this server's keeper forgot the machine, and once a second one did the worker is told.
+    ends: bool,
+    over: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -80,6 +128,12 @@ struct State {
     /// Up to which of a term's own saves each keeper answered. That the monitor took them is no step of its own: a save that
     /// reached nobody yet is the same as none.
     have: [[u8; 3]; TERMS],
+    /// The saves of each term up to which its monitor wrote everything to the volumes, one bit each, to end being kept.
+    wrote: [u8; TERMS],
+    /// The latest of them at which each keeper forgot the machine.
+    forgot: [[u8; 3]; TERMS],
+    /// The one at which two did: the machine runs on without keepers.
+    plain: [u8; TERMS],
 }
 
 impl State {
@@ -152,6 +206,41 @@ impl State {
                 }
             }
         }
+        self.ended_wrong()
+    }
+
+    /// Once two keepers forgot the machine, no later term goes on, and the volumes have every confirmed save.
+    fn ended_wrong(&self) -> Option<String> {
+        for term in 0..TERMS {
+            let over = self.claims[term].iter().any(|claim| claim.over);
+            if self.plain[term] == 0 && !over {
+                continue;
+            }
+            if (term + 1..TERMS).any(|later| self.runs(later).is_some()) {
+                return Some(format!(
+                    "it ended in term {}, and a later one goes on",
+                    term + 1
+                ));
+            }
+            for by in 0..TERMS {
+                let confirmed = self.confirmed(by);
+                let Some(save) = self.save(by, confirmed).filter(|_| confirmed > 0) else {
+                    continue;
+                };
+                let written = (0..TERMS).any(|by| {
+                    (1..=2).any(|number| {
+                        self.wrote[by] >> number & 1 != 0
+                            && self.contains(self.save(by, number), save)
+                    })
+                });
+                if !written {
+                    return Some(format!(
+                        "it ended in term {}, and {save:?} is not in the volumes",
+                        term + 1
+                    ));
+                }
+            }
+        }
         None
     }
 
@@ -163,7 +252,8 @@ impl State {
     }
 
     /// Everything that can happen next.
-    fn next(&self, broken: Break, mut to: impl FnMut(Self)) {
+    fn next(&self, scope: Scope, mut to: impl FnMut(Self)) {
+        let broken = scope.broken;
         for keeper in 0..3 {
             // The power goes, or everything reaches the disk. Both are nothing where the keeper flushes before it answers.
             if self.has[keeper] != self.disk[keeper] {
@@ -175,10 +265,10 @@ impl State {
                 to(next);
             }
         }
-        for term in 0..TERMS {
+        for term in 0..scope.terms {
             if let Some((server, _)) = self.runs(term) {
                 for keeper in 0..3 {
-                    for number in 1..=SAVES {
+                    for number in (1..=scope.saves[term]).filter(|_| self.plain[term] == 0) {
                         for copy in [false, true] {
                             if let Some(next) =
                                 self.hears(broken, keeper, term, server, number, copy)
@@ -189,12 +279,66 @@ impl State {
                     }
                 }
             }
+            if scope.ends && self.runs(term).is_some() {
+                self.ends(broken, term, scope.saves[term], &mut to);
+            }
             if term > 0 {
                 for server in 0..3 {
                     self.claims(broken, term, server, &mut to);
                 }
             }
         }
+    }
+
+    /// The steps of a monitor that ends being kept, or tries to. That it gives up and goes on is no step of its own.
+    fn ends(&self, broken: Break, term: usize, saves: u8, to: &mut impl FnMut(Self)) {
+        let newest = self.have[term].into_iter().max().unwrap_or(0);
+        for number in 1..=saves {
+            let bit = 1 << number;
+            if self.wrote[term] & bit == 0 {
+                // A last save, confirmed; then the volumes are written.
+                if newest == number && self.confirmed(term) == number {
+                    let mut next = self.clone();
+                    next.wrote[term] |= bit;
+                    to(next);
+                }
+                continue;
+            }
+            let save = self.save(term, number).expect("it runs");
+            for keeper in 0..3 {
+                if let Some(mut next) = self.forgets(broken, keeper, save) {
+                    next.forgot[term][keeper] = next.forgot[term][keeper].max(number);
+                    if next != *self {
+                        to(next);
+                    }
+                }
+            }
+            let answered = self.forgot[term].iter().filter(|at| **at == number);
+            if self.plain[term] == 0 && newest == number && answered.count() >= 2 {
+                let mut next = self.clone();
+                next.plain[term] = number;
+                to(next);
+            }
+        }
+    }
+
+    /// A keeper is told that everything up to `save` is in the volumes.
+    fn forgets(&self, broken: Break, keeper: usize, save: At) -> Option<Self> {
+        let has = self.has[keeper];
+        let mut now = has.promise();
+        if broken == Break::ForgetForTheOld {
+            now.term = 0;
+        }
+        let newest = at(has.newest).filter(|_| broken != Break::ForgetTheNewer);
+        if !may_forget(&now, newest, save) {
+            return None;
+        }
+        let mut next = self.clone();
+        next.change(keeper, true, |has| {
+            has.newest = 0;
+            has.forgotten = has.forgotten.max(code(Some(save)));
+        });
+        Some(next)
     }
 
     /// A keeper hears a save of a monitor, or a full copy up to it.
@@ -224,16 +368,18 @@ impl State {
         if broken == Break::HearTheOld {
             now.term = heard_in;
         }
-        let newest = at(next.has[keeper].newest);
+        let has = next.has[keeper];
+        let newest = at(has.newest);
         let save = self.save(term, number)?;
         let taken = if copy {
-            may_replace(&now, heard_in, newest, save)
+            may_replace(&now, heard_in, newest.max(at(has.forgotten)), save)
         } else {
             follows(&now, heard_in, newest, self.save(term, number - 1)?, save)
         };
         if taken {
             next.change(keeper, broken != Break::HaveBeforeFlush, |has| {
-                has.newest = code(Some(save))
+                has.newest = code(Some(save));
+                has.forgotten = 0;
             });
             next.have[term][keeper] = next.have[term][keeper].max(number);
         }
@@ -261,6 +407,7 @@ impl State {
                     let mut next = self.clone();
                     promise(&mut next, keeper);
                     next.claims[term][server].promised[keeper] = self.has[keeper].newest + 1;
+                    next.claims[term][server].forgotten[keeper] = self.has[keeper].forgotten;
                     to(next);
                 }
                 if (claim.promised[keeper] != 0 || broken == Break::OneIsEnough) && may(server) {
@@ -272,6 +419,22 @@ impl State {
                     }
                     let mut next = self.clone();
                     promise(&mut next, server);
+                    let forgotten = [self.has[server].forgotten, claim.forgotten[keeper]].map(at);
+                    if is_over(&[(mine, forgotten[0]), (theirs, forgotten[1])])
+                        || broken == Break::OneForgot && forgotten.iter().any(Option::is_some)
+                    {
+                        let last = At {
+                            term: wanted,
+                            save: LAST,
+                        };
+                        let mut next = next.forgets(broken, server, last).expect("it promised");
+                        let claim = &mut next.claims[term][server];
+                        claim.base = Some(0);
+                        claim.ends = true;
+                        claim.over = broken == Break::OverAlone;
+                        to(next);
+                        continue;
+                    }
                     let claim = &mut next.claims[term][server];
                     (claim.base, claim.from) = match from {
                         From::Mine(at) => (Some(code(at)), server as u8),
@@ -284,6 +447,18 @@ impl State {
             }
             return;
         };
+        if claim.ends && !claim.over {
+            let last = At {
+                term: wanted,
+                save: LAST,
+            };
+            for keeper in (0..3).filter(|keeper| *keeper != server) {
+                if let Some(mut next) = self.forgets(broken, keeper, last) {
+                    next.claims[term][server].over = true;
+                    to(next);
+                }
+            }
+        }
         if base == 0 {
             // Nobody asked has anything: the claim fails.
             return;
@@ -294,10 +469,12 @@ impl State {
         if !claim.done && holds && mine.newest != base && there != 0 {
             // It is fetched from the keeper that has it, whatever that one has by now.
             let fetched = at(there).expect("not none");
-            if may_replace(&mine.promise(), wanted, at(mine.newest), fetched) {
+            let newest = at(mine.newest.max(mine.forgotten));
+            if may_replace(&mine.promise(), wanted, newest, fetched) {
                 let mut next = self.clone();
                 next.change(server, broken != Break::HaveBeforeFlush, |has| {
-                    has.newest = there
+                    has.newest = there;
+                    has.forgotten = 0;
                 });
                 to(next);
             }
@@ -324,48 +501,71 @@ impl State {
     }
 }
 
-/// Tries everything. How many states there are, or what went wrong.
-fn explore(broken: Break) -> Result<(usize, usize), String> {
+/// Tries everything. How many states there are, in how many of them all three terms have confirmed saves, and in how many the
+/// machine is kept no more; or what went wrong.
+fn explore(scope: Scope) -> Result<[usize; 3], String> {
     let mut seen = HashSet::new();
     let mut left = VecDeque::from([State::start()]);
     seen.insert(State::start());
-    let mut later = 0;
+    let (mut later, mut ended) = (0, 0);
     while let Some(state) = left.pop_front() {
         if let Some(why) = state.wrong() {
             return Err(why);
         }
-        later +=
-            usize::from(state.confirmed(0) > 0 && state.confirmed(1) > 0 && state.confirmed(2) > 0);
-        state.next(broken, |next| {
+        later += usize::from((0..TERMS).all(|term| state.confirmed(term) > 0));
+        let over = state.claims.iter().flatten().any(|claim| claim.over);
+        ended += usize::from(over || state.plain != [0; TERMS]);
+        state.next(scope, |next| {
             if !seen.contains(&next) {
                 seen.insert(next.clone());
                 left.push_back(next);
             }
         });
     }
-    Ok((seen.len(), later))
+    Ok([seen.len(), later, ended])
 }
 
 #[test]
 fn no_order_of_events_loses_a_confirmed_save() {
-    let (states, later) = explore(Break::Nothing).unwrap();
+    let [states, later, _] = explore(Scope::long(Break::Nothing)).unwrap();
     println!("{states} states, in {later} of them all three terms have confirmed saves");
     assert!(later > 0);
 }
 
+fn try_every_end(scope: Scope) {
+    let [states, _, ended] = explore(scope).unwrap();
+    println!("{states} states, in {ended} of them the machine is kept no more");
+    assert!(ended > 0);
+}
+
+#[test]
+fn nothing_goes_on_or_is_lost_once_two_keepers_forgot_the_machine() {
+    let mut scope = Scope::ending(Break::Nothing);
+    scope.terms = 2;
+    try_every_end(scope);
+}
+
+#[test]
+#[ignore = "takes a minute"]
+fn nothing_goes_on_or_is_lost_with_two_claims_after_it() {
+    try_every_end(Scope::ending(Break::Nothing));
+}
+
 #[test]
 fn each_broken_rule_is_noticed() {
-    for broken in [
-        Break::HaveBeforeFlush,
-        Break::PromiseBeforeFlush,
-        Break::PromiseTwice,
-        Break::OneIsEnough,
-        Break::TakeTheOlder,
-        Break::HearTheOld,
+    for scope in [
+        Scope::long(Break::HaveBeforeFlush),
+        Scope::long(Break::PromiseBeforeFlush),
+        Scope::long(Break::PromiseTwice),
+        Scope::long(Break::OneIsEnough),
+        Scope::long(Break::TakeTheOlder),
+        Scope::long(Break::HearTheOld),
+        Scope::ending(Break::ForgetForTheOld),
+        Scope::ending(Break::ForgetTheNewer),
+        Scope::ending(Break::OneForgot),
+        Scope::ending(Break::OverAlone),
     ] {
-        println!(
-            "{broken:?}: {}",
-            explore(broken).expect_err("nobody noticed")
-        );
+        let why = explore(scope).expect_err("nobody noticed");
+        println!("{:?}: {why}", scope.broken);
     }
 }

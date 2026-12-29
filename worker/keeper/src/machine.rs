@@ -13,8 +13,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::disk::{Blocks, Place};
 use crate::rules::{self, Opens};
-use crate::store::{Files, Frame, Free, Journal, Known, Order, Settling, Shape, Store, word};
-use crate::wire::{At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, says};
+use crate::store::{Files, Frame, Free, Journal, Known, Order, Past, Settling, Shape, Store};
+use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, says};
 
 /// The last saves stay in memory up to this size, for a keeper that is a few behind.
 const RECENT: usize = 32 << 20;
@@ -218,6 +218,20 @@ pub struct Machine {
     half: u64,
 }
 
+/// What a keeper says with its promise.
+#[derive(Debug, Clone, Copy)]
+pub struct Given {
+    pub newest: Option<At>,
+    pub forgotten: Option<At>,
+}
+
+/// What a machine is forgotten at when the worker says so: nothing can be newer. The worker speaks for the cluster, and has
+/// written everything to the volumes.
+pub const FOR_GOOD: At = At {
+    term: u64::MAX,
+    save: u64::MAX,
+};
+
 impl Machine {
     pub fn new(name: &str, place: Arc<dyn Place>, store: Store, half: u64) -> Arc<Self> {
         let (orders, work) = channel();
@@ -360,9 +374,14 @@ impl Machine {
         }
         let about = self.known.now();
         let opens = rules::may_open(&about.promise(), open.term, &open.on);
-        if opens == Opens::Refused {
+        let over = about.forgotten.is_some_and(|at| at.save == u64::MAX);
+        if opens == Opens::Refused || over {
             return Err(NotOpened::Refused(Refused {
-                why: format!("term {} was promised to {}", about.term, about.to),
+                why: if over {
+                    "this machine is protected no more".into()
+                } else {
+                    format!("term {} was promised to {}", about.term, about.to)
+                },
                 term: about.term,
                 to: about.to,
             }));
@@ -426,23 +445,17 @@ impl Machine {
         }
     }
 
-    /// The machine ended: nobody takes it over.
+    /// The machine ended: nobody takes it over. On the disk once this returns.
     pub fn ended(&self, number: u64) -> Result<()> {
         let mut held = lock(&self.held);
-        if held
-            .connection
-            .as_ref()
-            .is_some_and(|it| it.number == number)
-        {
-            self.change(&mut held, |about| about.ended = true)?;
-        }
-        Ok(())
+        self.may_write(&held, From::Monitor(number))?;
+        self.change(&mut held, |about| about.ended = true)
     }
 
     /// Rule 3. Promises `term` to the server `to` and says what the newest save here is. The promise is on the disk before
     /// this returns, and the monitor of a lower term is not heard from then on: what it may still have had answered is part
     /// of what this says.
-    pub fn promise(&self, term: u64, to: &str, wanted: For<'_>) -> Result<Option<At>, NotPromised> {
+    pub fn promise(&self, term: u64, to: &str, wanted: For<'_>) -> Result<Given, NotPromised> {
         let no = |why: String| Err(NotPromised::No(why));
         let mut held = lock(&self.held);
         let lost = held
@@ -496,7 +509,10 @@ impl Machine {
         held.since = Since::Promised(now());
         // Somebody goes on from what is here, soon.
         self.pace.hurry(Duration::from_secs(1));
-        Ok(held.newest)
+        Ok(Given {
+            newest: held.newest,
+            forgotten: about.forgotten,
+        })
     }
 
     fn may_write(&self, held: &Held, from: From) -> Result<()> {
@@ -605,7 +621,7 @@ impl Machine {
         // this keeper had it, so it was never confirmed.
         let newest = match (from, &held.damaged) {
             (From::Claim, Some(_)) => None,
-            _ => held.newest.max(about.laid),
+            _ => held.newest.max(about.laid).max(about.forgotten),
         };
         ensure!(
             rules::may_replace(&about.promise(), term, newest, at),
@@ -701,6 +717,7 @@ impl Machine {
         let held = self.held.try_lock().ok()?;
         let about = self.known.now();
         if held.broken.is_some()
+            || about.forgotten.is_some()
             || about.ended
             || about.to == me
             || self.working.load(Ordering::Acquire)
@@ -729,16 +746,98 @@ impl Machine {
         (now() >= until.max(self.not_before.load(Ordering::Acquire))).then_some(about.to)
     }
 
-    /// Ends all that goes on with it, before its directory goes.
-    pub fn stop(&self) {
-        self.fail("it is protected no more");
-        self.place.close();
+    #[must_use]
+    pub fn is_given_up(&self) -> bool {
+        lock(&self.held).broken.is_some()
+    }
+
+    /// Everything up to `at` is in the volumes: nothing goes on with this machine from here on, and what is kept of it may be
+    /// removed once this returns. That it is over is on the disk then. This `Machine` is of no more use.
+    pub fn forget(&self, at: At, left: Vec<String>) -> Result<(), NotPromised> {
+        let failed = |error: std::io::Error| NotPromised::No(format!("the disk failed: {error}"));
+        {
+            let mut held = lock(&self.held);
+            if let Some(why) = &held.broken {
+                return Err(NotPromised::No(why.clone()));
+            }
+            let about = self.known.now();
+            if !rules::may_forget(&about.promise(), held.newest, at) {
+                if at.term < about.term {
+                    return Err(NotPromised::Promised(Refused {
+                        why: format!("term {} was promised to {}", about.term, about.to),
+                        term: about.term,
+                        to: about.to,
+                    }));
+                }
+                return Err(NotPromised::No(format!("save {:?} is newer", held.newest)));
+            }
+            // From here on nothing is promised, taken in or answered.
+            self.fail_held(&mut held, "it is protected no more");
+        }
+        // The threads may still be writing down how far the files are. That has to be over first.
         self.pace.hurry(Duration::from_hours(1));
         lock(&self.orders).take();
         let back = lock(&self.back).take();
         if let Some(back) = back {
             let _ = back.join();
         }
+        self.known
+            .change(|about| {
+                about.forgotten = about.forgotten.max(Some(at));
+                about.laid = None;
+                about.left = left;
+            })
+            .map_err(failed)?;
+        self.place.close();
+        Ok(())
+    }
+
+    /// The keeper at `keeper` noted what it was asked to: it need not be told again.
+    pub fn told(&self, ask: Ask, keeper: &str) {
+        let Ask::Forget { token, at, .. } = ask else {
+            return;
+        };
+        let mut held = lock(&self.held);
+        if held.broken.is_some() {
+            return;
+        }
+        // Not if this is no longer what the keepers are told.
+        let _ = self.change(&mut held, |about| {
+            if about.token == token && about.forgotten == Some(at) {
+                about.left.retain(|left| left != keeper);
+            }
+            for past in about.past.iter_mut().filter(|past| past.token == token) {
+                past.left.retain(|left| left != keeper);
+            }
+        });
+    }
+
+    /// A machine that was forgotten begins to be kept again, under another token.
+    pub fn begin_again(&self, token: &str, keepers: &[crate::wire::Keeper]) -> Result<()> {
+        let mut held = lock(&self.held);
+        self.may_write(&held, From::Claim)?;
+        ensure!(
+            self.known.now().forgotten.is_some(),
+            "it is still kept under another token"
+        );
+        self.change(&mut held, |about| {
+            let before = std::mem::replace(&mut about.token, token.to_owned());
+            about.past.push(Past {
+                token: before,
+                left: std::mem::take(&mut about.left),
+            });
+            about.keepers = keepers.to_vec();
+            (about.term, about.to) = (0, String::new());
+            about.ended = false;
+            about.forgotten = None;
+        })?;
+        if let Some(before) = held.connection.take() {
+            let _ = before.stream.shutdown(Shutdown::Both);
+        }
+        // A journal that was made for the old token is not read with the new one.
+        held.journal = None;
+        held.since = Since::Promised(now());
+        Ok(())
     }
 
     #[must_use]
@@ -824,8 +923,9 @@ impl<'a> Intake<'a> {
         }
     }
 
-    /// Takes one frame. Answers with the number of the save up to which all is on the disk, if that is new.
-    pub fn take(&mut self, head: &Head, blocks: Blocks) -> Result<Option<u64>> {
+    /// Takes one frame. What is to be answered, if anything: `Have` with the number of the save up to which all is on the disk
+    /// now, or `End` as it came.
+    pub fn take(&mut self, head: &Head, blocks: Blocks) -> Result<Option<Kind>> {
         let have = match head.kind {
             Kind::Save => {
                 let frame = Frame::new(blocks)?;
@@ -836,7 +936,7 @@ impl<'a> Intake<'a> {
                 }
                 let Some(copying) = &mut self.copying else {
                     self.machine.save(self.from, self.term, frame)?;
-                    return Ok(Some(head.number));
+                    return Ok(Some(Kind::Have));
                 };
                 ensure!(
                     frame.at.term <= self.term
@@ -872,18 +972,19 @@ impl<'a> Intake<'a> {
                     self.machine.name,
                     head.number
                 );
-                Some(head.number)
+                Some(Kind::Have)
             }
             Kind::Beat => {
                 self.speaks();
                 None
             }
             Kind::End => {
-                if let From::Monitor(number) = self.from {
-                    self.machine.ended(number)?;
-                    crate::say!("{}: it ended with save {}", self.machine.name, head.number);
-                }
-                None
+                let From::Monitor(number) = self.from else {
+                    bail!("an end belongs to no fetch");
+                };
+                self.machine.ended(number)?;
+                crate::say!("{}: it ended with save {}", self.machine.name, head.number);
+                Some(Kind::End)
             }
             kind => bail!("a {kind:?} is nothing a monitor says"),
         };
@@ -943,9 +1044,4 @@ pub fn send_since(machine: &Machine, after: Option<At>, to: &mut TcpStream) -> R
         return Ok(());
     }
     machine.copy_to(to)
-}
-
-/// Tells a connection how far the disk is.
-pub fn have(to: &mut TcpStream, number: u64) -> Result<()> {
-    Ok(to.write_all(&word(Kind::Have, number))?)
 }

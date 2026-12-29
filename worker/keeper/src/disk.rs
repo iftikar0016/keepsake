@@ -34,6 +34,15 @@ pub trait Place: Send + Sync {
     fn create(&self, name: &str, size: u64, through: bool) -> io::Result<Arc<dyn File>>;
     fn remove(&self, name: &str) -> io::Result<()>;
     fn names(&self) -> io::Result<Vec<String>>;
+    /// Removes everything except the files whose names begin so.
+    fn empty_but(&self, kept: &str) -> io::Result<()> {
+        for name in self.names()? {
+            if !name.starts_with(kept) {
+                self.remove(&name)?;
+            }
+        }
+        Ok(())
+    }
     /// Makes the directory `to` with links to files of this place under other names, and with new files.
     fn hand_out(
         &self,
@@ -90,6 +99,16 @@ impl Dir {
             }
         }
         Ok(Self(path, AtomicBool::new(false)))
+    }
+
+    /// What was handed out for a claim is no longer to be opened. Whoever has it open keeps it.
+    fn take_back(&self) -> io::Result<PathBuf> {
+        self.is_open()?;
+        let all = self.0.join("claims");
+        match fs::remove_dir_all(&all) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(all),
+        }
     }
 
     fn is_open(&self) -> io::Result<()> {
@@ -168,19 +187,23 @@ impl Place for Dir {
         Ok(names)
     }
 
+    fn empty_but(&self, kept: &str) -> io::Result<()> {
+        self.take_back()?;
+        for name in self.names()? {
+            if !name.starts_with(kept) {
+                self.remove(&name)?;
+            }
+        }
+        Ok(())
+    }
+
     fn hand_out(
         &self,
         to: &str,
         links: &[(String, String)],
         files: &[(String, Vec<u8>)],
     ) -> io::Result<PathBuf> {
-        self.is_open()?;
-        let all = self.0.join("claims");
-        // What was handed out for a claim before is no longer to be opened. Whoever has it open keeps it.
-        match fs::remove_dir_all(&all) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
+        let all = self.take_back()?;
         let dir = all.join(to);
         fs::DirBuilder::new()
             .recursive(true)

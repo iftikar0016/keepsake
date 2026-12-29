@@ -54,6 +54,27 @@ pub fn may_replace(now: &Promise, heard_in: u64, newest: Option<At>, at: At) -> 
     heard_in == now.term && at.term <= heard_in && newest.is_none_or(|newest| at > newest)
 }
 
+/// Whether a keeper may forget a machine whose monitor, or a claim, says that everything up to `at` is in its volumes. Not if
+/// it promised a later term, since another server may run the machine by then, and not if it has something newer: that word
+/// was under way for a while, and the machine went on.
+#[must_use]
+pub fn may_forget(now: &Promise, newest: Option<At>, at: At) -> bool {
+    at.term >= now.term && newest <= Some(at)
+}
+
+/// Whether nothing goes on from what the keepers have, since everything that was ever confirmed is in the volumes. Asked of two
+/// keepers that promised, each with its newest save and the one it forgot the machine at. That one of them forgot is not
+/// enough: a monitor that two did not answer goes on, and has its next saves confirmed by the other two.
+#[must_use]
+pub fn is_over(promised: &[(Option<At>, Option<At>)]) -> bool {
+    let newest = promised.iter().filter_map(|(newest, _)| *newest).max();
+    let forgotten = promised
+        .iter()
+        .filter_map(|(_, forgotten)| *forgotten)
+        .max();
+    forgotten.is_some() && forgotten >= newest
+}
+
 /// What a claim goes on from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum From {

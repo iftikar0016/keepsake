@@ -108,6 +108,22 @@ pub struct About {
     pub turn: u64,
     /// The save they are laid up to. None: there never was a whole copy.
     pub laid: Option<At>,
+    /// The machine was forgotten, and there was no whole copy since: everything up to this save is in its volumes.
+    #[serde(default)]
+    pub forgotten: Option<At>,
+    /// Where the keepers listen that are still to be told so.
+    #[serde(default)]
+    pub left: Vec<String>,
+    /// From when the machine was protected before.
+    #[serde(default)]
+    pub past: Vec<Past>,
+}
+
+/// A token that opens nothing any more: all that was kept under it is in the volumes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Past {
+    pub token: String,
+    pub left: Vec<String>,
 }
 
 impl About {
@@ -220,6 +236,8 @@ impl Settling {
                 about.laid = Some(self.at);
                 about.turn = self.turn;
                 about.shape = self.shape;
+                about.forgotten = None;
+                about.left.clear();
             })?;
             states.turn();
         }
@@ -324,6 +342,10 @@ impl Store {
     }
 
     fn empty(place: Arc<dyn Place>, known: Known) -> io::Result<Self> {
+        if known.now().laid.is_none() {
+            // Nothing of it counts: a machine that was forgotten, or a first copy that never was whole.
+            place.empty_but("about-")?;
+        }
         let known = Arc::new(known);
         let back = Back {
             states: Arc::new(Mutex::new(Slots::open(&place, "state")?)),

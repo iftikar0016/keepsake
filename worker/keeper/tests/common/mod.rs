@@ -25,6 +25,12 @@ impl Dice {
     }
 }
 
+/// A port that nobody listens on: others test on the same computer.
+pub fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
 /// One server's keeper.
 pub struct Server {
     pub name: String,

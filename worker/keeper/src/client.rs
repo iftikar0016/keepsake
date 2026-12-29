@@ -17,6 +17,12 @@ const MOST: u64 = 16 << 20;
 #[derive(Debug, Clone)]
 pub struct Client(PathBuf);
 
+/// The error of a claim for a machine that is kept no more: everything it wrote is in its volumes, and it starts from there.
+/// `error.is::<Dropped>()` tells it from the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the machine is protected no more, and everything it wrote is in its volumes")]
+pub struct Dropped;
+
 /// What a machine goes on from: `Answer::Claimed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claimed {
@@ -68,12 +74,13 @@ impl Client {
                 token,
                 keepers,
             }),
+            Answer::Dropped => Err(Dropped.into()),
             answer => bail!("the keeper answered with {answer:?}"),
         }
     }
 
-    /// The machine is protected no more, or is no more. The other keepers are told too, those that cannot be reached now as
-    /// soon as they can.
+    /// The machine is protected no more, or is no more, and everything it wrote is in its volumes. Done once two keepers noted
+    /// it: an error means that this one has, and that it is to be asked again. The third is told as soon as it can be.
     pub fn forget(&self, machine: &str) -> Result<()> {
         let machine = machine.to_owned();
         match self.ask(&Ask::Drop { machine }, Duration::from_secs(30))? {

@@ -602,6 +602,9 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
         shape: Shape::default(),
         turn: 0,
         laid: None,
+        forgotten: None,
+        left: Vec::new(),
+        past: Vec::new(),
     };
     let mut trial = Trial {
         dice: Dice(seed * 2 + 1),
