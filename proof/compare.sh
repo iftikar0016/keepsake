@@ -19,7 +19,8 @@ for round in $(seq "$rounds"); do
   each "sudo sh -c 'echo 1 > /proc/sys/kernel/sysrq; while [ \$(date +%s%N) -lt $at ]; do :; done; echo b > /proc/sysrq-trigger'" > /dev/null 2>&1 & sleep 10
   kill $load $bank 2> /dev/null || true; until_all "save "
   for machine in memory bank; do
-    id=MACHINE_$machine; for server in "${servers[@]}"; do ssh "${NODES[$server]}" "sudo ./pages ${!id}" > "pages.$machine.$server"; done
+    # Twice: the last save may have reached one keeper only. The first claim that asks it brings the others up to that one.
+    id=MACHINE_$machine; for _ in 1 2; do for server in "${servers[@]}"; do ssh "${NODES[$server]}" "sudo ./pages ${!id}" > "pages.$machine.$server"; done; done
     first=pages.$machine.${servers[0]}; differ=0
     for server in "${servers[@]:1}"; do differ=$((differ + $(diff "$first" "pages.$machine.$server" | grep -c "^[<>]" || true))); done
     echo "$round $machine: $(head -1 "$first"), $(grep -c "^page" "$first") pages, $(sed -n 's/^disk 0: \([0-9]* sectors\).*/\1/p' "$first") of its disk: $differ differ"
