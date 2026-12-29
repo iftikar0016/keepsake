@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,8 @@ use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused,
 
 /// The last saves stay in memory up to this size, for a keeper that is a few behind.
 const RECENT: usize = 32 << 20;
+/// The most that waits for a monitor that stands by. One further behind is left, and begins anew.
+const ROW: usize = 256 << 20;
 /// How much of a full copy is written before it is flushed: so the last flush, for which saves wait, is short.
 const COPIED: u64 = 64 << 20;
 /// What one half of the journal holds is brought to the disk while the other fills, spread out until that one is so full (of a
@@ -134,6 +136,34 @@ struct Connection {
     spoke: bool,
 }
 
+/// A monitor that stands by, as the thread that writes saves down knows it: it never waits for it.
+struct Follower {
+    to: Sender<Arc<Frame>>,
+    /// The bytes that wait for it.
+    waiting: Arc<AtomicUsize>,
+}
+
+/// The saves that follow, for as long as their row does not break. Then this ends.
+pub struct Following {
+    /// The file of the machine's memory, with every save up to `at` in it.
+    pub memory: PathBuf,
+    pub at: At,
+    frames: Receiver<Arc<Frame>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Following {
+    /// Hands each save to `pass`, until that fails or the row breaks.
+    pub fn each(self, mut pass: impl FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        for frame in self.frames {
+            pass(frame.bytes())?;
+            self.waiting
+                .fetch_sub(frame.bytes().len(), Ordering::AcqRel);
+        }
+        Ok(())
+    }
+}
+
 /// What a claim got.
 #[derive(Debug, Clone)]
 pub struct Claimed {
@@ -151,6 +181,7 @@ struct Held {
     recent_size: usize,
     connection: Option<Connection>,
     connections: u64,
+    followers: Vec<Follower>,
     /// Claimed for this server, and no monitor has opened it yet.
     claimed: Option<Claimed>,
     since: Since,
@@ -265,6 +296,7 @@ impl Machine {
                 recent: recent.into(),
                 connection: None,
                 connections: 0,
+                followers: Vec::new(),
                 claimed: None,
                 since: Since::Started(now()),
                 damaged,
@@ -339,6 +371,7 @@ impl Machine {
         }
         held.newest = None;
         held.claimed = None;
+        held.followers.clear();
         if let Some(connection) = held.connection.take() {
             let _ = connection.stream.shutdown(Shutdown::Both);
         }
@@ -596,6 +629,11 @@ impl Machine {
                     held.recent_size -= old.bytes().len();
                 }
             }
+            held.followers.retain(|follower| {
+                let bytes = frame.bytes().len();
+                follower.waiting.fetch_add(bytes, Ordering::AcqRel) + bytes <= ROW
+                    && follower.to.send(frame.clone()).is_ok()
+            });
             for order in written.orders(&frame) {
                 self.order(order)?;
             }
@@ -648,7 +686,33 @@ impl Machine {
         held.damaged = None;
         held.recent.clear();
         held.recent_size = 0;
+        // Other files hold the machine now, and no save leads to them from the one before.
+        held.followers.clear();
         Ok(())
+    }
+
+    /// For a monitor that stands by: the machine's memory, and every save after it.
+    pub fn follow(&self) -> Result<Following> {
+        let (to, frames) = channel();
+        let waiting = Arc::<AtomicUsize>::default();
+        let at = {
+            let mut held = lock(&self.held);
+            let at = held.newest.context("there is no whole copy here")?;
+            let waiting = waiting.clone();
+            held.followers.push(Follower { to, waiting });
+            at
+        };
+        // On the list first: what is laid from here on may be in the file or not, and comes as a frame in any case. What came
+        // before is laid once this is answered.
+        let (done, wait) = channel();
+        self.order(Order::Memory(done))?;
+        let memory = wait.recv().context("the files are given up")??;
+        Ok(Following {
+            memory,
+            at,
+            frames,
+            waiting,
+        })
     }
 
     #[must_use]
@@ -847,6 +911,7 @@ impl Machine {
         }
         // A journal that was made for the old token is not read with the new one.
         held.journal = None;
+        held.followers.clear();
         held.since = Since::Promised(now());
         Ok(())
     }

@@ -32,6 +32,13 @@ service Vmm {
   // Ends that: what its disks were told to write since is written to them
   // first.
   rpc Unprotect(UnprotectRequest) returns (Busy);
+  // Has a spare vmm stand by for a protected machine that runs on another
+  // server: it follows the machine's saves, so that it can go on with it at
+  // once. Answers at once; Busy.standby says how far it is.
+  rpc Standby(StandbyRequest) returns (Busy);
+  // Goes on with the machine it stands by for, from the save claimed. Without
+  // a standby that is ready it takes as long as a start from that save.
+  rpc GoOn(GoOnRequest) returns (Busy);
   rpc Telemetry(TelemetryRequest) returns (stream TelemetryBatch);
 }
 
@@ -88,6 +95,8 @@ message Busy {
   bool faulted = 9;
   // Set while the machine is protected.
   optional KeptNow kept = 10;
+  // Set while this vmm stands by for the machine, which runs elsewhere.
+  optional StandbyNow standby = 11;
 }
 
 // What a vmm builds a machine as; a saved state only fits a machine built
@@ -320,6 +329,28 @@ message ProtectRequest {
 }
 
 message UnprotectRequest {}
+
+message StandbyRequest {
+  virtax.machine.Machine machine = 1;
+  // As for a start of the machine here, without kept: its taps are opened,
+  // its volumes are left alone.
+  Fittings fittings = 2;
+  // The socket of this server's keeper.
+  string keeper = 3;
+}
+
+message GoOnRequest {
+  // With goes_on.
+  Kept kept = 1;
+}
+
+message StandbyNow {
+  // The newest save it has whole.
+  uint64 term = 1;
+  uint64 save = 2;
+  // Whether it can go on with the machine at once.
+  bool ready = 3;
+}
 
 // How a machine is protected.
 message Kept {

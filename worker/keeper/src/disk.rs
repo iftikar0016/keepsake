@@ -50,6 +50,10 @@ pub trait Place: Send + Sync {
         links: &[(String, String)],
         files: &[(String, Vec<u8>)],
     ) -> io::Result<PathBuf>;
+    /// Where a file of this name is, for others to open.
+    fn path(&self, name: &str) -> PathBuf {
+        PathBuf::from(name)
+    }
     /// The machine is dropped. Its directory may soon be another one's: nothing is made or removed in it from here on.
     fn close(&self) {}
 }
@@ -162,6 +166,10 @@ impl Place for Dir {
         made.file.sync_all()?;
         fs::File::open(&self.0)?.sync_all()?;
         Ok(Arc::new(made))
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
     }
 
     fn close(&self) {

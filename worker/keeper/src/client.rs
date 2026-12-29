@@ -103,6 +103,19 @@ impl Client {
         Ok(Watch(stream))
     }
 
+    /// Follows a machine that runs elsewhere: the file of its memory, the save that is whole in it, and the connection on which
+    /// every later save comes as a frame. To be read from the start: whoever is slow is left behind, and the connection ends.
+    pub fn follow(&self, machine: &str) -> Result<(PathBuf, At, UnixStream)> {
+        let machine = machine.to_owned();
+        let mut stream = self.connect()?;
+        stream.write_all(&says(Kind::Ask, 0, &Ask::Follow { machine }))?;
+        match answer(&mut stream).context("the keeper did not answer")? {
+            Answer::Following { memory, at } => Ok((memory.into(), at, stream)),
+            Answer::No { why } => bail!("the keeper says no: {why}"),
+            answer => bail!("the keeper answered with {answer:?}"),
+        }
+    }
+
     fn connect(&self) -> Result<UnixStream> {
         UnixStream::connect(&self.0)
             .with_context(|| format!("no keeper listens on {}", self.0.display()))

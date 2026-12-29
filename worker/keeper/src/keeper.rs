@@ -569,6 +569,10 @@ impl Keeper {
                     }
                     continue;
                 }
+                Ok(Ask::Follow { machine }) => match self.pass_to(&machine, &mut stream) {
+                    Ok(()) => break,
+                    Err(error) => Err(error),
+                },
                 Ok(ask) => self.answer_worker(ask),
                 Err(error) => Err(error),
             };
@@ -580,6 +584,33 @@ impl Keeper {
             }
         }
         let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    /// Passes every save of the machine on to a monitor that stands by, until one of the two has enough.
+    fn pass_to(&self, machine: &str, stream: &mut UnixStream) -> Result<()> {
+        let machine = self
+            .machine(machine)
+            .context("this keeper has nothing of that machine")?;
+        let following = machine.follow()?;
+        stream.set_write_timeout(Some(ANSWER))?;
+        let answer = Answer::Following {
+            memory: following.memory.display().to_string(),
+            at: following.at,
+        };
+        let at = following.at;
+        crate::say!("{}: a monitor stands by, from {at:?} on", machine.name);
+        let passed = stream
+            .write_all(&says(Kind::Answer, 0, &answer))
+            .and_then(|()| following.each(|frame| stream.write_all(frame)));
+        crate::say!(
+            "{}: a monitor stands by no more: {}",
+            machine.name,
+            passed.map_or_else(
+                |error| error.to_string(),
+                |()| "its row of saves broke".into()
+            )
+        );
+        Ok(())
     }
 
     fn answer_worker(&self, ask: Ask) -> Result<Answer> {
