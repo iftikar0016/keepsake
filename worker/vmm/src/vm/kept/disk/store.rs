@@ -46,10 +46,15 @@ struct Told {
     bytes: usize,
     confirmed: u64,
     back: Option<Back>,
+    /// How many ways back were begun.
+    backs: u64,
 }
 
 /// The way back into the volume, begun while the machine goes on.
 struct Back {
+    number: u64,
+    /// All that was written before it began is in the volume.
+    through: bool,
     /// The sectors written since it began.
     since: Map,
     /// The first save sealed since: it and those before it have all that was written before.
@@ -233,11 +238,15 @@ impl Store {
         None
     }
 
-    /// Begins the way back while the machine goes on: what is written from now on is noted by itself. Returns what was
-    /// written before, since the machine began to be kept.
-    pub fn begin_back(&self) -> Map {
+    /// Begins the way back while the machine goes on: what is written from now on is noted by itself. Returns its number, and
+    /// what was written before, since the machine began to be kept.
+    pub fn begin_back(&self) -> (u64, Map) {
         let mut told = locked(&self.told);
+        told.backs += 1;
+        let number = told.backs;
         told.back = Some(Back {
+            number,
+            through: false,
             since: Map::new(self.sectors),
             first: None,
         });
@@ -248,7 +257,16 @@ impl Store {
             before.set(start, upto - start);
             at = upto;
         }
-        before
+        (number, before)
+    }
+
+    /// What was written before the way back of this number began is in the volume.
+    pub fn back_is_through(&self, number: u64) {
+        if let Some(back) = &mut locked(&self.told).back
+            && back.number == number
+        {
+            back.through = true;
+        }
     }
 
     /// Whether everything written before the way back began is in a confirmed save.
@@ -258,11 +276,12 @@ impl Store {
         first.is_some_and(|first| told.confirmed >= first)
     }
 
-    /// What was written since the way back began: `None` when it did not.
+    /// What was written since the way back began, if all from before is in the volume: `None` when it is not.
     pub fn since(&self) -> Option<Map> {
         locked(&self.told)
             .back
             .as_ref()
+            .filter(|back| back.through)
             .map(|back| back.since.copy())
     }
 

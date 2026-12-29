@@ -1453,3 +1453,27 @@ fn what_a_keeper_handed_over_is_settled_too() {
         }
     }
 }
+
+/// The way back is begun a second time, by one who asks again, and is not through when the disk is settled.
+#[test]
+fn a_way_back_begun_twice_leaves_nothing_out() {
+    let mut alone = Alone::new();
+    let (header, status) = ((HEADERS, 16, 0), (STATUSES, 1, 2));
+    let user = alone.machine.user(0);
+    user.memory
+        .write_slice(&stamp(5, 1), user.at(DATA))
+        .unwrap();
+    assert_eq!(alone.ask(1, 5, &[header, (DATA, 512, 0), status]), Some(1));
+    let kept = alone.disk.kept().unwrap();
+    std::thread::scope(|scope| {
+        let ahead = scope.spawn(|| kept.settle_ahead());
+        // No save is confirmed: it waits.
+        std::thread::sleep(Duration::from_millis(100));
+        alone.disk.quiesce().unwrap();
+        alone.disk.settle().unwrap();
+        assert!(alone.server.sector(5) == stamp(5, 1), "it is left out");
+        drop(kept.shut().seal(1));
+        kept.let_go(1);
+        ahead.join().unwrap().unwrap();
+    });
+}
