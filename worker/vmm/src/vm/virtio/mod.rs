@@ -5,7 +5,7 @@ mod loop_bench;
 pub mod mem;
 pub mod net;
 pub mod pmem;
-mod ring;
+pub(in crate::vm) mod ring;
 pub mod stand_in;
 #[cfg(test)]
 mod waiting_tests;
@@ -184,6 +184,10 @@ pub enum Unjoined {
     Failed(anyhow::Error),
 }
 
+/// Makes the device that takes over from the one it is given.
+#[cfg(feature = "testing")]
+pub type Make<'a> = dyn FnMut(&dyn Backend) -> anyhow::Result<Box<dyn Backend>> + 'a;
+
 pub trait Backend: Send {
     fn id(&self) -> u16;
     fn class(&self) -> u32;
@@ -222,6 +226,11 @@ pub trait Backend: Send {
     fn save_more(&self, _device: &mut saved::Device) {}
     fn restore_more(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// The open queues of a net's tap, for another device of the same net to go on with. The device that gave them away is
+    /// then only to be stopped and dropped.
+    fn taps(&self) -> Option<Arc<tap::Queues>> {
+        None
     }
     /// The device as a protected machine's saver sees it: `None` for one that cannot be saved while it goes on. The same one
     /// for as long as the device is there, whether or not its driver started it.
@@ -1299,6 +1308,24 @@ impl Function for Transport {
 
     fn thaw(&mut self) {
         Self::thaw(self);
+    }
+
+    #[cfg(feature = "testing")]
+    fn exchange(
+        &mut self,
+        make: &mut Make<'_>,
+    ) -> anyhow::Result<Option<Arc<dyn super::kept::gate::Kept>>> {
+        Self::quiesce(self)?;
+        let mut more = saved::Device::default();
+        self.backend.save_more(&mut more);
+        let mut other = make(&*self.backend)?;
+        other.restore_more(&more)?;
+        self.backend = other;
+        if let Some(positions) = self.held.take() {
+            self.start(Activated::FromState, &positions)
+                .map_err(|(Unstarted::Queues(error) | Unstarted::Backend(error))| error)?;
+        }
+        Ok(self.backend.kept())
     }
 
     fn save(&mut self) -> anyhow::Result<saved::Device> {
