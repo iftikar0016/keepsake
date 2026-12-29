@@ -8,14 +8,17 @@
 # that is held open from the first moment to the last.
 set -Eeuo pipefail; trap 'echo "here.sh stopped at line $LINENO" >&2' ERR; cd "$(dirname "$0")/.."
 [ -e /dev/kvm ] || { echo "this computer has no /dev/kvm"; exit 1; }
+# The guest's kernel is the one virtax 0.1.26 comes with.
+kernel=$PWD/target/keepsake/bzImage; is_kernel() { echo "3761f715fc7f8e49eb4c821bfccde49d72b8faa4abf1356f13c01c6aab4b539c  $kernel" | sha256sum --check "$@"; }
+is_kernel --status 2> /dev/null || { mkdir -p "${kernel%/*}"
+  curl -fsSL https://storage.googleapis.com/virtax-releases/releases/0.1.26/virtax-guest-x86_64.tar.gz | tar xz -C "${kernel%/*}" ./bzImage; is_kernel --quiet; }
 echo "building the monitor, the keeper and the tests"
-guest=$(worker/vmm/try/guest target/virtax-try/guest | tail -n 1)
 program() { sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1; }
 keeper=$(cargo build --quiet --profile quick -p virtax-keeper --message-format=json | program)
 kept=$(cargo test --quiet --profile quick -p virtax-vmm --test kept --no-run --message-format=json | grep '"kind":\["test"\]' | program)
 run() { # run NAME WHAT: one test, with what it measured
   [[ "$1" == *"$only"* ]] || return 0; echo; echo "$2"; local said; said=$(mktemp)
-  sudo env VIRTAX_TRY_KERNEL="${guest% *}" VIRTAX_TRY_KEEPER="$keeper" "$kept" --ignored --nocapture --exact "$1" > "$said" 2>&1 || { tail -n 40 "$said"; echo "FAILED: $1"; exit 1; }
+  sudo env VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_KEEPER="$keeper" "$kept" --ignored --nocapture --exact "$1" > "$said" 2>&1 || { tail -n 40 "$said"; echo "FAILED: $1"; exit 1; }
   sed -n 's/^virtax-try: /  /p' "$said"; echo "  and the guest found nothing wrong"; rm -f "$said"; }
 only=${1:-}
 run a_protected_machine_goes_on_wherever_its_monitor_dies "its monitor is killed 30 times, and a new one goes on from what the keepers have"
