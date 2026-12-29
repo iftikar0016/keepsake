@@ -795,6 +795,15 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
     // Its last save is with its keepers, for what its disk was told.
     let claimed = trial.keeper(2).claim(NAME, None, WITHIN).unwrap();
     assert!(claimed.at.save > 0);
+    // Started again it is not protected, and heard at once.
+    trial.heard.cut_off();
+    trial.heard.starts_again();
+    monitor
+        .client
+        .start(StartRequest::default())
+        .await
+        .unwrap_or_else(|error| panic!("{error}\n{}", trial.logs()));
+    trial.goes_on("a start after its end").await;
     drop((trial.keepers, trial.net));
 }
 

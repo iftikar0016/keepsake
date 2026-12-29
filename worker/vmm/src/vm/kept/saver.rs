@@ -257,6 +257,8 @@ impl Saver {
             self.links.end(last, FORGET),
             "two keepers did not write down within {FORGET:?} that the machine ended"
         );
+        // All of it is confirmed, and this vmm's next run may be one that nobody saves.
+        self.links.let_out();
         Ok(())
     }
 
