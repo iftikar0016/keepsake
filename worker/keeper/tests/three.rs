@@ -874,6 +874,44 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         sleep(ms(5));
     }
     again("four").kill();
+
+    // A claim found it over, but no second keeper noted that, and the claim's server was gone. The two others go on, and the
+    // first follows them again.
+    let monitor = again("five");
+    last(&monitor);
+    monitor.kill();
+    let promise = Ask::Promise {
+        machine: "m".into(),
+        token: "five".into(),
+        term: 2,
+        to: "a".into(),
+        begin: false,
+        silent: false,
+    };
+    assert_eq!(ask(&cluster.at(1), &promise).0, Kind::Answer);
+    let of_the_claim = At {
+        term: 2,
+        save: u64::MAX,
+    };
+    assert_eq!(forget(0, "five", of_the_claim), "dropped");
+    kill(0);
+    cluster.run(1);
+    cluster.goes_on("a claim by the two that did not note it");
+    cluster.start(0);
+    let whole = |server: usize, what: &str| {
+        let start = Instant::now();
+        let is_whole = || {
+            let state = cluster.client(server).state().unwrap();
+            state.iter().any(|it| it.whole)
+        };
+        while !is_whole() {
+            assert!(start.elapsed() < ms(5000), "{what}");
+            sleep(ms(5));
+        }
+    };
+    whole(0, "the one that noted it refuses the monitor");
+    let monitor = cluster.monitors.lock().unwrap().last().unwrap().clone();
+    assert!(!monitor.over());
 }
 
 /// What a keeper lost it does not say it never had, however often it starts and whoever spoke to it since.

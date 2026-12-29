@@ -410,7 +410,10 @@ impl Machine {
         }
         let about = self.known.now();
         let opens = rules::may_open(&about.promise(), open.term, &open.on);
-        let over = about.forgotten.is_some_and(|at| at.save == u64::MAX);
+        // A claim that found it over speaks for its term: in a later one it was asked again, and goes on.
+        let over = about
+            .forgotten
+            .is_some_and(|at| at.save == u64::MAX && at.term >= open.term);
         if opens == Opens::Refused || over {
             return Err(NotOpened::Refused(Refused {
                 why: if over {
