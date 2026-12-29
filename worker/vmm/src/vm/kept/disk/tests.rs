@@ -638,15 +638,12 @@ struct Save {
     positions: Vec<Option<Position>>,
     under_way: Vec<Vec<u16>>,
     writes: Vec<Write>,
-    shut: Duration,
 }
 
 fn save(machine: &Machine, kept: &dyn Kept, number: u64) -> Save {
     let mut memory = vec![0; MEMORY];
     let _still = machine.still.write().unwrap();
-    let began = Instant::now();
     let mut closed = kept.shut();
-    let shut = began.elapsed();
     machine
         .memory
         .read_slice(&mut memory, GuestAddress(0))
@@ -656,7 +653,6 @@ fn save(machine: &Machine, kept: &dyn Kept, number: u64) -> Save {
         positions: closed.positions(),
         under_way: closed.under_way(),
         writes: closed.seal(number).writes,
-        shut,
     }
 }
 
@@ -844,6 +840,14 @@ fn helper_monitor() {
     };
     disk.activate(activation).unwrap();
     machine.calls.iter().for_each(|call| call.write(1).unwrap());
+    let asked = || -> Vec<Made> {
+        (0..QUEUES)
+            .flat_map(|queue| (0..SLOTS).map(move |slot| (queue, slot)))
+            .map(|(queue, slot)| machine.user(queue).made(slot))
+            .filter(|made| made.kind != 0)
+            .collect()
+    };
+    let before = asked();
     let users = machine.run();
     let kept = disk.kept().unwrap();
     let mut journal = std::fs::File::create(at.join("journal")).unwrap();
@@ -853,6 +857,11 @@ fn helper_monitor() {
         std::io::Write::write_all(&mut journal, &save.bytes()).unwrap();
         kept.let_go(number);
         assert!(!users.iter().any(JoinHandle::is_finished));
+        if number == 25 {
+            let still = asked();
+            let left = before.iter().find(|made| still.contains(made));
+            assert_eq!(left, None, "asked before the save and never answered");
+        }
         assert_eq!(
             machine.late.load(Ordering::SeqCst),
             0,
@@ -867,7 +876,7 @@ fn a_vmm_killed_at_any_time_leaves_exact_saves() {
         std::env::var("VIRTAX_TRY_ROUNDS").map_or(10, |rounds| rounds.parse().unwrap());
     let server = Server::start(true);
     let copy = Copy::new(&server);
-    let (mut saves, mut again, mut longest, mut shuts) = (0, 0, Duration::ZERO, Vec::new());
+    let (mut saves, mut again) = (0, 0);
     for round in 0..rounds {
         let mut child = helper(&server, "helper_monitor");
         std::thread::sleep(Duration::from_millis(150 + round * 37 % 100));
@@ -896,13 +905,8 @@ fn a_vmm_killed_at_any_time_leaves_exact_saves() {
         exact(&save.memory, view(&server, &copy));
         saves += newest + 1;
         again += save.under_way.iter().map(Vec::len).sum::<usize>();
-        for save in &all {
-            shuts.push(save.shut);
-            longest = longest.max(save.shut);
-        }
         std::fs::write(server.at("state"), save.bytes()).unwrap();
     }
-    shuts.sort();
     eprintln!("{rounds} kills, {saves} saves, {again} requests done again");
     assert!(again > 0 && saves > rounds as usize);
     assert_eq!(
