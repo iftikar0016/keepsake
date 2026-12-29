@@ -233,6 +233,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         Ok(())
     }
 
+    /// Whether this worker's keeper has anything of machine `id`.
+    async fn keeper_has(&self, id: &MachineId) -> anyhow::Result<bool> {
+        match self.keeper(&Ask::State).await? {
+            Answer::State { machines } => Ok(machines.iter().any(|kept| kept.machine == id.0)),
+            other => bail!("its keeper does not say what it has: {other:?}"),
+        }
+    }
+
     /// Whether this worker's keeper has machine `id` whole. One it never had whole was never protected.
     async fn has_whole(&self, id: &MachineId) -> anyhow::Result<bool> {
         match self.keeper(&Ask::State).await? {
@@ -1061,6 +1069,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     /// Makes a machine that runs here as protected as it is wanted.
+    /// Whether machine `id`, which runs here, is protected as far as anybody knows: the cluster, this worker, or the keeper,
+    /// which may have heard that it has the machine whole before this worker did.
+    async fn is_promised(&self, id: &MachineId, kept: &Protected) -> anyhow::Result<bool> {
+        Ok(match self.shared.kept_here(id) {
+            _ if kept.term > 0 => true,
+            Some(true) => true,
+            Some(false) => self.shared.has_whole(id).await?,
+            None => false,
+        })
+    }
+
     pub(super) async fn keep_protected(
         &mut self,
         id: &MachineId,
@@ -1070,6 +1089,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         };
         let now = self.kept_now().await?;
+        if now.is_none() && self.is_promised(id, kept).await? {
+            // Its vmm may be building the guest's next run. Whoever takes that for a machine that is not kept begins with it
+            // anew, or has its keepers forget it, and everything it wrote since is lost. So it is asked until it says so.
+            // Only when it was to be protected no more may it have done that already, and then its keeper has nothing of it.
+            if !kept.ending || self.shared.keeper_has(id).await? {
+                bail!(
+                    "its vmm does not say that it keeps the machine, which is protected: it is asked again"
+                );
+            }
+        }
         if kept.ending {
             return self.unprotect(id, wanted, now.is_some()).await;
         }
@@ -1093,7 +1122,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Ok(());
             }
             Some(now) => now.term,
-            None => self.begin(id, wanted, kept).await?,
+            None => self.begin(id, kept).await?,
         };
         if let Some(running) = &self.running {
             self.shared.watch_vmm(id, &running.socket);
@@ -1133,16 +1162,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     /// Has the machine's vmm begin to save it. Answers the term, once two keepers have the first save.
-    async fn begin(
-        &mut self,
-        id: &MachineId,
-        wanted: &Machine,
-        kept: &Protected,
-    ) -> anyhow::Result<u64> {
-        // The vmm writes to the volumes itself now, whatever the cluster was told before.
-        if kept.term > 0 {
-            self.shared.stands_still_no_more(id, wanted).await?;
-        }
+    async fn begin(&mut self, id: &MachineId, kept: &Protected) -> anyhow::Result<u64> {
         let keepers =
             kept.keepers
                 .iter()
@@ -1203,7 +1223,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Err(error) = begun {
             // Only a vmm that says it does not keep the machine writes to the volumes itself: then what the keepers have
             // is old, and must never be gone on from.
-            if self.kept_now().await?.is_none() {
+            if self.kept_now().await?.is_none() && !self.shared.has_whole(id).await? {
                 self.shared.forget_kept(id).await?;
             }
             return Err(error);
@@ -1413,7 +1433,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 keepers,
             }) if at.save > 0 => {
                 let dir = PathBuf::from(dir);
-                let standing = self.standing_for(id, wanted, &token).await;
+                let standing = self.standing_for(id, wanted, &token).await?;
                 // Its taps are there: what is sent to it waits on them from now on, while its disks are still being opened.
                 let pointed = standing.is_some()
                     && self

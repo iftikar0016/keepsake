@@ -1478,6 +1478,15 @@ async fn open_connections_told_before_a_takeover_are_known_before_the_machine_ru
             }
         };
         tokio::join!(three.goes_to(1), trying);
+        if refuses {
+            // The vmm that fails to start it counts as one that has it.
+            three
+                .until("it was started again", |_| {
+                    let events = starts.events.lock().unwrap();
+                    events.iter().filter(|did| *did == "start").count() > 1
+                })
+                .await;
+        }
         let events = starts.events.lock().unwrap().clone();
         let mut known = false;
         for did in &events {
@@ -1713,6 +1722,8 @@ async fn a_storage_server_that_started_again_follows_the_disks_of_kept_machines_
         .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(follows(&three), before + 1, "and once");
+    three.end().await;
+}
 
 /// What a machine's init is told, as a new reading of the machine's record has it: the environment in it is in another order
 /// each time.
@@ -1750,9 +1761,6 @@ async fn a_takeover_agreed_only_at_the_second_try_goes_on_in_the_copy_that_stood
     three.change(|m| m.begin = Some(begins()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     let anew = begins();
-    eprintln!(
-        three.m().begin != Some(anew.clone())
-    );
     three.sides[1].local.loses_an_answer(anew.clone());
     three.goes_to(1).await;
     assert_eq!(three.m().begin, Some(anew));
@@ -1835,4 +1843,122 @@ async fn the_record_names_a_keeper_that_is_behind_for_seconds_and_only_that_one(
     three.change(|m| m.protected.as_mut().unwrap().behind = vec!["worker-1".into()]);
     three.goes_to(1).await;
     three.end().await;
+}
+
+/// As after a power cut of the worker's server: a copy is written down, and wanted still. There is one then, not two of which
+/// one is known to nobody, and it is what the machine goes on in.
+#[tokio::test]
+async fn a_worker_that_starts_again_with_a_copy_written_down_has_one_and_the_machine_goes_on_in_it()
+{
+    for vmm_lives in [true, false] {
+        let mut three = Three::standing_by().await;
+        three.sides[1].stop().await;
+        if !vmm_lives {
+            three.sides[1].vmm_dies("m");
+        }
+        three.sides[1].start().await;
+        three
+            .until("a new copy is ready", |three| {
+                let shared = three.sides[1].shared.as_ref().unwrap();
+                three.sides[1].standbys("m") == (1, false)
+                    && shared.asked_to_stand_by.lock().unwrap().len() == 1
+            })
+            .await;
+        // As long as it takes for a second one to be made, if any is.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(three.sides[1].standbys("m"), (1, false));
+        three.goes_to(1).await;
+        assert_eq!(three.sides[1].standbys("m"), (0, true));
+        assert_eq!(three.sides[1].vmms("m").len(), 1);
+        assert_eq!(three.sides[1].memory.0.lock().unwrap().regions.len(), 1);
+        three.end().await;
+    }
+}
+
+/// Whatever the books say: a copy that nobody knows any more is ended before the machine is made where it stood by.
+#[tokio::test]
+async fn a_copy_that_was_forgotten_is_ended_before_the_machine_is_made_here() {
+    let mut three = Three::standing_by().await;
+    let shared = Arc::clone(three.sides[1].shared.as_ref().unwrap());
+    let starts = three.sides[1].processes.starts.clone();
+    let forgotten = shared
+        .standbys
+        .lock()
+        .unwrap()
+        .remove(&MachineId::from("m"));
+    three.goes_to(1).await;
+    assert_eq!(three.sides[1].standbys("m"), (0, false));
+    assert_eq!(three.sides[1].vmms("m").len(), 1);
+    assert_eq!(
+        three.sides[1].processes.ended_within.lock().unwrap().len(),
+        1
+    );
+    assert_eq!(*starts.events.lock().unwrap(), ["start"]);
+    drop(forgotten);
+    three.end().await;
+}
+
+/// While its guest starts again, the vmm of a protected machine may say that it keeps nothing. That is no reason to begin with
+/// it anew, nor to have it forgotten, not even when it is being unprotected.
+#[tokio::test]
+async fn a_protected_machine_whose_vmm_does_not_say_so_for_a_while_is_neither_begun_anew_nor_forgotten()
+ {
+    for (ends, written_down) in [(false, true), (false, false), (true, true)] {
+        let three = Three::protected().await;
+        let begun = |three: &Three| {
+            let has = three.keepers.has.lock().unwrap();
+            has.machines
+                .get("m")
+                .map(|saves| (saves.begun.as_ref().unwrap().token.clone(), saves.term))
+        };
+        let before = begun(&three);
+        assert!(before.is_some());
+        let (starts, shared) = (
+            three.sides[0].processes.starts.clone(),
+            Arc::clone(three.sides[0].shared.as_ref().unwrap()),
+        );
+        starts
+            .restarting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if !written_down {
+            // Its keeper heard that it has the machine whole before anybody else did.
+            shared
+                .held
+                .lock()
+                .unwrap()
+                .0
+                .get_mut(&MachineId::from("m"))
+                .unwrap()
+                .kept = Some(false);
+            three.change(|m| m.protected.as_mut().unwrap().term = 0);
+        }
+        if ends {
+            three.change(|m| m.protected.as_mut().unwrap().ending = true);
+        }
+        for _ in 0..10 {
+            shared.look_at_once(&"m".into());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(begun(&three), before);
+            assert!(
+                shared.held.lock().unwrap().0[&MachineId::from("m")]
+                    .kept
+                    .is_some()
+            );
+            assert_eq!(three.term() > 0, written_down);
+        }
+        starts
+            .restarting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        shared.look_at_once(&"m".into());
+        three
+            .until("it goes on as it was", |three| match ends {
+                true => three.m().protected.is_none() && begun(three).is_none(),
+                false => three.term() > 0,
+            })
+            .await;
+        if !ends {
+            assert_eq!(begun(&three), before);
+        }
+        three.end().await;
+    }
 }

@@ -46,8 +46,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let mut ended = 0;
         for socket in sockets {
             let mut orders = crate::vmm::orders(&socket);
-            let Ok(Holding::Machine(held, ..)) = holding(&mut orders).await else {
-                continue;
+            let held = match holding(&mut orders).await {
+                Ok(Holding::Machine(held, ..) | Holding::Standby(held)) => held,
+                Ok(Holding::Nothing) | Err(_) => continue,
             };
             if held != *id {
                 continue;

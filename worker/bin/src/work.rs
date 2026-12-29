@@ -1405,6 +1405,10 @@ struct Shared<C, P: Processes> {
     /// The copies that stand by here for protected machines that run
     /// elsewhere.
     standbys: Mutex<BTreeMap<MachineId, Arc<standby::Standing<P>>>>,
+    /// Each vmm of this worker that was asked to stand by, and for which
+    /// machine, until it ended or runs the machine: whatever else is known of
+    /// it, no such machine is made here while one of them lives.
+    asked_to_stand_by: Mutex<BTreeMap<PathBuf, MachineId>>,
     /// The machines this worker's keeper claimed, and what is made ready of
     /// each while the cluster decides.
     coming_over: Mutex<BTreeMap<MachineId, protect::ComingOver>>,
@@ -4095,6 +4099,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 kept_flows: Mutex::default(),
                 noting_flows: Mutex::default(),
                 standbys: Mutex::default(),
+                asked_to_stand_by: Mutex::default(),
                 coming_over: Mutex::default(),
                 lagging: Mutex::default(),
                 opened_kept: Mutex::default(),
@@ -11401,6 +11406,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // The copy that stood by for it here is the machine's own now: what
         // follows makes nothing for it, and has only its disks to open.
         let mut standing = kept.as_mut().and_then(|kept| kept.standing.take());
+        if kept.is_none() {
+            self.none_stands_by(id).await?;
+        }
         let mut adopted = standing
             .is_some()
             .then(|| lock(&self.held).0.get(id).cloned())
@@ -11556,7 +11564,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .await;
             }
             if let Some(standing) = standing.take() {
-                standing.end(id).await;
+                self.shared.end_stood(id, standing).await;
             }
             if adopted.is_some() {
                 durable::Window::ends(window);
@@ -11610,7 +11618,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Err(refused) = runs::may_start(&self.shared.runs, id, self.toward_here(id)) {
             durable::Window::ends(window);
             if let Some(standing) = standing.take() {
-                standing.end(id).await;
+                self.shared.end_stood(id, standing).await;
             }
             self.give_up_machine(id, Leaving::Stays, VmmLog::Kept)
                 .await?;
