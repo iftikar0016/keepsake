@@ -5456,7 +5456,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .filter(|(id, phase)| {
                 !here.contains(*id)
                     && runs_elsewhere_by_mistake(&state, id, *phase)
-                    && !protect::superseded(&state, id, &node)
+                    && !protect::superseded(&state, id, &node, self.shared.is_kept_here(id))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -9118,7 +9118,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .answer
                     .send(answer.map_err(|error| format!("{error:#}")));
             }
-            Job::Leave if protect::superseded(&self.parts.cluster.state(), id, &self.node()) => {
+            Job::Leave
+                if protect::superseded(
+                    &self.parts.cluster.state(),
+                    id,
+                    &self.node(),
+                    self.shared.is_kept_here(id),
+                ) =>
+            {
                 if let Err(error) = self.leave_to_its_keeper(id).await {
                     tracing::error!(%id, "{error:#}");
                 }

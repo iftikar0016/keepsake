@@ -128,11 +128,15 @@ pub(super) fn kept_ahead(machine: &Machine, node: &NodeName) -> bool {
             .is_some_and(|kept| kept.term > 0 && kept.keepers.contains(node))
 }
 
-/// Whether another worker went on with machine `id`, so that whatever `node` still has of it is nobody's.
-pub(super) fn superseded(state: &State, id: &MachineId, node: &NodeName) -> bool {
+/// Whether another worker went on with machine `id`, so that whatever `node` still has of it is nobody's. `kept`: it is
+/// written down on `node` as kept, which it stays until this worker ends that itself or loses the machine. The one that went
+/// on with it may have stopped or unprotected it since.
+pub(super) fn superseded(state: &State, id: &MachineId, node: &NodeName, kept: bool) -> bool {
     state.machines.get(id).is_some_and(|machine| {
-        machine.protected.as_ref().is_some_and(|kept| kept.term > 0)
-            && machine.on.as_ref().is_some_and(|on| on != node)
+        machine.on.as_ref() != Some(node)
+            && (kept
+                || machine.on.is_some()
+                    && machine.protected.as_ref().is_some_and(|kept| kept.term > 0))
     })
 }
 

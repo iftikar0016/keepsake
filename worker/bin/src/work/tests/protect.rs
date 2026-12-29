@@ -1525,3 +1525,35 @@ async fn a_machine_the_cluster_was_told_of_is_stopped_as_one_though_that_was_not
     stopped(&three).await;
     three.end().await;
 }
+
+/// The machine was stopped where it went on before the server it ran on came back, with a storage server that knows nothing.
+#[tokio::test]
+async fn a_worker_that_comes_back_lets_no_disk_go_of_a_machine_that_went_on_and_stopped_elsewhere()
+{
+    let mut three = Three::standing_by().await;
+    three.goes_to(1).await;
+    stop(&three);
+    three
+        .until("it is stopped there", |three| {
+            three.m().phase == Phase::Stopped
+        })
+        .await;
+    {
+        let mut here = three.sides[0].here.lock().unwrap();
+        here.held.clear();
+        here.released.clear();
+        here.disks.clear();
+        here.dropped.clear();
+    }
+    three.sides[0].start().await;
+    three
+        .until("its disk is given up", |three| {
+            three.sides[0]
+                .disk_orders()
+                .contains(&("give up", String::from("m.root")))
+        })
+        .await;
+    three.nothing_left(0).await;
+    assert_eq!(three.sides[0].drops(), 0);
+    three.end().await;
+}
