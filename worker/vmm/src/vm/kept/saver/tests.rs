@@ -701,29 +701,110 @@ fn nothing_is_let_go_while_only_one_keeper_answers() {
     nothing_wrong(&outside);
 }
 
-/// Rule 5: a vmm that a keeper refuses ends at once, with the exit code that says why.
+/// The end of being kept, as `Vm::unprotect` does it. While two keepers don't forget the machine it goes on protected, and
+/// one that did gets all of it again, as soon as it takes it.
 #[test]
 #[ignore = "needs /dev/kvm"]
-fn a_refused_vmm_ends_at_once() {
+fn a_machine_is_protected_until_two_keepers_forgot_it() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let checked = Arc::new(AtomicU64::new(0));
+    let outside = outside(directory.path(), &checked);
+    let keepers = &outside.keepers;
+    let (mut running, subject) = Running::new(None, None, &outside, 51);
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, keepers)).expect("it starts");
+    saver.protected(SOON).expect("protected");
+
+    // It stands still with nothing of it missing, and goes on.
+    running.stops();
+    saver.last().expect("all of it is confirmed");
+    let whole = keepers
+        .iter()
+        .filter(|keeper| {
+            let has = keeper.has();
+            has.whole
+                && running.differing(&has).is_empty()
+                && sectors(&has) == *lock(&outside.sectors)
+        })
+        .count();
+    assert!(whole >= 2, "{whole} have all of it");
+    running.goes();
+
+    // Only the first forgets it, and doesn't take it again for a while.
+    keepers[0].stubborn.store(true, Ordering::Release);
+    let remember = |all: bool| {
+        keepers[1..]
+            .iter()
+            .for_each(|keeper| keeper.remembers.store(all, Ordering::Release));
+    };
+    remember(true);
+    assert!(saver.forget().is_err());
+    let before = saver.now().confirmed;
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(saver.now().confirmed > before, "it goes on with the others");
+    assert_eq!(keepers[0].has().forgot, 1);
+    assert_eq!(keepers[0].newest(), None);
+    keepers[0].stubborn.store(false, Ordering::Release);
+    assert!(keepers[0].waits_for(before, SOON), "it has all of it again");
+
+    let checks = checked.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(checked.load(Ordering::Relaxed) > checks);
+    remember(false);
+    let _ = running.machine.processors.pause();
+    saver.last().expect("all of it is confirmed");
+    let begun = Instant::now();
+    saver.forget().expect("two forget it");
+    println!("forgotten in {:?}", begun.elapsed());
+    running.goes();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        keepers
+            .iter()
+            .filter(|keeper| keeper.newest().is_none())
+            .count()
+            >= 2
+    );
+    drop(saver);
+    running.stops();
+    nothing_wrong(&outside);
+}
+
+/// Rule 5: a vmm that a keeper refuses ends at once, with the exit code that says why. So does one whose term another vmm
+/// has already saved the machine in.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_vmm_that_is_not_the_one_ends_at_once() {
     const INSIDE: &str = "VIRTAX_TRY_REFUSED";
-    if std::env::var_os(INSIDE).is_some() {
+    if let Ok(how) = std::env::var(INSIDE) {
         let directory = tempfile::tempdir().expect("a directory");
         let outside = outside(directory.path(), &Arc::default());
         let (running, subject) = Running::new(None, None, &outside, 41);
         running.goes();
         let saver = Saver::start(subject, &kept(1, None, &outside.keepers)).expect("it starts");
         saver.protected(SOON).expect("protected");
-        outside.keepers[1].refuses.store(true, Ordering::Release);
+        if how == "twice" {
+            // As if a second vmm had gone on in the same term.
+            outside.keepers[1].has().newest = At {
+                term: 1,
+                save: 1_000_000,
+            };
+            outside.keepers[1].cut();
+        } else {
+            outside.keepers[1].refuses.store(true, Ordering::Release);
+        }
         std::thread::sleep(Duration::from_millis(300));
         std::process::exit(1);
     }
-    let ended = std::process::Command::new(std::env::current_exe().expect("this program"))
-        .args(["--ignored", "--exact"])
-        .arg("vm::kept::saver::tests::a_refused_vmm_ends_at_once")
-        .env(INSIDE, "yes")
-        .status()
-        .expect("it runs");
-    assert_eq!(ended.code(), Some(crate::vm::kept::SUPERSEDED));
+    for how in ["refused", "twice"] {
+        let ended = std::process::Command::new(std::env::current_exe().expect("this program"))
+            .args(["--ignored", "--exact"])
+            .arg("vm::kept::saver::tests::a_vmm_that_is_not_the_one_ends_at_once")
+            .env(INSIDE, how)
+            .status()
+            .expect("it runs");
+        assert_eq!(ended.code(), Some(crate::vm::kept::SUPERSEDED), "{how}");
+    }
 }
 
 /// A page is watched again while the machine runs. What it writes in just that moment is in no log, and must be found all the

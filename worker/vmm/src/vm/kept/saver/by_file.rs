@@ -21,7 +21,7 @@ pub fn listen(vm: &std::sync::Arc<kvm_ioctls::VmFd>, guest: &GuestMemoryMmap, st
             let read = std::fs::read_to_string(&orders).unwrap_or_default();
             read.trim().to_owned()
         };
-        for term in 1.. {
+        loop {
             let order = read();
             let words: Vec<&str> = order.split_whitespace().collect();
             let [least, most, still, rings, keepers @ ..] = &words[..] else {
@@ -29,8 +29,10 @@ pub fn listen(vm: &std::sync::Arc<kvm_ioctls::VmFd>, guest: &GuestMemoryMmap, st
                 continue;
             };
             let number = |word: &str| word.parse().unwrap_or(0);
+            // Higher than what the keepers promised before.
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             let kept = proto::Kept {
-                term,
+                term: since.unwrap_or_default().as_secs(),
                 on: "here".into(),
                 token: "t".into(),
                 keepers: keepers

@@ -227,6 +227,7 @@ pub struct Opened {
     /// The newest save the keeper has, if it has the machine whole. The monitor goes on right after it when it can: when it
     /// is the one the monitor's machine went on from, or one of its own it still has at hand. Otherwise a full copy comes
     /// first.
+    /// One of the monitor's own term that it never took is another monitor's: this one was started twice, and ends.
     pub newest: Option<At>,
 }
 
@@ -248,7 +249,17 @@ pub enum Ask {
         token: String,
         term: u64,
         to: String,
+        /// The machine begins to be kept: a keeper that knows nothing of it promises too. Otherwise that one says no, since
+        /// it may have lost what it had.
+        #[serde(default)]
+        begin: bool,
+        /// The one who asks heard nothing from the monitor for a while. A keeper that does hear it says no, so that a
+        /// machine whose link to one keeper broke stays where it is.
+        #[serde(default)]
+        silent: bool,
     },
+    /// Between keepers: the machine with this token is protected no more. Everything kept of it goes.
+    Forget { machine: String, token: String },
     /// Between keepers: every save after `after`, as `Save` frames, or a full copy where the journal no longer goes back
     /// that far. Ends with an `Answer`.
     Fetch {
@@ -290,6 +301,8 @@ pub enum Answer {
     },
     /// The machine may run here, in `term`, with these keepers. `dir` holds what it goes on from; nothing, and `at` 0, for
     /// one that begins to be kept.
+    /// The save it goes on from may be one that was never confirmed: its packets go out only once the first save of the new
+    /// term is confirmed, like everything the machine says from now on.
     Claimed {
         term: u64,
         at: At,
@@ -813,6 +826,8 @@ mod tests {
             token: "t".into(),
             term: 4,
             to: "b".into(),
+            begin: false,
+            silent: true,
         };
         let bytes = says(Kind::Ask, 0, &ask);
         assert_eq!(said::<Ask>(&bytes[HEAD..]).unwrap(), ask);

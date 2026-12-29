@@ -32,9 +32,13 @@ struct ClearDirtyLog {
 /// _IOWR(0xAE, 0xc0, struct kvm_clear_dirty_log)
 const KVM_CLEAR_DIRTY_LOG: libc::c_ulong = (3 << 30) | (24 << 16) | (0xAE << 8) | 0xc0;
 
-/// A page is watched again once it did not change for this many saves. Fewer means more faults, many more means more pages
-/// to compare (build/speed/README.md has what was measured).
-const QUIET: u8 = 32;
+/// A page is watched again once it did not change for this many saves: soon at first, since most are written once and then
+/// left alone. One that is written again within `SOON` saves of that costs a fault each time, which is as much as comparing
+/// it some 60 times: it is given more time from then on. For a busy Postgres this is a fifth fewer pages to compare than the
+/// same 32 saves for every page, with as many faults.
+const QUIET: u8 = 6;
+const QUIET_LONG: u8 = 64;
+const SOON: u32 = 64;
 
 /// How much of a full copy is read at once: a save may have to wait for that.
 pub const SLICE: usize = 64;
@@ -197,13 +201,18 @@ pub struct Changes {
 }
 
 /// Appends the chunks of `live` that differ from `before`, or all of them if `whole`, and brings `before` up to them. Which
-/// ones, one bit each. Each chunk is read once: what is sent and what is remembered are the same even if somebody writes
+/// ones, one bit each. Each changed chunk is read once: what is sent and what is remembered are the same even if somebody writes
 /// the page meanwhile, who then is in the log of the next save.
 ///
 /// # Safety
 /// Both are whole pages, and nobody else touches `before`.
 unsafe fn renew(live: *const u8, before: *mut u8, whole: bool, out: &mut Vec<u8>) -> u64 {
     type Words = [u64; CHUNK / 8];
+    // Most pages did not change, and this is the fastest way to know.
+    // SAFETY: both are whole pages.
+    if !whole && unsafe { libc::memcmp(live.cast(), before.cast(), PAGE) } == 0 {
+        return 0;
+    }
     let mut chunks = 0;
     for chunk in 0..PAGE / CHUNK {
         // SAFETY: the chunk is within both pages, which are aligned for words.
@@ -312,8 +321,11 @@ impl Work {
 
 /// How each slot's pages are watched. The saver's alone.
 struct Watch {
-    /// For how many saves each page did not change.
+    /// For how many saves each page did not change, and for how many it may until it is watched again: 0 while it is watched.
     quiet: Vec<u8>,
+    limit: Vec<u8>,
+    /// When it was last watched again, by `Finder::saves`; 0: never.
+    since: Vec<u32>,
     /// The pages to be watched again.
     rest: Vec<u64>,
     /// The pages that the next save compares whatever the log says.
@@ -326,6 +338,8 @@ pub struct Finder {
     work: Arc<Work>,
     helpers: Vec<std::thread::JoinHandle<()>>,
     watches: Vec<Watch>,
+    /// How many saves it looked for.
+    saves: u32,
     /// How many pages the last log had, but for those watched again since.
     unwatched: usize,
     /// How many pages the last save had to compare.
@@ -349,6 +363,8 @@ impl Finder {
             .iter()
             .map(|slot| Watch {
                 quiet: vec![0; slot.pages],
+                limit: vec![0; slot.pages],
+                since: vec![0; slot.pages],
                 rest: vec![0; slot.pages.div_ceil(64)],
                 again: vec![0; slot.pages.div_ceil(64)],
             })
@@ -368,6 +384,7 @@ impl Finder {
             work,
             helpers: Vec::new(),
             watches,
+            saves: 0,
             unwatched: 0,
             compared: 0,
             faulted: 0,
@@ -496,6 +513,7 @@ impl Finder {
     /// Has the pages that did not change for a while watched again. Done while the machine runs: whatever it writes into such
     /// a page until KVM watches it is in no log, so the next save compares the page in any case.
     pub fn watch(&mut self) -> anyhow::Result<()> {
+        self.saves = self.saves.wrapping_add(1).max(1);
         let mut rests = vec![None; self.watches.len()];
         {
             let mut list = self
@@ -508,8 +526,13 @@ impl Finder {
                 let watch = &mut self.watches[slot];
                 let quiet = &mut watch.quiet[page];
                 *quiet = if item & SAME != 0 { *quiet + 1 } else { 0 };
-                if *quiet >= QUIET {
-                    *quiet = 0;
+                let (limit, since) = (&mut watch.limit[page], &mut watch.since[page]);
+                if *limit == 0 {
+                    let again = *since != 0 && self.saves.wrapping_sub(*since) <= SOON;
+                    *limit = if again { QUIET_LONG } else { QUIET };
+                }
+                if *quiet >= *limit {
+                    (*quiet, *limit, *since) = (0, 0, self.saves);
                     watch.rest[page / 64] |= 1 << (page % 64);
                     self.unwatched = self.unwatched.saturating_sub(1);
                     let (first, last) = rests[slot].get_or_insert((page / 64, page / 64));

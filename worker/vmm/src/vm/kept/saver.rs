@@ -64,7 +64,7 @@ impl Pace {
         Self {
             least: Duration::from_micros(least.into()),
             most: Duration::from_micros(given(pace.most_us, 100_000).max(least).into()),
-            still: given(pace.still, 25),
+            still: given(pace.still, 50),
         }
     }
 
@@ -82,6 +82,8 @@ const MUCH: usize = 64;
 const HOPELESS: Duration = Duration::from_secs(10);
 /// How long the end of a machine waits for two keepers.
 const LAST: Duration = Duration::from_secs(10);
+/// How long it waits for two of them to write down that they need it no more.
+const FORGET: Duration = Duration::from_secs(5);
 
 pub struct Saver {
     links: Arc<Links>,
@@ -221,8 +223,8 @@ impl Saver {
     }
 
     /// The machine ended by itself or was stopped, and its processors stay stopped: takes a last save, waits until it is
-    /// confirmed, and tells every keeper that nobody is to take the machine over. Without two keepers it fails after a while,
-    /// and none is told.
+    /// confirmed, and tells every keeper that nobody is to take the machine over. Fails after a while without two keepers that
+    /// wrote that down.
     pub fn end(mut self) -> anyhow::Result<()> {
         self.no_more()
             .context("the thread that saves the machine ended")?
@@ -233,12 +235,36 @@ impl Saver {
             self.links.sure(last, LAST),
             "two keepers did not have the machine's last save within {LAST:?}"
         );
-        self.links.end(last);
-        // A keeper that is away is told if it comes back within this.
-        let until = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < until && !self.sending.iter().all(JoinHandle::is_finished) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        anyhow::ensure!(
+            self.links.end(last, FORGET),
+            "two keepers did not write down within {FORGET:?} that the machine ended"
+        );
+        Ok(())
+    }
+
+    /// Takes a save and waits until it is confirmed: then the keepers have all of the machine as it is now, if its processors
+    /// are paused. It goes on being saved.
+    pub fn last(&self) -> anyhow::Result<()> {
+        let save = self.links.next();
+        self.bell.ring();
+        anyhow::ensure!(
+            self.links.sure(save, LAST),
+            "two keepers did not have the machine as it is within {LAST:?}"
+        );
+        Ok(())
+    }
+
+    /// The machine is protected no more, and all its disks were told is in its volumes: has the keepers forget it. `Ok` once
+    /// two did: then nobody goes on from what the third may still have, and no more saves are taken. Otherwise the machine
+    /// is still protected, and a keeper that did forget it gets a full copy.
+    pub fn forget(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.links.forget(FORGET),
+            "two keepers did not forget the machine within {FORGET:?}"
+        );
+        self.over.store(true, Ordering::Release);
+        self.bell.ring();
+        self.links.wake();
         Ok(())
     }
 }
@@ -356,6 +382,7 @@ impl Taker {
         let memory = self.memory.clone();
         // A full copy that is being read is waited for before the machine stands still, not while it does.
         let mut turn = memory.take();
+        links.begins(save);
         let taken = SystemTime::now();
         let began = Instant::now();
         let going = Going(&self.stopper);

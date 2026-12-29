@@ -27,6 +27,10 @@ pub struct Has {
     pub whole: bool,
     pub promised: u64,
     pub ended: Option<u64>,
+    /// How often it was asked to forget the machine, and did.
+    pub forgot: u64,
+    /// Counts the monitors' connections: only the newest is heard.
+    connection: u64,
     /// How often a connection went on without a full copy.
     pub went_on: u64,
     /// What was wrong, if anything was.
@@ -58,6 +62,9 @@ pub struct StandIn {
     journal: Option<File>,
     pub slow_ms: AtomicU64,
     pub refuses: AtomicBool,
+    /// It does not forget the machine, or once it did, does not take it again.
+    pub remembers: AtomicBool,
+    pub stubborn: AtomicBool,
     stream: Mutex<Option<TcpStream>>,
 }
 
@@ -91,6 +98,8 @@ impl StandIn {
                 whole: false,
                 promised: 0,
                 ended: None,
+                forgot: 0,
+                connection: 0,
                 went_on: 0,
                 wrong: Vec::new(),
             }),
@@ -98,17 +107,22 @@ impl StandIn {
             journal: flushes.then(|| open("journal")).transpose()?,
             slow_ms: AtomicU64::new(0),
             refuses: AtomicBool::new(false),
+            remembers: AtomicBool::new(false),
+            stubborn: AtomicBool::new(false),
             stream: Mutex::new(None),
         });
         let serving = keeper.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                if let Err(error) = serving.serve(stream)
-                    && !error.is::<std::io::Error>()
-                {
-                    eprintln!("a stand-in: {error:#}");
-                    lock(&serving.has).wrong.push(format!("{error:#}"));
-                }
+                let serving = serving.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = serving.serve(stream)
+                        && !error.is::<std::io::Error>()
+                    {
+                        eprintln!("a stand-in: {error:#}");
+                        lock(&serving.has).wrong.push(format!("{error:#}"));
+                    }
+                });
             }
         });
         Ok(keeper)
@@ -150,10 +164,33 @@ impl StandIn {
         false
     }
 
+    fn asked(&self, stream: &mut TcpStream, ask: &wire::Ask) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(ask, wire::Ask::Forget { .. }),
+            "it was asked {ask:?}"
+        );
+        let answer = if self.remembers.load(Ordering::Acquire) {
+            wire::Answer::No {
+                why: "a stand-in was told to".into(),
+            }
+        } else {
+            self.has().forgot += 1;
+            self.forget();
+            wire::Answer::Dropped
+        };
+        stream.write_all(&wire::says(Kind::Answer, 0, &answer))?;
+        Ok(())
+    }
+
     fn refuse(&self, stream: &mut TcpStream) -> anyhow::Result<()> {
+        let term = self.has().promised;
+        self.refuse_with(stream, term)
+    }
+
+    fn refuse_with(&self, stream: &mut TcpStream, term: u64) -> anyhow::Result<()> {
         let refused = wire::Refused {
             why: "a stand-in was told to".into(),
-            term: self.has().promised,
+            term,
             to: "elsewhere".into(),
         };
         stream.write_all(&wire::says(Kind::Refused, 0, &refused))?;
@@ -162,19 +199,29 @@ impl StandIn {
 
     fn serve(&self, mut stream: TcpStream) -> anyhow::Result<()> {
         stream.set_nodelay(true)?;
-        *lock(&self.stream) = Some(stream.try_clone()?);
         let (head, body) = hear(&mut stream)?;
+        if head.kind == Kind::Ask {
+            return self.asked(&mut stream, &wire::said(&body)?);
+        }
         anyhow::ensure!(head.kind == Kind::Open, "it began with {:?}", head.kind);
         let open: wire::Open = wire::said(&body)?;
         let size: u64 = open.memory.iter().map(|run| run.size).sum();
         if self.refuses.load(Ordering::Acquire) || open.term < self.has().promised {
             return self.refuse(&mut stream);
         }
-        let newest = {
+        if self.stubborn.load(Ordering::Acquire) && self.has().forgot > 0 {
+            return self.refuse_with(&mut stream, 0);
+        }
+        let (newest, connection) = {
             let mut has = self.has();
+            let before = lock(&self.stream).replace(stream.try_clone()?);
+            if let Some(before) = before {
+                let _ = before.shutdown(Shutdown::Both);
+            }
+            has.connection += 1;
             has.promised = open.term;
             has.ended = None;
-            has.whole.then_some(has.newest)
+            (has.whole.then_some(has.newest), has.connection)
         };
         stream.write_all(&wire::says(Kind::Opened, 0, &wire::Opened { newest }))?;
         let mut began = false;
@@ -186,6 +233,9 @@ impl StandIn {
                 return self.refuse(&mut stream);
             }
             let mut has = self.has();
+            if has.connection != connection {
+                return Ok(());
+            }
             match head.kind {
                 Kind::Beat => {}
                 Kind::Pages | Kind::Blocks => {
@@ -279,8 +329,7 @@ impl StandIn {
                         "the last save is said to be one it hasn't"
                     );
                     has.ended = Some(head.number);
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return Ok(());
+                    stream.write_all(&wire::frame(Kind::End, head.number, &[]))?;
                 }
                 other => anyhow::bail!("it said {other:?}"),
             }
