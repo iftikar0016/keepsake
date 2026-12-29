@@ -20,10 +20,12 @@ use crate::assets::Mapping;
 /// through a plain pointer marks what it wrote (`VolatileSlice::bitmap`).
 pub type GuestMemoryMmap = vm_memory::GuestMemoryMmap<Marks>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Backing {
     Plain,
     Module(MemoryName),
+    /// The host module's, open already: whatever its name stands for later, it is this one.
+    Open(Arc<Memory>),
     File(Arc<File>),
 }
 
@@ -31,8 +33,16 @@ impl Backing {
     pub fn keeps_contents(&self) -> bool {
         match self {
             Self::Plain => false,
-            Self::Module(_) | Self::File(_) => true,
+            Self::Module(_) | Self::Open(_) | Self::File(_) => true,
         }
+    }
+
+    /// The same, opened now if it was only named. The host module takes no memory away that somebody has open.
+    pub fn opened(self) -> anyhow::Result<Self> {
+        Ok(match self {
+            Self::Module(name) => Self::Open(Arc::new(module(&name)?)),
+            other => other,
+        })
     }
 }
 
@@ -123,21 +133,15 @@ impl Giver {
 /// later, so that the worker may go on laying the machine's memory into it
 /// with write() until the machine first runs ([`Giver::seal`]); plainly,
 /// sealed at once, on a module of ABI 1.
-fn module(name: &MemoryName, size: u64) -> anyhow::Result<(File, u64, Memory)> {
+fn module(name: &MemoryName) -> anyhow::Result<Memory> {
     let open = matches!(virtax_host_module::module_abi(), Ok(Some(abi)) if abi >= 2);
     let taken = match open {
         true => Memory::take_open(name),
         false => Memory::take(name),
     };
-    let memory = taken
+    taken
         .with_context(|| format!("cannot reach the host module for the memory {name}"))?
-        .map_err(|missing| anyhow::anyhow!("the host module has no memory {}", missing.memory))?;
-    anyhow::ensure!(
-        memory.size().0 >= size,
-        "the memory {name} holds {} bytes, less than the machine's {size}",
-        memory.size().0
-    );
-    Ok((memory.file().try_clone()?, memory.size().0, memory))
+        .map_err(|missing| anyhow::anyhow!("the host module has no memory {}", missing.memory))
 }
 
 pub struct Made {
@@ -149,15 +153,22 @@ pub struct Made {
 pub fn make(backing: &Backing, size: u64, more: u64) -> anyhow::Result<Made> {
     let mut more = more;
     let whole = size + more;
-    let (file, giver) = match backing {
+    let backing = backing.clone().opened()?;
+    let (file, giver) = match &backing {
         Backing::Plain => {
             let file = Arc::new(plain(whole)?);
             (file.clone(), Giver::Punch(file))
         }
-        Backing::Module(name) => {
-            let (file, held, memory) = module(name, size)?;
+        Backing::Module(name) => anyhow::bail!("the memory {name} is not open"),
+        Backing::Open(memory) => {
+            let held = memory.size().0;
+            anyhow::ensure!(
+                held >= size,
+                "the memory holds {held} bytes, less than the machine's {size}"
+            );
             more = more.min((held - size) / BLOCK * BLOCK);
-            (Arc::new(file), Giver::Release(Arc::new(memory)))
+            let file = memory.file().try_clone()?;
+            (Arc::new(file), Giver::Release(memory.clone()))
         }
         Backing::File(file) => {
             let length = file.metadata()?.len();
@@ -251,4 +262,45 @@ pub fn shared(memory: &GuestMemoryMmap) -> Vec<VhostUserMemoryRegionInfo> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use virtax_host_module::{Control, MemoryLayerName};
+    use virtax_machine::Bytes as Size;
+    use vm_memory::Bytes;
+
+    use super::*;
+
+    /// Opened under a name, it is that memory whatever has the name when the machine is built, and is not taken away meanwhile.
+    #[test]
+    #[ignore = "needs virtax's host module"]
+    fn a_memory_that_is_open_is_never_another_of_its_name() {
+        const SIZE: u64 = 16 << 20;
+        let control = Control::open().expect("the host module");
+        let named = |what: &str| format!("virtax-try-{what}-{}", std::process::id());
+        let region = |what: &str| {
+            let own = MemoryLayerName::try_from(named(what)).unwrap();
+            control.create(Size(SIZE), &[], &own).unwrap().unwrap()
+        };
+        let (first, second) = (region("first"), region("second"));
+        let name = MemoryName::try_from(named("name")).unwrap();
+        control.map(&first.name, &name, Size(0)).unwrap().unwrap();
+        let open = Backing::Module(name.clone()).opened().unwrap();
+        assert!(control.remove(&first.name).unwrap().is_err(), "it is open");
+        let _ = control.map(&second.name, &name, Size(0));
+        let made = make(&open, SIZE, 0).unwrap();
+        made.guest.write_slice(b"older", GuestAddress(0)).unwrap();
+
+        let also = MemoryName::try_from(named("also")).unwrap();
+        control.map(&second.name, &also, Size(0)).unwrap().unwrap();
+        let other = make(&Backing::Module(also), SIZE, 0).unwrap();
+        let mut read = [1; 5];
+        other.guest.read_slice(&mut read, GuestAddress(0)).unwrap();
+        assert_eq!(read, [0; 5], "the other one stays as it was");
+        drop((made, open, other));
+        for region in [first, second] {
+            control.remove(&region.name).unwrap().unwrap();
+        }
+    }
 }

@@ -21,7 +21,8 @@ use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
 use crate::vm::kept::claim::Claim;
-use crate::vm::kept::standby::{Plan, Standby, Stood, WentOn};
+use crate::vm::kept::standby::{Given, Plan, Standby, Stood, WentOn};
+use crate::vm::virtio::tap;
 use crate::vm::{
     Backing, Beginning, Ending, NotRestored, Prepared, Room, Setup, Shape, Unresizable, Vm,
 };
@@ -88,6 +89,9 @@ struct Held {
     /// The connections to init the run's calls are made on.
     connections: crate::call::Connections,
     prepared: Option<(Prepared, mpsc::UnboundedReceiver<Ending>)>,
+    /// How the machine was kept as its last run ended, for as long as it is kept and has no run: while its guest starts again,
+    /// and if its last save is not confirmed.
+    kept: Option<proto::KeptNow>,
     /// This vmm stands by for the machine, which runs elsewhere.
     standby: Option<Standby>,
     /// The machine ended itself and its disks are being let go: it is not
@@ -203,7 +207,10 @@ fn busy(held: &Held) -> proto::Busy {
         reset: held.vm.as_ref().map_or_else(Vec::new, Vm::reset),
         why_ended: held.why_ended.clone(),
         faulted: held.faulted,
-        kept: held.vm.as_ref().and_then(Vm::kept_now),
+        kept: match &held.vm {
+            Some(vm) => vm.kept_now(),
+            None => held.kept.clone(),
+        },
         standby: held.standby.as_ref().map(Standby::now),
     }
 }
@@ -815,7 +822,7 @@ impl Shared {
         state: Option<&Saved>,
         paused: bool,
         again: Option<(crate::vm::kept::saver::Saver, crate::vm::kept::Kit)>,
-        after_a_try: bool,
+        stood: Option<Given>,
     ) -> anyhow::Result<()> {
         let named: Vec<&str> = held
             .fittings
@@ -830,7 +837,7 @@ impl Shared {
         let from = match kept.as_ref().and_then(|kept| kept.goes_on.as_ref()) {
             Some(goes_on) => {
                 let mut claim = Claim::new(&goes_on.from);
-                claim.after_a_try = after_a_try;
+                claim.after_a_try = stood.is_some();
                 let state = claim.state()?;
                 if !state.assets.is_empty() {
                     let taken = state.assets.parse()?;
@@ -851,11 +858,15 @@ impl Shared {
             .context("cannot make the machine's assets")?
             .map(|shown| shown.mapping());
         let shown_us = began.elapsed().as_micros();
-        let memory = held
-            .fittings
-            .memory
-            .clone()
-            .map_or(Backing::Plain, Backing::Module);
+        let named = held.fittings.memory.clone();
+        let (memory, given_taps) = match stood {
+            Some(given) => (given.memory, given.taps),
+            None => (
+                named.map_or(Backing::Plain, Backing::Module),
+                tap::Given::default(),
+            ),
+        };
+        given_taps.still()?;
         let storage = self.storage.for_machine(&held.machine.id);
         self.out.serves(&held.machine.id);
         let setup = Setup {
@@ -872,7 +883,9 @@ impl Shared {
             let started = match Vm::start_again(setup, kit) {
                 Ok(vm) => vm,
                 Err(error) => {
-                    let _ = saver.end();
+                    if saver.end().is_ok() {
+                        held.kept = None;
+                    }
                     return Err(error);
                 }
             };
@@ -882,6 +895,7 @@ impl Shared {
         }
         if let (Some((state, claim)), Some(kept)) = (from, kept) {
             let vm = Vm::start_paused(setup, Beginning::GoOn(Box::new(state), &claim))?;
+            given_taps.still()?;
             vm.keep(&held.machine, &kept, seen)?;
             // What it goes on from is used up: were it to start again, it starts from its boot block.
             held.fittings.kept = Some(proto::Kept {
@@ -1034,6 +1048,7 @@ impl Shared {
             }
         }));
         held.vm = Some(vm);
+        held.kept = None;
         held.run = run;
         held.boots += 1;
         held.why_ended = None;
@@ -1081,6 +1096,7 @@ impl Shared {
                 return;
             }
             let vm = held.vm.take();
+            held.kept = vm.as_ref().and_then(Vm::kept_now);
             held.ending = vm.is_some();
             held.leaving = vm.as_ref().map(crate::vm::Vm::leaving);
             vm
@@ -1098,10 +1114,10 @@ impl Shared {
         }
         // A protected machine whose guest restarts goes on being saved: its disks and nets go into its next run. One that ends
         // has its last save confirmed first, so that nobody takes it over.
-        let mut again = None;
+        let (mut again, mut over) = (None, false);
         match ending {
             Ending::Reset => again = vm.take_apart(),
-            Ending::PowerOff | Ending::Crash(_) => vm.end(),
+            Ending::PowerOff | Ending::Crash(_) => over = vm.end(),
         }
         self.let_go(run, vm);
         let mut holding = lock(&self.holding);
@@ -1111,18 +1127,22 @@ impl Shared {
         };
         held.ending = false;
         held.leaving = None;
+        if over {
+            held.kept = None;
+        }
         if held.run != run || held.vm.is_some() {
             self.ended.notify_all();
             return;
         }
         let restarts = held.phase == Phase::Running && !leaving.is_gone();
-        if let Some((saver, _)) = again.take_if(|_| !restarts)
-            && let Err(error) = saver.end()
-        {
-            tracing::error!(
-                error = format!("{error:#}"),
-                "the machine's last save is not confirmed: another server may take the machine over"
-            );
+        if let Some((saver, _)) = again.take_if(|_| !restarts) {
+            match saver.end() {
+                Ok(()) => held.kept = None,
+                Err(error) => tracing::error!(
+                    error = format!("{error:#}"),
+                    "the machine's last save is not confirmed: another server may take the machine over"
+                ),
+            }
         }
         match ending {
             // A stop given while it waited: the machine stays stopped, as
@@ -1145,7 +1165,7 @@ impl Shared {
             }
             Ending::Reset if held.phase == Phase::Running => {
                 tracing::info!(machine = %held.machine.id, "the machine restarts itself");
-                if let Err(error) = self.boot(held, None, false, again, false) {
+                if let Err(error) = self.boot(held, None, false, again, None) {
                     tracing::error!(
                         error = format!("{error:#}"),
                         "the machine cannot start again"
@@ -1417,6 +1437,7 @@ impl vmm_server::Vmm for Orders {
                 assets,
                 connections: crate::call::Connections::default(),
                 prepared: None,
+                kept: None,
                 standby: None,
                 ending: false,
                 why_ended: None,
@@ -1460,7 +1481,7 @@ impl vmm_server::Vmm for Orders {
                 ));
             }
             let state = held.fittings.state.take();
-            if let Err(error) = shared.boot(held, state.as_ref(), paused, None, false) {
+            if let Err(error) = shared.boot(held, state.as_ref(), paused, None, None) {
                 held.fittings.state = state;
                 return Err(cannot_start(format!("{error:#}")));
             }
@@ -1653,7 +1674,8 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             }
             if let Some(vm) = &held.vm {
-                vm.end();
+                let kept = vm.kept_now();
+                held.kept = kept.filter(|_| !vm.end());
                 vm.going();
             }
             held.vm = None;
@@ -2294,6 +2316,7 @@ impl vmm_server::Vmm for Orders {
                     "this vmm does not stand by for a machine",
                 ));
             };
+            let given = standby.given();
             let stood = standby.stop_at(at);
             let stood_us = began.elapsed().as_micros();
             held.fittings.kept = Some(kept.clone());
@@ -2305,7 +2328,9 @@ impl vmm_server::Vmm for Orders {
                     });
                     Ok(true)
                 }
-                Ok(None) => shared.boot(held, None, false, None, true).map(|()| false),
+                Ok(None) => shared
+                    .boot(held, None, false, None, Some(given))
+                    .map(|()| false),
                 Err(error) => Err(error),
             };
             let ready = went_on.map_err(|error| {

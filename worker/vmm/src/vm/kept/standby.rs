@@ -34,6 +34,7 @@ use crate::fitting::Fittings;
 use crate::proto::{self, saved};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
+use crate::vm::virtio::tap;
 use crate::vm::{Backing, Built, Ending, Setup, Shape, Vm, serial};
 
 /// How long the last saves before a takeover are waited for: they are on their way through a socket of this server.
@@ -91,23 +92,39 @@ struct Shared {
     over: AtomicBool,
 }
 
+/// What a vmm was given for the machine: these are what it writes to and sends through, whatever their names stand for by the
+/// time a save comes, or the machine is to go on.
+#[derive(Clone)]
+pub struct Given {
+    pub memory: Backing,
+    pub taps: tap::Given,
+}
+
 pub struct Standby {
     shared: Arc<Shared>,
+    given: Given,
     wake: EventFd,
     thread: Option<JoinHandle<Stood>>,
 }
 
 impl Standby {
-    /// Stands by from now on. `changed` is called when it becomes ready, or no longer is.
+    /// Stands by from now on, with its memory open. `changed` is called when it becomes ready, or no longer is.
     pub fn start(
-        plan: Plan,
+        mut plan: Plan,
         keeper: PathBuf,
         changed: impl Fn() + Send + 'static,
     ) -> anyhow::Result<Self> {
+        plan.memory = plan.memory.opened()?;
+        let taps = plan.fittings.taps.values().map(|tap| tap.tap.as_str());
+        let given = Given {
+            memory: plan.memory.clone(),
+            taps: tap::Given::now(taps).context("a tap of the machine is not there")?,
+        };
         let shared = Arc::new(Shared::default());
         let wake = EventFd::new(EFD_NONBLOCK)?;
         let follower = Follower {
             plan,
+            taps: given.taps.clone(),
             keeper: Client::new(keeper),
             shared: shared.clone(),
             wake: wake.try_clone()?,
@@ -123,6 +140,7 @@ impl Standby {
             .spawn(move || follower.run())?;
         Ok(Self {
             shared,
+            given,
             wake,
             thread: Some(thread),
         })
@@ -130,6 +148,10 @@ impl Standby {
 
     pub fn now(&self) -> proto::StandbyNow {
         *lock(&self.shared.now)
+    }
+
+    pub fn given(&self) -> Given {
+        self.given.clone()
     }
 
     /// Stands by no more, with the memory as at the save `at` if that comes soon.
@@ -227,14 +249,20 @@ impl Stood {
 }
 
 impl Standing {
-    fn build(plan: &Plan, state: &saved::State, shape: Shape) -> anyhow::Result<Self> {
+    fn build(
+        plan: &Plan,
+        taps: &tap::Given,
+        state: &saved::State,
+        shape: Shape,
+    ) -> anyhow::Result<Self> {
+        taps.still()?;
         let named: Vec<&str> = plan
             .fittings
             .taps
             .values()
             .map(|tap| tap.tap.as_str())
             .collect();
-        crate::vm::virtio::tap::keep_only(&named);
+        tap::keep_only(&named);
         let (endings, ended) = mpsc::unbounded_channel();
         let mut shown = (plan.assets)(&state.assets)?;
         let setup = Setup {
@@ -247,6 +275,7 @@ impl Standing {
             endings,
         };
         let built = Built::standing(setup, shape, state)?;
+        taps.still()?;
         Ok(Self {
             copy: Copy::new(&built.guest),
             built,
@@ -285,6 +314,7 @@ enum Over {
 
 struct Follower {
     plan: Plan,
+    taps: tap::Given,
     keeper: Client,
     shared: Arc<Shared>,
     wake: EventFd,
@@ -305,6 +335,14 @@ impl Follower {
             match self.follow() {
                 Over::Done => break,
                 Over::Failed(error) => {
+                    if error.is::<tap::Another>() {
+                        // It can never be ready again. Whoever still wants it makes another.
+                        tracing::error!(
+                            error = format!("{error:#}"),
+                            "this vmm cannot stand by for the machine any more, and ends"
+                        );
+                        std::process::exit(1);
+                    }
                     self.say(false);
                     let why = format!("{error:#}");
                     if why != said {
@@ -456,7 +494,7 @@ impl Follower {
             Some(standing) => standing,
             None => {
                 super::state::whole(&mut state);
-                let mut standing = Standing::build(&self.plan, &state, shape)
+                let mut standing = Standing::build(&self.plan, &self.taps, &state, shape)
                     .context("the machine cannot be built here")?;
                 if std::mem::replace(&mut self.built_before, true)
                     && self.plan.memory.keeps_contents()
