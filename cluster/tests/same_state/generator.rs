@@ -3273,6 +3273,26 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
     (
+        "ProtectMachine",
+        "of the fifteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 15",
+    ),
+    (
+        "UnprotectMachine",
+        "of the fifteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 15",
+    ),
+    (
+        "TakeOver",
+        "of the fifteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 15",
+    ),
+    (
+        "Reported::Protected",
+        "of the fifteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 15",
+    ),
+    (
+        "Reported::Unprotected",
+        "of the fifteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 15",
+    ),
+    (
         "Reported::HoldsNothing",
         "of the tenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before",
     ),
