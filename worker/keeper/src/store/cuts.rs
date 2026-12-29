@@ -603,6 +603,7 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
         turn: 0,
         laid: None,
         forgotten: None,
+        lost: false,
         left: Vec::new(),
         past: Vec::new(),
     };

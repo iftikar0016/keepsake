@@ -111,6 +111,9 @@ pub struct About {
     /// The machine was forgotten, and there was no whole copy since: everything up to this save is in its volumes.
     #[serde(default)]
     pub forgotten: Option<At>,
+    /// What this keeper had of the machine is lost, or may be: until there is a whole copy it says nothing of what it has.
+    #[serde(default)]
+    pub lost: bool,
     /// Where the keepers listen that are still to be told so.
     #[serde(default)]
     pub left: Vec<String>,
@@ -239,6 +242,7 @@ impl Settling {
                 about.turn = self.turn;
                 about.shape = self.shape;
                 about.forgotten = None;
+                about.lost = false;
                 about.left.clear();
             })?;
             states.turn();
@@ -355,6 +359,7 @@ impl Store {
             place.empty_but("about-")?;
         }
         let known = Arc::new(known);
+        let lost = known.now().lost;
         let back = Back {
             states: Arc::new(Mutex::new(Slots::open(&place, "state")?)),
             place,
@@ -370,7 +375,8 @@ impl Store {
             newest: None,
             recent: Vec::new(),
             settle: Vec::new(),
-            damaged: None,
+            damaged: lost
+                .then(|| "there was no whole copy since it was lost, or may have been".into()),
         })
     }
 
@@ -382,6 +388,7 @@ impl Store {
         let mut store = Self::empty(place, known)?;
         let about = store.known.now();
         if let Some(laid) = about.laid
+            && !about.lost
             && let Err(error) = store.read_back(&about, laid)
         {
             store.back.files = None;

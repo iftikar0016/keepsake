@@ -875,3 +875,120 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
     }
     again("four").kill();
 }
+
+/// What a keeper lost it does not say it never had, however often it starts and whoever spoke to it since.
+#[test]
+fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let never = "600000";
+    let options = [
+        "--silence-ms",
+        never,
+        "--closed-ms",
+        never,
+        "--taken-ms",
+        never,
+        "--started-ms",
+        never,
+    ];
+    let cluster = Cluster::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let monitor = cluster.begin("one");
+    cluster.goes_on("the beginning");
+    let start = Instant::now();
+    while monitor.have[1].load(Ordering::Acquire) < 40 {
+        assert!(start.elapsed() < ms(10_000));
+        sleep(ms(5));
+    }
+    monitor.kill();
+    sleep(ms(50));
+    let kill = |server: usize| cluster.servers[server].lock().unwrap().kill();
+    let data = cluster.servers[1].lock().unwrap().dir.join("data/m");
+    let promises = |term| {
+        let promise = Ask::Promise {
+            machine: "m".into(),
+            token: "one".into(),
+            term,
+            to: "c".into(),
+            begin: false,
+            silent: false,
+        };
+        let (_, body) = ask(&cluster.at(1), &promise);
+        match said::<Answer>(&body).unwrap() {
+            Answer::Promised { newest, .. } => Some(newest),
+            _ => None,
+        }
+    };
+    // A monitor opens it, and gets as far as the first piece of a full copy.
+    let begins_a_copy = |term| {
+        let maps = || -> Vec<String> {
+            let names = std::fs::read_dir(&data).into_iter().flatten();
+            names
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("map-0."))
+                .collect()
+        };
+        let before = maps();
+        let image = Image::new(PAGES, SECTORS);
+        let open = Open {
+            machine: "m".into(),
+            token: "one".into(),
+            term,
+            on: "a".into(),
+            keepers: cluster.keepers(),
+            memory: image.memory_runs(),
+            disks: image.disks(),
+        };
+        let piece = Piece {
+            disk: 0,
+            first: 0,
+            count: 1,
+            data: None,
+        };
+        let mut stream = TcpStream::connect(cluster.at(1)).unwrap();
+        send(&mut stream, &says(Kind::Open, 0, &open)).unwrap();
+        assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
+        send(&mut stream, &piece.frame(Kind::Pages)).unwrap();
+        let start = Instant::now();
+        while maps().iter().all(|name| before.contains(name)) {
+            assert!(start.elapsed() < ms(5000), "no copy begins");
+            sleep(ms(5));
+        }
+        stream
+    };
+
+    // Its journal rots in the middle: all but the newest save.
+    kill(1);
+    let path = data.join("journal-0");
+    let mut journal = std::fs::read(&path).unwrap();
+    let saves: Vec<(u64, usize)> = (0..journal.len())
+        .step_by(4096)
+        .filter_map(|at| {
+            let head = Head::read(journal[at..at + HEAD].try_into().unwrap()).ok()?;
+            Some((head.number, at))
+        })
+        .collect();
+    let newest = saves.iter().max().unwrap().0;
+    for (_, at) in saves.iter().filter(|(number, _)| *number != newest) {
+        journal[at + 100] ^= 1;
+    }
+    std::fs::write(&path, journal).unwrap();
+    cluster.start(1);
+    assert_eq!(promises(5), None);
+    drop(begins_a_copy(5));
+    kill(1);
+    cluster.start(1);
+    assert_eq!(promises(6), None, "the damage is forgotten");
+
+    // Its whole disk is another one.
+    kill(1);
+    std::fs::remove_dir_all(&data).unwrap();
+    cluster.start(1);
+    assert_eq!(promises(7), None);
+    let copying = begins_a_copy(7);
+    assert_eq!(promises(8), None, "it says that it never had anything");
+    drop(copying);
+    kill(1);
+    cluster.start(1);
+    assert_eq!(promises(9), None, "it forgot that it does not know");
+}

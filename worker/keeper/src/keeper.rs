@@ -222,8 +222,15 @@ impl Keeper {
         lock(&self.machines).get(name).cloned()
     }
 
-    /// The machine, made if there is nothing of it here.
-    fn machine_or_new(&self, name: &str, token: &str, keepers: &[Name]) -> Result<Arc<Machine>> {
+    /// The machine, made if there is nothing of it here. `lost`: it does not begin to be kept now, so there may have been
+    /// something, on a disk that is no more.
+    fn machine_or_new(
+        &self,
+        name: &str,
+        token: &str,
+        keepers: &[Name],
+        lost: bool,
+    ) -> Result<Arc<Machine>> {
         let mut machines = lock(&self.machines);
         if let Some(machine) = machines.get(name) {
             return Ok(machine.clone());
@@ -248,6 +255,7 @@ impl Keeper {
                 turn: 0,
                 laid: None,
                 forgotten: None,
+                lost,
                 left: Vec::new(),
                 past: Vec::new(),
             },
@@ -285,7 +293,7 @@ impl Keeper {
     }
 
     fn hear_monitor(&self, mut stream: TcpStream, open: &Open) -> Result<()> {
-        let machine = self.machine_or_new(&open.machine, &open.token, &open.keepers)?;
+        let machine = self.machine_or_new(&open.machine, &open.token, &open.keepers, true)?;
         let about = machine.known.now();
         if about.past.iter().any(|past| past.token == open.token) {
             let refused = Refused {
@@ -683,7 +691,7 @@ impl Keeper {
     /// The machine under this token: the one that is here, a new one, or one that was forgotten and begins anew.
     fn begin(&self, name: &str, token: &str, keepers: &[Name]) -> Result<Arc<Machine>> {
         let _one = lock(&self.ending);
-        let machine = self.machine_or_new(name, token, keepers)?;
+        let machine = self.machine_or_new(name, token, keepers, false)?;
         let about = machine.known.now();
         if about.token != token
             && about.forgotten.is_some()

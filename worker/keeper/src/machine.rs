@@ -650,7 +650,13 @@ impl Machine {
     /// The journal is made while the first full copy comes in, not when the first save waits for it.
     fn make_journal(&self) -> Result<()> {
         let _one = lock(&self.making);
-        if lock(&self.held).journal.is_none() {
+        let mut held = lock(&self.held);
+        if held.journal.is_none() {
+            if held.damaged.is_some() && !self.known.now().lost {
+                // The damage may have been in the journal alone, and a new one shows nothing of it.
+                self.change(&mut held, |about| about.lost = true)?;
+            }
+            drop(held);
             let token = self.known.now().token;
             let journal = Journal::new(self.place.clone(), &token, self.half, self.free.clone())
                 .context("the journal cannot be made")?;
@@ -860,6 +866,7 @@ impl Machine {
             .change(|about| {
                 about.forgotten = about.forgotten.max(Some(at));
                 about.laid = None;
+                about.lost = false;
                 about.left = left;
             })
             .map_err(failed)?;
