@@ -11578,6 +11578,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 });
                 tracing::info!(%id, "the machine runs");
                 self.arriving(id, false);
+                if kept.is_some() {
+                    self.shared.wake_callers(id, wanted);
+                }
                 let held = lock(&self.held).0.get(id).cloned();
                 if let Some(held) = held {
                     self.not_left_over(id, &held.regions, keeping);
@@ -14992,6 +14995,7 @@ mod stopping;
 mod straight;
 mod switch;
 mod undo;
+mod wake;
 
 #[cfg(test)]
 mod started {
