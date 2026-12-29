@@ -474,6 +474,7 @@ impl Processors {
 /// protected machine. Whoever pauses the machine meanwhile is not disturbed: it stays paused when this lets go.
 ///
 /// It must not be used once the machine's `Processors` are dropped.
+#[derive(Clone)]
 pub struct Stopper {
     gate: Arc<Gate>,
     threads: Vec<libc::pthread_t>,
