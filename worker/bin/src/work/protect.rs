@@ -269,7 +269,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 return self.forget_kept(id).await;
             }
             _ if !promised && !self.has_whole(id).await? => {
-                tracing::warn!(%id, "the machine ended before its keepers had it whole: what it wrote since it began to be saved is lost, as at a power cut");
+                tracing::warn!(%id, "the machine ended as it only began to be protected: its volumes have everything it wrote");
                 self.resume_kept(wanted).await?;
                 return self.forget_kept(id).await;
             }
@@ -891,8 +891,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(())
     }
 
-    /// Before a machine is stopped that no keeper has whole yet: only its vmm has what it wrote since it began to be saved,
-    /// and writes it to its disks.
+    /// Before a machine is stopped that only begins to be protected: its vmm gives that up. If it was about to be through with
+    /// it, it writes to the machine's disks what they lack.
     pub(super) async fn unkeep_unfinished(&mut self, id: &MachineId) -> anyhow::Result<()> {
         if self.shared.kept_here(id) != Some(false) || self.kept_now().await?.is_none() {
             return Ok(());
@@ -980,7 +980,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Err(error) => format!("{error:#}"),
         };
         if !promised && matches!(self.shared.has_whole(id).await, Ok(false)) {
-            tracing::warn!(%id, "the machine ended before its keepers had it whole: it boots, and what it wrote since it began to be saved is lost, as at a power cut");
+            tracing::warn!(%id, "the machine ended as it only began to be protected: it boots from its volumes, which have everything it wrote");
             return self.boots_again(id, wanted).await;
         }
         self.wait_for_keepers(id, &why);

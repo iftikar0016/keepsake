@@ -27,7 +27,9 @@ service Vmm {
   rpc Seen(SeenRequest) returns (Seen);
   // Protects the machine from now on: it is saved again and again to its
   // keepers, and what it says to the outside waits until two of them have
-  // it. Answers once the first save is confirmed. It goes on running.
+  // it. While they are given all of it, it is as it was: nothing it says
+  // waits, and its disks write to its volumes. Answers once it is protected
+  // and its volumes stand still.
   rpc Protect(ProtectRequest) returns (Busy);
   // Ends that: what its disks were told to write since is written to them
   // first.
@@ -392,7 +394,8 @@ message Pace {
 // How a protected machine is doing.
 message KeptNow {
   uint64 term = 1;
-  // The newest save taken, and the newest two keepers have.
+  // The newest save taken, and the newest two keepers have: 0 while the
+  // machine only begins to be protected.
   uint64 taken = 2;
   uint64 confirmed = 3;
   // Which keepers have the newest confirmed save.
