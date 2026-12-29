@@ -7,6 +7,7 @@
 #include <linux/vm_sockets.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -26,7 +27,8 @@
 
 enum { MEMORY, TIMER, FLOATS, CALLS, DISK, DISKS_TOO, SOCKET, WORKERS };
 static const char *names[] = {"memory", "timer", "floats", "calls", "disk", "disk2", "socket"};
-struct shared { _Atomic uint64_t done[WORKERS]; _Atomic uint64_t said; _Atomic int broken, told, filled; char what[200]; };
+enum { PAIRS = 8 };
+struct shared { _Atomic uint64_t done[WORKERS], pairs[PAIRS][2]; _Atomic uint64_t said; _Atomic int broken, told, filled; char what[200]; };
 static struct shared *shared;
 static int console;
 
@@ -211,11 +213,48 @@ static void fill(void) {
     }
 }
 
+// "pairs" on the kernel's command line: two programs on each processor that never sleep and go nowhere else. One of them, or
+// what took its place for a moment, runs whenever the machine is saved.
+static int pairs(void) {
+    char line[1024] = {0};
+    int file = open("/proc/cmdline", O_RDONLY);
+    if (read(file, line, sizeof line - 1) < 0) broken("cmdline", 0, 0);
+    close(file);
+    if (!strstr(line, "pairs")) return 0;
+    int processors = sysconf(_SC_NPROCESSORS_ONLN);
+    if (processors > PAIRS) broken("processors", processors, 0);
+    for (int which = 0; which < 2 * processors; which++) {
+        if (fork()) continue;
+        cpu_set_t on;
+        CPU_ZERO(&on);
+        CPU_SET(which / 2, &on);
+        if (sched_setaffinity(0, sizeof on, &on)) broken("affinity", which, 0);
+        for (uint64_t seed = 0;; seed++) {
+            floats_once(seed);
+            shared->pairs[which / 2][which % 2]++;
+        }
+    }
+    return processors;
+}
+
+// The kernel goes on with the clock it began with.
+static void same_clock(void) {
+    static char first[32];
+    char clock[32] = {0};
+    int file = open("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY);
+    if (file < 0 || read(file, clock, sizeof clock - 1) <= 0) broken("no clock", 0, 0);
+    close(file);
+    if (!*first) memcpy(first, clock, sizeof clock);
+    if (memcmp(first, clock, sizeof clock)) broken("clock", *(uint64_t *)first, *(uint64_t *)clock);
+}
+
 int main(int count, char **words) {
     mkdir("/dev", 0755);
     mkdir("/proc", 0755);
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
     mount("proc", "/proc", "proc", 0, 0);
+    mkdir("/sys", 0755);
+    mount("sysfs", "/sys", "sysfs", 0, 0);
     console = open("/dev/ttyS0", O_RDWR | O_NOCTTY);
     struct termios plain;
     if (console < 0 || tcgetattr(console, &plain)) return 1;
@@ -242,6 +281,7 @@ int main(int count, char **words) {
         fill();
         return 0;
     }
+    int processors = pairs();
     fcntl(console, F_SETFL, O_NONBLOCK);
     for (;;) {
         char order;
@@ -249,6 +289,7 @@ int main(int count, char **words) {
         if (order == 'o') reboot(RB_POWER_OFF);
         order = 0;
         uint64_t beat = ++shared->said;
+        if (beat % 16 == 1) same_clock();
         if (shared->told) say("%s", shared->what);
         if (shared->filled && beat % 100 == 0) say("filled");
         uint64_t done[WORKERS];
@@ -256,9 +297,12 @@ int main(int count, char **words) {
         fcntl(console, F_SETFL, 0);
         struct timespec wall;
         clock_gettime(CLOCK_REALTIME, &wall);
-        say("beat %llu wall=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu", (long long)beat, (long long)wall.tv_sec, names[0], (long long)done[0],
+        char paired[300] = {0};
+        for (int at = 0; at < 2 * processors; at++)
+            sprintf(paired + strlen(paired), " pair%d%c=%llu", at / 2, 'a' + at % 2, (long long)shared->pairs[at / 2][at % 2]);
+        say("beat %llu wall=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu%s", (long long)beat, (long long)wall.tv_sec, names[0], (long long)done[0],
             names[1], (long long)done[1], names[2], (long long)done[2], names[3], (long long)done[3], names[4], (long long)done[4],
-            names[5], (long long)done[5], names[6], (long long)done[6]);
+            names[5], (long long)done[5], names[6], (long long)done[6], paired);
         fcntl(console, F_SETFL, O_NONBLOCK);
         // No faster: each byte takes the machine out to its monitor, and the processor that does it does nothing else.
         usleep(10000);

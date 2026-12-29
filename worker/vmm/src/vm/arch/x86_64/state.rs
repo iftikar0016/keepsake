@@ -573,9 +573,21 @@ pub fn save_chips(
     })
 }
 
+/// Whether a processor shown so has a TSC that Linux keeps the time by, before KVM's clock: one that runs at the same rate
+/// always, and never stops.
+fn keeps_time_by_the_tsc(processor: &saved::Processor) -> bool {
+    let invariant =
+        |entry: &kvm_cpuid_entry2| entry.function == 0x8000_0007 && entry.edx & (1 << 8) != 0;
+    entries(processor).is_ok_and(|entries| entries.iter().any(invariant))
+}
+
 /// Sets the clocks in `state` on by the time that went by since it was taken, as this host's and that host's clocks tell it:
 /// a machine set from it finds that time gone, as after a pause of its processors alone. How long it was: nothing where the
 /// state does not say when it was taken, or the clocks disagree about which came first.
+///
+/// Linux keeps the time by the TSC where that is shown to be invariant, and counts by KVM's clock what each program used of a
+/// processor. That one goes on as if no time had passed then, as Linux itself has it in a suspend: otherwise whatever ran as
+/// the state was taken is charged for all that time, and does not run again before the others on its processor had as much.
 pub fn later(state: &mut saved::State) -> std::time::Duration {
     let none = std::time::Duration::ZERO;
     let Some(mut clock) = state
@@ -590,7 +602,10 @@ pub fn later(state: &mut saved::State) -> std::time::Duration {
         .duration_since(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(clock.realtime))
         .unwrap_or(none);
     let nanoseconds = u64::try_from(gap.as_nanos()).unwrap_or(0);
-    clock.clock = clock.clock.wrapping_add(nanoseconds);
+    let by_the_tsc = state.processors.iter().all(keeps_time_by_the_tsc);
+    if !by_the_tsc {
+        clock.clock = clock.clock.wrapping_add(nanoseconds);
+    }
     if let Some(chips) = &mut state.chips {
         chips.clock = bytes(&clock);
     }

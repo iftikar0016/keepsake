@@ -339,7 +339,7 @@ impl Try {
         let (vm, ended) = self
             .up(&fittings, |setup| Vm::start(setup, Beginning::Boot))
             .unwrap();
-        self.beats(|workers| workers.len() == 7 && workers.values().all(|done| *done > 0));
+        self.beats(|workers| workers.len() >= 7 && workers.values().all(|done| *done > 0));
         (vm, fittings, ended)
     }
 
@@ -578,11 +578,26 @@ fn what_is_left_out_of_a_save_is_noticed() {
 #[test]
 #[ignore = "needs /dev/kvm, a C compiler and the guest's kernel (VIRTAX_TRY_KERNEL)"]
 fn a_machine_that_was_gone_for_hours_has_the_right_time() {
+    gone_for_hours(Try::new(2));
+}
+
+/// Nor is that time taken for what a program used up that was running as the machine was saved: another one that is always busy
+/// on the same processor would have it all to itself until it had as much. Here there is such a pair on each processor.
+#[test]
+#[ignore = "needs /dev/kvm, a C compiler and the guest's kernel (VIRTAX_TRY_KERNEL)"]
+fn a_program_that_ran_as_the_machine_went_is_not_charged_for_the_hours() {
+    let mut trial = Try::new(2);
+    if let fitting::Boot::Kernel { command_line, .. } = &mut trial.boot {
+        *command_line = format!("{COMMAND_LINE} pairs");
+    }
+    gone_for_hours(trial);
+}
+
+fn gone_for_hours(trial: Try) {
     const GONE: u64 = 3 * 3600;
     let _alone = ALONE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let trial = Try::new(2);
     let (vm, _fittings, _ended) = trial.booted();
     let now = || {
         std::time::SystemTime::now()
@@ -628,16 +643,20 @@ fn a_machine_that_was_gone_for_hours_has_the_right_time() {
         })
         .unwrap();
     let before = trial.heard.workers.lock().unwrap().clone();
+    let beat = trial.heard.beat.load(Ordering::SeqCst);
     let subject = vm.subject(&trial.machine, String::new()).unwrap();
     let mut saver = Saver::new(subject, Broken::Nothing, 1);
     vm.go_on();
-    let went_on = || {
-        let workers = trial.heard.workers.lock().unwrap();
-        workers
-            .iter()
-            .all(|(name, done)| name == "socket" || *done > before[name] + 5)
-    };
     let began = Instant::now();
+    let went_on = || {
+        // What it says first it may have written down before the save, with the time as it was.
+        let workers = trial.heard.workers.lock().unwrap();
+        let mut others = workers.iter().filter(|(name, _)| *name != "socket");
+        // And its kernel looks every half second whether its clocks agree: the guest says if it takes another one.
+        began.elapsed() > Duration::from_millis(1500)
+            && trial.heard.beat.load(Ordering::SeqCst) > beat + 20
+            && others.all(|(name, done)| *done > before[name] + 5)
+    };
     while !went_on() {
         assert!(
             began.elapsed() < Duration::from_secs(20),
