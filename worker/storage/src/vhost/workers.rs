@@ -53,7 +53,36 @@ impl Drop for Workers {
     fn drop(&mut self) {
         self.send = None;
         for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            // The last piece of work may be what lets go of them: its own thread ends once that is done, and cannot be waited for.
+            if thread.thread().id() != std::thread::current().id() {
+                let _ = thread.join();
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn the_last_piece_of_work_may_let_go_of_the_workers() {
+        let workers = Arc::new(Workers::new(2).expect("threads"));
+        let (done, heard) = channel();
+        let its = Arc::clone(&workers);
+        workers.run(move || {
+            while Arc::strong_count(&its) > 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(its);
+            let _ = done.send(());
+        });
+        drop(workers);
+        assert!(
+            heard.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "it goes on after letting go of them"
+        );
     }
 }
