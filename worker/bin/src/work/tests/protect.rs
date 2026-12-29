@@ -1557,3 +1557,64 @@ async fn a_worker_that_comes_back_lets_no_disk_go_of_a_machine_that_went_on_and_
     assert_eq!(three.sides[0].drops(), 0);
     three.end().await;
 }
+
+/// The keeper says a claim again to a worker that listens anew. The answer to it is not what the machine goes on from the next
+/// time.
+#[tokio::test]
+async fn a_claim_that_is_told_twice_is_gone_on_from_once() {
+    let mut three = Three::standing_by().await;
+    three.goes_to(1).await;
+    three
+        .until("it is in its new term", |three| three.term() == 2)
+        .await;
+    // Its vmm has not spoken to the keeper yet: until then a claim is answered with what the first one got.
+    let not_heard = |yet: bool| {
+        let mut has = three.keepers.has.lock().unwrap();
+        has.machines.get_mut("m").unwrap().claimed = yet;
+    };
+    not_heard(true);
+    for worker in &three.keepers.gone.lock().unwrap()["worker-1"] {
+        let _ = worker.send(Answer::Gone {
+            machine: String::from("m"),
+            was: String::from("worker-0"),
+            term: 2,
+            at: At::default(),
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    not_heard(false);
+    three.sides[1].vmm_dies("m");
+    three
+        .until("it goes on in a term of its own", |three| {
+            three.never_booted();
+            three.term() == 3
+        })
+        .await;
+    three.end().await;
+}
+
+/// The cluster agreed to a takeover, and the machine is not here any more when this worker comes to it.
+#[tokio::test]
+async fn disks_opened_for_a_machine_that_went_on_to_another_worker_are_given_up() {
+    let three = Three::standing_by().await;
+    let shared = three.sides[1].shared.as_ref().unwrap();
+    shared.make_ready(&"m".into(), 2);
+    three
+        .until("its disk is open", |three| {
+            three.sides[1]
+                .disk_orders()
+                .contains(&("take over", String::from("m.root")))
+        })
+        .await;
+    shared.agreed_to(&"m".into(), 2);
+    shared.look_at_once(&"m".into());
+    three
+        .until("its disk is given up", |three| {
+            three.sides[1]
+                .disk_orders()
+                .contains(&("give up", String::from("m.root")))
+        })
+        .await;
+    assert!(shared.volumes_coming_over().is_empty());
+    three.end().await;
+}

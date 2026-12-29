@@ -73,6 +73,8 @@ pub(super) struct ComingOver {
     volumes: Vec<VolumeName>,
     /// What the keeper answers the claim with, once the disks are open too or cannot be from here.
     ready: tokio::task::JoinHandle<Option<Answer>>,
+    /// The cluster agreed.
+    agreed: bool,
 }
 
 fn to_the_vmm(keepers: &[Keeper]) -> Vec<vmm::Keeper> {
@@ -318,6 +320,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             (None, Some(kept)) if kept.term > 0 => true,
             (None, _) => return Ok(()),
         };
+        // Taken over, and stopped before it began here: its disks are this machine's now, and let go as its disks are.
+        lock(&self.coming_over).remove(id);
         self.stands_still_no_more(id, wanted).await?;
         let dir = match self.keeper(&claim_of(id)).await? {
             Answer::Claimed { dir, at, .. } if at.save > 0 => PathBuf::from(dir),
@@ -408,6 +412,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let id = MachineId::from(machine.as_str());
         let from = NodeName::from(was.as_str());
         tracing::warn!(%id, %from, term, ?at, "the machine's server fell silent, and this worker's keeper claimed the machine");
+        // The keeper says it again to a worker that listens anew before the machine's vmm has spoken. By then the machine may
+        // be here, and what was made ready for it used.
+        let on = self.parts.cluster.placed_where(&id).and_then(|(on, _)| on);
+        if on.as_ref() == Some(&self.node()) {
+            self.look_at_once(&id);
+            return;
+        }
         self.make_ready(&id, term);
         let shared = Arc::clone(self);
         tokio::spawn(async move {
@@ -422,6 +433,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 // come to run it.
                 let on = placed();
                 if on.as_ref() == Some(&node) {
+                    shared.agreed_to(&id, term);
                     shared.look_at_once(&id);
                     return;
                 }
@@ -434,6 +446,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 match shared.parts.cluster.take_over(over).await {
                     Ok(Ok(())) => {
                         tracing::warn!(%id, term, agreed_ms = since.elapsed().as_millis(), "the machine goes on here");
+                        shared.agreed_to(&id, term);
                         shared.look_at_once(&id);
                         return;
                     }
@@ -460,7 +473,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Does ahead what of a takeover nobody outside can see, while the cluster decides, which takes long when its leader died
     /// with the machine's server: the claim's answer is had, and the disks are opened. They take no write until the machine is
     /// protected no more, so if the cluster refuses they are given up as they are.
-    fn make_ready(self: &Arc<Self>, id: &MachineId, term: u64) {
+    pub(super) fn make_ready(self: &Arc<Self>, id: &MachineId, term: u64) {
         let state = self.parts.cluster.state();
         let ends = state
             .machines
@@ -485,6 +498,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 term,
                 volumes,
                 ready,
+                agreed: false,
             },
         );
     }
@@ -495,6 +509,43 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         match coming.get(id).is_some_and(|coming| coming.term == term) {
             true => coming.remove(id),
             false => None,
+        }
+    }
+
+    pub(super) fn agreed_to(&self, id: &MachineId, term: u64) {
+        if let Some(coming) = lock(&self.coming_over).get_mut(id)
+            && coming.term == term
+        {
+            coming.agreed = true;
+        }
+    }
+
+    /// Lets go of what was made ready for takeovers the cluster agreed to, where the machine is not to go on here in that term
+    /// any more: it was stopped, or another worker took it over, before it began here.
+    fn forget_coming_over(self: &Arc<Self>) {
+        let agreed: Vec<(MachineId, u64)> = lock(&self.coming_over)
+            .iter()
+            .filter(|(_, coming)| coming.agreed)
+            .map(|(id, coming)| (id.clone(), coming.term))
+            .collect();
+        if agreed.is_empty() {
+            return;
+        }
+        // Looked at after that, so that it has every takeover above.
+        let (state, node) = (self.parts.cluster.state(), self.node());
+        for (id, term) in agreed {
+            let still = state.machines.get(&id).is_some_and(|machine| {
+                machine.on.as_ref() == Some(&node)
+                    && machine
+                        .protected
+                        .as_ref()
+                        .is_some_and(|kept| kept.term == term)
+            });
+            if still {
+                continue;
+            }
+            let shared = Arc::clone(self);
+            tokio::spawn(async move { shared.not_coming_over(&id, term).await });
         }
     }
 
@@ -604,7 +655,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// At a keeper of a machine that runs elsewhere, its volumes are read ahead, as a coming machine's are: a takeover then
     /// opens them from what is here. And followed no more once it is not one.
-    pub(super) fn follow_kept(&self, state: &State) {
+    pub(super) fn follow_kept(self: &Arc<Self>, state: &State) {
+        self.forget_coming_over();
         let node = self.node();
         let ahead = |machine: &Machine| kept_ahead(machine, &node);
         let now: BTreeSet<MachineId> = state
@@ -1218,7 +1270,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let claimed = match self.shared.came_over(id, term) {
             Some(coming) => coming.ready.await.ok().flatten(),
             None => None,
-        };
+        }
+        // Terms begin anew with each protection: an answer of an earlier one says nothing of this one.
+        .filter(|answer| match answer {
+            Answer::Claimed { token, .. } => wanted
+                .protected
+                .as_ref()
+                .is_some_and(|kept| kept.token == *token),
+            _ => true,
+        });
         let claimed = match claimed {
             Some(answer) => Ok(answer),
             None => {
