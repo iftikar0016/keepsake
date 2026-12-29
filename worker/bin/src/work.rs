@@ -1385,6 +1385,8 @@ struct Shared<C, P: Processes> {
     /// Machines looked at again at the next pass though nothing the cluster
     /// says of them changed.
     look_now: Mutex<BTreeSet<MachineId>>,
+    /// Those that are looked at again after a wait that has begun.
+    looking_again: Mutex<BTreeSet<MachineId>>,
     /// The socket of this server's keeper, for protected machines.
     keeper: Option<PathBuf>,
     /// The cluster's node key, which the vmm of a protected machine proves to
@@ -4034,6 +4036,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 wake,
                 try_now: Mutex::default(),
                 look_now: Mutex::default(),
+                looking_again: Mutex::default(),
                 keeper: None,
                 node_key: None,
                 watched: Mutex::default(),

@@ -1619,6 +1619,24 @@ async fn disks_opened_for_a_machine_that_went_on_to_another_worker_are_given_up(
     three.end().await;
 }
 
+/// Each look at a machine that waits asks for the next one. Those that other changes bring do not add up.
+#[tokio::test]
+async fn a_machine_that_waits_for_its_keepers_asks_them_no_more_often_the_longer_it_waits() {
+    let three = Three::protected().await;
+    three.keepers.has.lock().unwrap().no = Some(String::from("only one of three is there"));
+    three.sides[0].vmm_dies("m");
+    let shared = three.sides[0].shared.as_ref().unwrap();
+    for _ in 0..30 {
+        shared.look_at_once(&"m".into());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = three.keepers.claims_of("worker-0");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let asked = three.keepers.claims_of("worker-0") - before;
+    assert!((1..=8).contains(&asked), "{asked} times in 1.5 s");
+    three.end().await;
+}
+
 /// Else the machine's disks are read from the pool when it goes on here, however long ago the storage server started again.
 #[tokio::test]
 async fn a_storage_server_that_started_again_follows_the_disks_of_kept_machines_again() {

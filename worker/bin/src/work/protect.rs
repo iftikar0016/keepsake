@@ -242,9 +242,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Looks at machine `id` again after `wait`, though nothing of it changed.
     fn look_again(self: &Arc<Self>, id: &MachineId, wait: Duration) {
+        // One look is enough, however often it is asked for: each look may ask for the next one.
+        if !lock(&self.looking_again).insert(id.clone()) {
+            return;
+        }
         let (shared, id) = (Arc::clone(self), id.clone());
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
+            lock(&shared.looking_again).remove(&id);
             shared.look_at_once(&id);
         });
     }
