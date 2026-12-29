@@ -223,6 +223,12 @@ const AGAIN_AFTER: [Duration; 3] = [
     Duration::from_millis(400),
 ];
 const TRIES: u32 = 4;
+/// The same for a protected machine that is to go on.
+const WAITED_FOR_AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_secs(1),
+];
 /// How long a machine whose vmm ended as it started waits before it is
 /// started again, after its first end: twice as long after each end that
 /// follows, [`ENDED_MOST`] at the most.
@@ -5051,6 +5057,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                                 slot.failing.take(),
                                 asked,
                                 slot.running.is_some(),
+                                self.shared.is_waited_for(id),
                             )),
                         };
                         if let Some(failing) = &slot.failing {
@@ -14390,24 +14397,30 @@ async fn unless_stopped<T>(
 
 /// What follows the failure of the work for `id` asked `asked`: tried again
 /// after a while that grows with each failure in a row for the same thing
-/// asked, and, with no vmm here, left as it is after [`TRIES`] of them.
+/// asked, and, with no vmm here, left as it is after [`TRIES`] of them. One
+/// that is `waited_for` is tried again soon, and never left.
 fn failed_again(
     id: &MachineId,
     before: Option<Failing>,
     asked: Box<Asked>,
     has_vmm: bool,
+    waited_for: bool,
 ) -> Failing {
     let tries = before
         .filter(|before| before.asked == asked)
         .map_or(0, |before| before.tries)
         + 1;
-    let wait = AGAIN_AFTER[(tries as usize - 1).min(AGAIN_AFTER.len() - 1)];
+    let (tries, after) = match waited_for {
+        true => (tries.min(TRIES - 1), &WAITED_FOR_AGAIN_AFTER),
+        false => (tries, &AGAIN_AFTER),
+    };
+    let wait = after[(tries as usize - 1).min(after.len() - 1)];
     match (has_vmm, tries >= TRIES) {
         (false, true) => {
             tracing::warn!(%id, tries, "the machine is left as it is after failing this many times in a row, until what is wanted of it changes")
         }
         _ => {
-            tracing::info!(%id, tries, wait_s = wait.as_secs(), "the machine's work failed; it is tried again later")
+            tracing::info!(%id, tries, wait_ms = wait.as_millis(), "the machine's work failed; it is tried again later")
         }
     }
     Failing {

@@ -516,10 +516,47 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .context("its open connections are not known here")?;
         }
         for (tap, address, scope) in nets {
-            self.point(id, scope, address, &Toward::Tap(tap))
-                .context("what is sent to it does not come here")?;
+            let here = Toward::Tap(tap);
+            // The routes applied last left this net out: its tap was not made then.
+            if self.point(id, scope, address, &here).is_err() {
+                self.route_now()?;
+                self.point(id, scope, address, &here)
+                    .context("what is sent to it does not come here")?;
+            }
         }
         Ok(())
+    }
+
+    /// Applies the routes as they are now, without waiting for the loop's next pass.
+    fn route_now(&self) -> anyhow::Result<()> {
+        let (Some(routes), Some(network)) = (self.routes_now(), &self.parts.network) else {
+            return Ok(());
+        };
+        let applied = network
+            .lock()
+            .expect("the network is not poisoned")
+            .apply(&routes);
+        match applied {
+            Ok(()) => *lock(&self.routed) = Some(routes),
+            // Another machine's, which the loop sees to.
+            Err(virtax_network::Error::NoTap(_)) => {}
+            Err(error) => return Err(anyhow!(error).context("the routes are not applied")),
+        }
+        Ok(())
+    }
+
+    /// Whether machine `id` is one that goes on from its newest save. Callers wait for it with their connections open, and it
+    /// is never given up: its start is tried again soon, and for as long as it takes.
+    pub(super) fn is_waited_for(&self, id: &MachineId) -> bool {
+        self.is_kept_here(id)
+            || self
+                .parts
+                .cluster
+                .state()
+                .machines
+                .get(id)
+                .and_then(|machine| machine.protected.as_ref())
+                .is_some_and(|kept| kept.term > 0)
     }
 }
 

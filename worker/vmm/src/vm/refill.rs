@@ -207,6 +207,31 @@ impl Refill {
         }
     }
 
+    /// Puts back all there is, while the machine is held, and leaves it at
+    /// that: for a protected machine. KVM lets the processors write to what
+    /// it puts back, and with its log of written pages on it counts each such
+    /// page as written: a save would carry all of the machine's memory. So
+    /// this is done before the log is turned on, and never after. What is not
+    /// back `within` costs its first touch a fault. How many pages are back.
+    pub fn at_once(&self, within: Duration) -> u64 {
+        if self.thread.is_none() {
+            return 0;
+        }
+        let mut state = self.shared.state();
+        (state.due, state.runs) = (true, true);
+        self.shared.changed.notify_all();
+        let (state, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, within, |state| state.due)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(state);
+        self.hold();
+        let mut state = self.shared.state();
+        state.due = false;
+        state.filled
+    }
+
     /// Lets the refill go on, the machine's processors running again.
     pub fn run(&self) {
         let mut state = self.shared.state();
@@ -294,6 +319,7 @@ fn drive(shared: &Shared, memory: &GuestMemoryMmap) {
                 if state.epoch == epoch {
                     state.due = false;
                     state.passes += 1;
+                    shared.changed.notify_all();
                 }
             }
             Passed::Cut => {}
@@ -685,6 +711,22 @@ mod tests {
         whole(&held, 1);
         idle.due();
         whole(&idle, 1);
+    }
+
+    /// For a protected machine: all of it at once while the machine is held,
+    /// and nothing once KVM's log of written pages may be on.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn at_once_puts_everything_back_while_the_machine_is_held_and_nothing_later() {
+        let Some(machine) = machine(64 * MIB, 64 * MIB) else {
+            return;
+        };
+        let refill = machine.refill(true, false);
+        let pages = refill.at_once(Duration::from_secs(10));
+        assert!(pages >= 64 * MIB / PAGE, "every page written: {pages}");
+        refill.run();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(refill.filled(), (pages, 1));
     }
 
     /// A refill that puts nothing back (its helper not set, or its thread not

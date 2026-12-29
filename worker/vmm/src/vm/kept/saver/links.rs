@@ -68,6 +68,18 @@ enum Over {
     Gone,
 }
 
+/// A save that takes longer than this is told of, once in a while.
+const SLOW: Duration = Duration::from_millis(200);
+const TOLD_AGAIN: Duration = Duration::from_secs(1);
+
+/// A save two keepers do not have yet.
+struct Waits {
+    save: u64,
+    began: Instant,
+    still: Duration,
+    bytes: usize,
+}
+
 struct Talk {
     recent: VecDeque<Frame>,
     held: usize,
@@ -80,7 +92,9 @@ struct Talk {
     /// opened.
     forgetting: bool,
     /// When each unconfirmed save was taken.
-    waiting: VecDeque<(u64, Instant)>,
+    waiting: VecDeque<Waits>,
+    /// When a slow save was last told of.
+    told: Option<Instant>,
     still: VecDeque<u32>,
     safe: VecDeque<u32>,
     bytes: u64,
@@ -195,6 +209,7 @@ impl Links {
                 over: Over::Not,
                 forgetting: false,
                 waiting: VecDeque::new(),
+                told: None,
                 still: VecDeque::new(),
                 safe: VecDeque::new(),
                 bytes: 0,
@@ -283,7 +298,12 @@ impl Links {
             save,
         };
         talk.bytes += frame.len() as u64;
-        talk.waiting.push_back((save, began));
+        talk.waiting.push_back(Waits {
+            save,
+            began,
+            still,
+            bytes: frame.len(),
+        });
         keep(&mut talk.still, micros(still));
         if (frame.len() - HEAD) as u64 <= wire::MOST {
             talk.held += frame.len();
@@ -468,12 +488,20 @@ impl Links {
         // Until the first one is confirmed the machine is not protected, and its saves wait for a full copy.
         let protected = talk.confirmed > self.from;
         talk.confirmed = confirmed;
-        while let Some(&(waits, began)) = talk.waiting.front()
-            && waits <= confirmed
-        {
-            talk.waiting.pop_front();
+        while let Some(waits) = talk.waiting.pop_front_if(|waits| waits.save <= confirmed) {
+            let took = waits.began.elapsed();
             if protected {
-                keep(&mut talk.safe, micros(began.elapsed()));
+                keep(&mut talk.safe, micros(took));
+            }
+            if took > SLOW && talk.told.is_none_or(|told| told.elapsed() > TOLD_AGAIN) {
+                talk.told = Some(Instant::now());
+                tracing::info!(
+                    save = waits.save,
+                    bytes = waits.bytes,
+                    still_us = waits.still.as_micros(),
+                    took_ms = took.as_millis(),
+                    "a save took long until two keepers had it"
+                );
             }
         }
         drop(talk);

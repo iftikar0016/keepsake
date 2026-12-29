@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use virtax_machine::{Block, Machine, Net};
@@ -22,6 +23,9 @@ use crate::vm::virtio::tap::Queues;
 use crate::vm::virtio::vhost_user::VhostUserBlock;
 use crate::vm::virtio::{Backend, Ending, Label, net};
 use crate::vm::{Built, How, Setup, Shape, Vm, Wanted, arch, comeback, fits_here};
+
+/// The longest a machine that goes on is held for its memory to be put in its processors' sight.
+const IN_SIGHT: Duration = Duration::from_millis(150);
 
 fn block_label(block: &Block) -> Label {
     Label {
@@ -164,9 +168,6 @@ impl Vm {
         self.paused.send_replace(false);
         self.processors.resume();
         self.running.set(true);
-        if let Some(refill) = &self.refill {
-            refill.run();
-        }
     }
 
     /// Saves the machine that goes on from a save, from its first instruction on, and lets it run.
@@ -176,9 +177,22 @@ impl Vm {
         kept: &proto::Kept,
         assets: String,
     ) -> anyhow::Result<()> {
+        // Before the saver turns KVM's log on.
+        let began = Instant::now();
+        let pages = self
+            .refill
+            .as_ref()
+            .map_or(0, |refill| refill.at_once(IN_SIGHT));
+        let in_sight_us = began.elapsed().as_micros();
         let saver = Saver::start(self.subject(machine, assets)?, kept)?;
         *lock(&self.saver) = Some(saver);
         self.go_on();
+        tracing::info!(
+            pages,
+            in_sight_us,
+            saver_us = began.elapsed().as_micros() - in_sight_us,
+            "the machine runs on, and is saved"
+        );
         Ok(())
     }
 
