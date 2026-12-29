@@ -1,0 +1,298 @@
+//! The journal: every save as the frame it came in, on the disk before anybody is told that the keeper has it.
+//!
+//! Two halves are used in turn. While one fills, what the other holds is brought into the machine's files, and then it is
+//! free again. A save larger than a half has a file of its own. Each save begins at a block of its own, so that the blocks
+//! of one that was confirmed are never written again while they count.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use sha2::{Digest, Sha256};
+
+use super::Order;
+use crate::disk::{BLOCK, Blocks, File, Place};
+use crate::wire::{At, Broken, HEAD, Head, Kind, Save};
+
+/// The place in [`Free`] of the file for saves larger than a half.
+const LARGE: usize = 2;
+const NAMES: [&str; 3] = ["journal-0", "journal-1", "journal-large"];
+/// After each frame, at the end of its last block.
+const SEAL: usize = 16;
+
+/// A save as it came, in memory that can be written to the disk as it is.
+pub struct Frame {
+    blocks: Blocks,
+    length: usize,
+    pub at: At,
+    pub after: At,
+}
+
+impl Frame {
+    /// The memory for a frame of `length` bytes, to be filled and given to [`Frame::new`].
+    #[must_use]
+    pub fn room(length: usize) -> Blocks {
+        Blocks::new(length + SEAL)
+    }
+
+    /// What `blocks` begins with, if it is a whole save.
+    pub fn new(blocks: Blocks) -> Result<Self, Broken> {
+        let head = head(&blocks)?;
+        let length = HEAD + usize::try_from(head.length).map_err(|_| Broken::Body)?;
+        if head.kind != Kind::Save || length + SEAL > blocks.len() {
+            return Err(Broken::NoFrame);
+        }
+        head.holds(&blocks[HEAD..length])?;
+        let said = Save::read(&blocks[HEAD..length])?.head;
+        Ok(Self {
+            at: At {
+                term: said.term,
+                save: head.number,
+            },
+            after: said.after,
+            blocks,
+            length,
+        })
+    }
+
+    pub fn of(bytes: &[u8]) -> Result<Self, Broken> {
+        let mut blocks = Self::room(bytes.len());
+        blocks[..bytes.len()].copy_from_slice(bytes);
+        Self::new(blocks)
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.blocks[..self.length]
+    }
+
+    pub fn save(&self) -> Result<Save<'_>, Broken> {
+        Save::read(&self.blocks[HEAD..self.length])
+    }
+}
+
+fn head(bytes: &[u8]) -> Result<Head, Broken> {
+    match bytes.first_chunk() {
+        Some(head) => Head::read(head),
+        None => Err(Broken::NoFrame),
+    }
+}
+
+/// Which parts of the journal hold saves that the files do not have for good yet.
+pub struct Free(Mutex<([bool; 3], bool)>, Condvar);
+
+impl Free {
+    fn held(&self) -> MutexGuard<'_, ([bool; 3], bool)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn free(&self, part: usize) {
+        self.held().0[part] = false;
+        self.1.notify_all();
+    }
+
+    /// Nothing will ever be free again: the disk failed, or the machine is dropped.
+    pub fn stop(&self) {
+        self.held().1 = true;
+        self.1.notify_all();
+    }
+
+    /// Waits until `part` is free; whether it is.
+    #[must_use]
+    pub fn wait(&self, part: usize) -> bool {
+        let mut held = self.held();
+        while held.0[part] && !held.1 {
+            held = self.1.wait(held).unwrap_or_else(PoisonError::into_inner);
+        }
+        !held.1
+    }
+}
+
+/// What is to be laid into the files for good, around the save that was just written.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Written {
+    /// The part that was left before it.
+    pub left: Option<usize>,
+    /// The part that holds this save alone.
+    pub alone: Option<usize>,
+}
+
+impl Written {
+    /// What follows from having written `frame`, in this order.
+    pub fn orders(self, frame: &Arc<Frame>) -> impl Iterator<Item = Order> {
+        let left = self.left.map(Order::Settle);
+        let lay = Order::Lay(frame.clone());
+        left.into_iter()
+            .chain([lay])
+            .chain(self.alone.map(Order::Settle))
+    }
+}
+
+pub struct Journal {
+    place: Arc<dyn Place>,
+    key: Vec<u8>,
+    halves: [Arc<dyn File>; 2],
+    large: Option<Arc<dyn File>>,
+    size: u64,
+    half: usize,
+    at: u64,
+    pub free: Arc<Free>,
+}
+
+impl Journal {
+    /// A new journal. All its blocks are written once now, so that no save waits for the file system to find room for it.
+    pub fn new(place: Arc<dyn Place>, key: &str, size: u64) -> io::Result<Self> {
+        let size = size.next_multiple_of(BLOCK as u64).max(BLOCK as u64);
+        let zeros = Blocks::new((1 << 20).min(size as usize));
+        for name in &NAMES[..2] {
+            let file = place.create(name, 0, true)?;
+            let mut at = 0;
+            while at < size {
+                let part = (size - at).min(zeros.len() as u64);
+                file.write_through(at, &zeros[..part as usize])?;
+                at += part;
+            }
+        }
+        Self::open(place, key)?.ok_or_else(|| io::Error::other("the new journal is not there"))
+    }
+
+    pub fn open(place: Arc<dyn Place>, key: &str) -> io::Result<Option<Self>> {
+        let (Some(first), Some(second)) =
+            (place.open(NAMES[0], true)?, place.open(NAMES[1], true)?)
+        else {
+            return Ok(None);
+        };
+        let size = first.size()?.min(second.size()?);
+        Ok(Some(Self {
+            large: place.open(NAMES[LARGE], true)?,
+            place,
+            key: key.as_bytes().to_vec(),
+            halves: [first, second],
+            size,
+            half: 0,
+            at: 0,
+            free: Arc::new(Free(
+                Mutex::new(([true, false, false], false)),
+                Condvar::new(),
+            )),
+        }))
+    }
+
+    /// The part that has to be free before `frame` can be written.
+    #[must_use]
+    pub fn needs(&self, frame: &Frame) -> Option<usize> {
+        let length = frame.blocks.len() as u64;
+        let part = if length > self.size {
+            LARGE
+        } else if self.at + length > self.size {
+            1 - self.half
+        } else {
+            return None;
+        };
+        self.free.held().0[part].then_some(part)
+    }
+
+    /// Writes a save down: once this returns, no power cut loses it. What it `needs` is free.
+    pub fn write(&mut self, frame: &mut Frame) -> io::Result<Written> {
+        let length = frame.blocks.len() as u64;
+        let mut written = Written::default();
+        let (file, part, at) = if length > self.size {
+            let file = match &self.large {
+                Some(file) => file.clone(),
+                None => self.place.create(NAMES[LARGE], 0, true)?,
+            };
+            self.large = Some(file.clone());
+            self.free.held().0[LARGE] = true;
+            written.alone = Some(LARGE);
+            (file, LARGE, 0)
+        } else {
+            if self.at + length > self.size {
+                written.left = Some(self.half);
+                self.half = 1 - self.half;
+                self.at = 0;
+                self.free.held().0[self.half] = true;
+            }
+            let at = self.at;
+            self.at += length;
+            (self.halves[self.half].clone(), self.half, at)
+        };
+        let seal = self.seal(part, at, &frame.blocks[..HEAD]);
+        let end = frame.blocks.len();
+        frame.blocks[end - SEAL..].copy_from_slice(&seal);
+        file.write_through(at, &frame.blocks)?;
+        Ok(written)
+    }
+
+    /// Old bytes lie behind the newest save, and among them what a guest had in its memory. The seal is made with the
+    /// machine's token, which no guest knows: what a guest wrote is never read back as a save.
+    fn seal(&self, part: usize, at: u64, head: &[u8]) -> [u8; SEAL] {
+        let mut hash = Sha256::new();
+        hash.update((self.key.len() as u64).to_le_bytes());
+        hash.update(&self.key);
+        hash.update([part as u8]);
+        hash.update(at.to_le_bytes());
+        hash.update(head);
+        let mut seal = [0; SEAL];
+        seal.copy_from_slice(&hash.finalize()[..SEAL]);
+        seal
+    }
+
+    /// The saves in an unbroken row after `laid`, oldest first. The next one is written over the oldest, so all of them have
+    /// to be in the files for good before.
+    pub fn read(&self, laid: At) -> anyhow::Result<Vec<Frame>> {
+        let mut found = HashMap::new();
+        let mut last = laid;
+        for (part, file) in self.halves.iter().chain(&self.large).enumerate() {
+            let size = file.size()? as usize / BLOCK * BLOCK;
+            let mut all = Blocks::new(size);
+            file.read_at(0, &mut all)?;
+            let mut at = 0;
+            while at < size {
+                let Some(frame) = self.whole(part, at, &all) else {
+                    at += BLOCK;
+                    continue;
+                };
+                at += frame.blocks.len();
+                last = last.max(frame.at);
+                if frame.at > laid {
+                    found.insert(frame.after, frame);
+                }
+            }
+        }
+        let mut row = Vec::new();
+        let mut newest = laid;
+        while let Some(frame) = found.remove(&newest) {
+            newest = frame.at;
+            row.push(frame);
+        }
+        // A save is written only once the one before it is on the disk. So a power cut leaves none behind a gap: this is
+        // damage, and what the gap held may have been confirmed.
+        anyhow::ensure!(
+            newest == last,
+            "its journal has save {} of term {}, but the row of saves ends at {} of term {}: one between them is damaged",
+            last.save,
+            last.term,
+            newest.save,
+            newest.term
+        );
+        Ok(row)
+    }
+
+    fn whole(&self, part: usize, at: usize, all: &[u8]) -> Option<Frame> {
+        let head = head(&all[at..]).ok()?;
+        let length = HEAD.checked_add(usize::try_from(head.length).ok()?)?;
+        let blocks = (length + SEAL).next_multiple_of(BLOCK);
+        let bytes = all.get(at..at.checked_add(blocks)?)?;
+        if bytes[blocks - SEAL..] != self.seal(part, at as u64, &bytes[..HEAD]) {
+            return None;
+        }
+        Frame::of(&bytes[..length]).ok()
+    }
+
+    /// How much of it holds saves that the files do not have for good yet.
+    #[must_use]
+    pub fn used(&self) -> u64 {
+        let other = self.free.held().0[1 - self.half];
+        self.at + if other { self.size } else { 0 }
+    }
+}

@@ -1,0 +1,365 @@
+//! What a keeper has of one machine on its disk, and how it is read back after a power cut.
+//!
+//! - `about-0`, `about-1`: the promise, which files count, and up to which save they are laid. Written in turn, so that a
+//!   write that is cut off leaves the one before.
+//! - `state-0`, `state-1`: the state and the last packets of the save the files are laid up to, in turn too.
+//! - `journal-0`, `journal-1`, `journal-large`: the saves after it.
+//! - `memory.N`, `disk-N.N`, `map-N.N`: the machine as of that save, and any part of the saves after it.
+//!
+//! Nothing here waits or starts a thread: what is to be done in the background is an [`Order`] for the [`Back`].
+
+pub mod files;
+pub mod journal;
+
+#[cfg(test)]
+mod cuts;
+
+use std::io;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde::{Deserialize, Serialize};
+
+use crate::disk::{File, Place};
+use crate::rules::Promise;
+use crate::wire::{At, HEAD, Head, Keeper, Kind, Save, frame, said, says};
+pub use files::{Files, Shape};
+pub use journal::{Frame, Free, Journal, Written};
+
+/// Two files written in turn.
+struct Slots {
+    place: Arc<dyn Place>,
+    names: [String; 2],
+    files: [Option<Arc<dyn File>>; 2],
+    /// The one that is written next. The other holds what counts.
+    next: usize,
+}
+
+impl Slots {
+    fn open(place: &Arc<dyn Place>, name: &str) -> io::Result<Self> {
+        let names = [format!("{name}-0"), format!("{name}-1")];
+        Ok(Self {
+            files: [place.open(&names[0], false)?, place.open(&names[1], false)?],
+            place: place.clone(),
+            names,
+            next: 0,
+        })
+    }
+
+    /// The whole frame in one of them, if there is one.
+    fn read(&self, slot: usize) -> io::Result<Option<(Head, Vec<u8>)>> {
+        let Some(file) = &self.files[slot] else {
+            return Ok(None);
+        };
+        let mut head = [0; HEAD];
+        file.read_at(0, &mut head)?;
+        let Ok(head) = Head::read(&head) else {
+            return Ok(None);
+        };
+        if head.length > file.size()? {
+            return Ok(None);
+        }
+        let mut body = vec![0; head.length as usize];
+        file.read_at(HEAD as u64, &mut body)?;
+        Ok(head.holds(&body).is_ok().then_some((head, body)))
+    }
+
+    fn is_empty(&self, slot: usize) -> io::Result<bool> {
+        self.files[slot]
+            .as_ref()
+            .map_or(Ok(true), |file| Ok(file.size()? == 0))
+    }
+
+    /// Writes and flushes the next one. It counts from `turn` on.
+    fn write(&mut self, frame: &[u8]) -> io::Result<()> {
+        let file = match &self.files[self.next] {
+            Some(file) => file.clone(),
+            None => self.place.create(&self.names[self.next], 0, false)?,
+        };
+        self.files[self.next] = Some(file.clone());
+        file.write_at(0, frame)?;
+        file.sync()
+    }
+
+    fn turn(&mut self) {
+        self.next = 1 - self.next;
+    }
+}
+
+/// What is known of a machine besides its content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    pub machine: String,
+    pub token: String,
+    /// All of the machine's keepers; none until its first monitor said them.
+    pub keepers: Vec<Keeper>,
+    pub term: u64,
+    /// The server the term was promised to: the one the machine runs on.
+    pub to: String,
+    /// The machine ended by itself or was stopped: nobody takes it over.
+    pub ended: bool,
+    pub shape: Shape,
+    /// Which files count: see [`Files::turn`].
+    pub turn: u64,
+    /// The save they are laid up to. None: there never was a whole copy.
+    pub laid: Option<At>,
+}
+
+impl About {
+    #[must_use]
+    pub fn promise(&self) -> Promise {
+        Promise {
+            term: self.term,
+            to: self.to.clone(),
+        }
+    }
+}
+
+/// [`About`], and the disk it is on.
+pub struct Known(Mutex<(About, u64, Slots)>);
+
+impl Known {
+    fn new(about: About, slots: Slots) -> io::Result<Self> {
+        let known = Self(Mutex::new((about, 0, slots)));
+        known.change(|_| ())?;
+        Ok(known)
+    }
+
+    fn read(mut slots: Slots) -> anyhow::Result<Option<Self>> {
+        let mut found: Option<(u64, About, usize)> = None;
+        for slot in 0..2 {
+            if let Some((head, body)) = slots.read(slot)?
+                && found
+                    .as_ref()
+                    .is_none_or(|(number, ..)| head.number > *number)
+            {
+                found = Some((head.number, said(&body)?, slot));
+            }
+        }
+        let Some((number, about, slot)) = found else {
+            // The very first one, cut off: nobody was ever told anything.
+            anyhow::ensure!(
+                slots.is_empty(0)? || slots.is_empty(1)?,
+                "neither of its files about-0 and about-1 can be read, so what it promised is not known"
+            );
+            return Ok(None);
+        };
+        slots.next = 1 - slot;
+        Ok(Some(Self(Mutex::new((about, number, slots)))))
+    }
+
+    #[must_use]
+    pub fn now(&self) -> About {
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.0.clone()
+    }
+
+    /// Changes it, on the disk before anybody can see it.
+    pub fn change(&self, change: impl FnOnce(&mut About)) -> io::Result<()> {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (about, number, slots) = &mut *held;
+        let mut new = about.clone();
+        change(&mut new);
+        slots.write(&says(Kind::Answer, *number + 1, &new))?;
+        slots.turn();
+        *number += 1;
+        *about = new;
+        Ok(())
+    }
+}
+
+/// Work on the files, done one after the other in the background.
+pub enum Order {
+    /// Lays a save that is in the journal.
+    Lay(Arc<Frame>),
+    /// Makes sure that everything laid so far is there for good. Then this part of the journal is free.
+    Settle(usize),
+    /// A full copy is all there, and takes the place of the files so far. Answered once that is for good.
+    Whole(Box<Files>, Sender<()>),
+    /// Makes the directory of a claim of this name.
+    HandOut(String, Sender<io::Result<PathBuf>>),
+    /// Sends everything as a full copy. Nothing is laid meanwhile.
+    Copy(TcpStream, Sender<io::Result<()>>),
+}
+
+pub struct Back {
+    place: Arc<dyn Place>,
+    known: Arc<Known>,
+    states: Slots,
+    pub files: Option<Files>,
+    free: Option<Arc<Free>>,
+}
+
+impl Back {
+    /// Does one thing. After an error the machine is not to be touched again before it was read back from the disk.
+    pub fn follow(&mut self, order: Order) -> anyhow::Result<()> {
+        match order {
+            Order::Lay(frame) => {
+                let files = self.files.as_mut();
+                let files = files.ok_or_else(|| anyhow::anyhow!("a save came before a copy"))?;
+                files.lay(frame.at, &frame.save()?)?;
+            }
+            Order::Settle(part) => {
+                self.settle()?;
+                if let Some(free) = &self.free {
+                    free.free(part);
+                }
+            }
+            Order::Whole(files, done) => {
+                let old = self.files.replace(*files);
+                self.settle()?;
+                drop(old);
+                self.tidy()?;
+                let _ = done.send(());
+            }
+            Order::HandOut(name, done) => {
+                let _ = done.send(match &self.files {
+                    Some(files) => files.hand_out(&*self.place, &name),
+                    None => Err(io::Error::other("there is no whole copy")),
+                });
+            }
+            Order::Copy(mut to, done) => {
+                let _ = done.send(match &self.files {
+                    Some(files) => files.copy(|frame| io::Write::write_all(&mut to, frame)),
+                    None => Err(io::Error::other("there is no whole copy")),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The files first, then the state, then the word that both are as of this save.
+    fn settle(&mut self) -> io::Result<()> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        if self.known.now().laid == Some(files.at) {
+            return Ok(());
+        }
+        files.sync()?;
+        self.states.write(&files.as_save())?;
+        self.known.change(|about| {
+            about.laid = Some(files.at);
+            about.turn = files.turn;
+            about.shape = files.shape.clone();
+        })?;
+        self.states.turn();
+        Ok(())
+    }
+
+    /// Removes the files of copies that no longer count, or never did.
+    fn tidy(&self) -> io::Result<()> {
+        let turn = self.known.now().turn;
+        for name in self.place.names()? {
+            if Files::of_another(&name, turn) {
+                self.place.remove(&name)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn frees(&mut self, free: Arc<Free>) {
+        self.free = Some(free);
+    }
+}
+
+/// All of it, as it is when a machine begins to be kept or was read back.
+pub struct Store {
+    pub known: Arc<Known>,
+    pub back: Back,
+    /// There once there was a whole copy.
+    pub journal: Option<Journal>,
+    pub newest: Option<At>,
+    /// The saves that were read back, oldest first.
+    pub recent: Vec<Arc<Frame>>,
+    /// Why there is no whole copy although there was one. What was promised still holds, but nothing goes on from here.
+    pub damaged: Option<String>,
+}
+
+impl Store {
+    /// A machine this keeper has nothing of yet.
+    pub fn begin(place: Arc<dyn Place>, about: About) -> io::Result<Self> {
+        let known = Known::new(about, Slots::open(&place, "about")?)?;
+        Self::empty(place, known)
+    }
+
+    fn empty(place: Arc<dyn Place>, known: Known) -> io::Result<Self> {
+        let known = Arc::new(known);
+        let back = Back {
+            states: Slots::open(&place, "state")?,
+            place,
+            known: known.clone(),
+            files: None,
+            free: None,
+        };
+        back.tidy()?;
+        Ok(Self {
+            known,
+            back,
+            journal: None,
+            newest: None,
+            recent: Vec::new(),
+            damaged: None,
+        })
+    }
+
+    /// Reads a machine back. `None`: nothing was ever promised or said here.
+    pub fn read(place: Arc<dyn Place>) -> anyhow::Result<Option<Self>> {
+        let Some(known) = Known::read(Slots::open(&place, "about")?)? else {
+            return Ok(None);
+        };
+        let mut store = Self::empty(place, known)?;
+        let about = store.known.now();
+        if let Some(laid) = about.laid
+            && let Err(error) = store.read_back(&about, laid)
+        {
+            store.back.files = None;
+            store.damaged = Some(format!("{error:#}"));
+        }
+        Ok(Some(store))
+    }
+
+    fn read_back(&mut self, about: &About, laid: At) -> anyhow::Result<()> {
+        let mut files = Files::open(&*self.back.place, about.turn, about.shape.clone())?;
+        let mut state = None;
+        for slot in 0..2 {
+            if let Some((head, body)) = self.back.states.read(slot)?
+                && head.kind == Kind::Save
+                && let Ok(save) = Save::read(&body)
+                && (save.head.term, head.number) == (laid.term, laid.save)
+            {
+                files.say(laid, &save);
+                state = Some(slot);
+            }
+        }
+        let slot = state.ok_or_else(|| {
+            anyhow::anyhow!(
+                "the state of save {} is damaged in state-0 and state-1",
+                laid.save
+            )
+        })?;
+        self.back.states.next = 1 - slot;
+        let journal = Journal::open(self.back.place.clone(), &about.token)?
+            .ok_or_else(|| anyhow::anyhow!("its journal is not there"))?;
+        self.back.frees(journal.free.clone());
+        let row = journal.read(laid)?;
+        self.back.files = Some(files);
+        for frame in row {
+            let frame = Arc::new(frame);
+            self.back.follow(Order::Lay(frame.clone()))?;
+            self.recent.push(frame);
+        }
+        self.back.settle()?;
+        self.newest = self.back.files.as_ref().map(|files| files.at);
+        self.journal = Some(journal);
+        Ok(())
+    }
+}
+
+/// The frame of a word without a body.
+#[must_use]
+pub fn word(kind: Kind, number: u64) -> Vec<u8> {
+    frame(kind, number, &[])
+}

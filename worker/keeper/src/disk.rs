@@ -1,0 +1,252 @@
+//! Files as the store needs them, behind a small trait: a test's version loses at a power cut what was not flushed.
+
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const BLOCK: usize = 4096;
+
+pub trait File: Send + Sync {
+    /// Fills `into`; what lies past the end reads as zeros.
+    fn read_at(&self, at: u64, into: &mut [u8]) -> io::Result<()>;
+    /// On the disk some time, or after `sync`.
+    fn write_at(&self, at: u64, data: &[u8]) -> io::Result<()>;
+    /// On the disk for good once it returns. For whole blocks from a [`Blocks`], in a file opened for it.
+    fn write_through(&self, at: u64, data: &[u8]) -> io::Result<()>;
+    /// The whole file reads as zeros, at the size it had. On the disk as with `write_at`.
+    fn wipe(&self) -> io::Result<()>;
+    fn sync(&self) -> io::Result<()>;
+    fn size(&self) -> io::Result<u64>;
+}
+
+/// The directory of one machine.
+pub trait Place: Send + Sync {
+    /// `through`: the file is only written with `write_through`.
+    fn open(&self, name: &str, through: bool) -> io::Result<Option<Arc<dyn File>>>;
+    /// A new file of zeros in place of any of that name. Its name is on the disk for good once it returns.
+    fn create(&self, name: &str, size: u64, through: bool) -> io::Result<Arc<dyn File>>;
+    fn remove(&self, name: &str) -> io::Result<()>;
+    fn names(&self) -> io::Result<Vec<String>>;
+    /// Makes the directory `to` with links to files of this place under other names, and with new files.
+    fn hand_out(
+        &self,
+        to: &str,
+        links: &[(String, String)],
+        files: &[(String, Vec<u8>)],
+    ) -> io::Result<PathBuf>;
+}
+
+/// Memory in whole blocks at addresses that a disk can read from by itself.
+pub struct Blocks(Vec<Block>);
+
+#[derive(Clone)]
+#[repr(C, align(4096))]
+struct Block([u8; BLOCK]);
+
+impl Blocks {
+    #[must_use]
+    pub fn new(bytes: usize) -> Self {
+        Self(vec![Block([0; BLOCK]); bytes.div_ceil(BLOCK)])
+    }
+}
+
+impl std::ops::Deref for Blocks {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: a `Block` is nothing but its bytes, and the vector's blocks lie one after the other.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * BLOCK) }
+    }
+}
+
+impl std::ops::DerefMut for Blocks {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and any byte is a valid one.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.0.len() * BLOCK) }
+    }
+}
+
+/// A directory of a real disk.
+pub struct Dir(PathBuf);
+
+impl Dir {
+    /// Opens the directory, or makes it.
+    pub fn new(path: PathBuf) -> io::Result<Self> {
+        if !path.is_dir() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&path)?;
+            if let Some(parent) = path.parent() {
+                fs::File::open(parent)?.sync_all()?;
+            }
+        }
+        Ok(Self(path))
+    }
+
+    /// Some file systems know no `O_DIRECT`: there a write is followed by a flush.
+    fn open_as(&self, name: &str, through: bool, create: bool) -> io::Result<Real> {
+        let path = self.0.join(name);
+        let open = |direct: bool| {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(create).mode(0o600);
+            if direct {
+                // Past the page cache, and through the disk's own cache with the write itself. In blocks that were written
+                // before, the file system has nothing of its own to write down: one trip to the disk, not two.
+                options.custom_flags(libc::O_DIRECT | libc::O_DSYNC);
+            }
+            options.open(&path)
+        };
+        let (file, direct) = match open(through) {
+            Err(error) if through && error.raw_os_error() == Some(libc::EINVAL) => {
+                (open(false)?, false)
+            }
+            other => (other?, through),
+        };
+        Ok(Real {
+            file,
+            direct,
+            changed: AtomicBool::new(true),
+        })
+    }
+}
+
+impl Place for Dir {
+    fn open(&self, name: &str, through: bool) -> io::Result<Option<Arc<dyn File>>> {
+        match self.open_as(name, through, false) {
+            Ok(file) => Ok(Some(Arc::new(file))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn create(&self, name: &str, size: u64, through: bool) -> io::Result<Arc<dyn File>> {
+        self.remove(name)?;
+        let made = self.open_as(name, through, true)?;
+        made.file.set_len(size)?;
+        made.file.sync_all()?;
+        fs::File::open(&self.0)?.sync_all()?;
+        Ok(Arc::new(made))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        match fs::remove_file(self.0.join(name)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn names(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.0)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    fn hand_out(
+        &self,
+        to: &str,
+        links: &[(String, String)],
+        files: &[(String, Vec<u8>)],
+    ) -> io::Result<PathBuf> {
+        let all = self.0.join("claims");
+        // What was handed out for a claim before is no longer to be opened. Whoever has it open keeps it.
+        match fs::remove_dir_all(&all) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let dir = all.join(to);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        for (from, name) in links {
+            fs::hard_link(self.0.join(from), dir.join(name))?;
+        }
+        for (name, data) in files {
+            fs::write(dir.join(name), data)?;
+        }
+        Ok(dir)
+    }
+}
+
+struct Real {
+    file: fs::File,
+    direct: bool,
+    /// Whether anything was written since the last flush.
+    changed: AtomicBool,
+}
+
+impl File for Real {
+    fn read_at(&self, mut at: u64, mut into: &mut [u8]) -> io::Result<()> {
+        while !into.is_empty() {
+            match self.file.read_at(into, at) {
+                Ok(0) => {
+                    into.fill(0);
+                    break;
+                }
+                Ok(read) => {
+                    into = &mut into[read..];
+                    at += read as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, at: u64, data: &[u8]) -> io::Result<()> {
+        self.changed.store(true, Ordering::Release);
+        self.file.write_all_at(data, at)
+    }
+
+    fn write_through(&self, at: u64, data: &[u8]) -> io::Result<()> {
+        self.file.write_all_at(data, at)?;
+        if self.direct {
+            return Ok(());
+        }
+        self.file.sync_data()
+    }
+
+    fn wipe(&self) -> io::Result<()> {
+        self.changed.store(true, Ordering::Release);
+        let size = self.size()?;
+        if size == 0 {
+            return Ok(());
+        }
+        // SAFETY: a plain system call on a file of ours, with no memory given to it.
+        let done = unsafe {
+            libc::fallocate(
+                self.file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                0,
+                size.cast_signed(),
+            )
+        };
+        if done == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        if self.changed.swap(false, Ordering::AcqRel) {
+            // After a flush that failed, the kernel forgets what it could not write. The store never goes on after that.
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+}
