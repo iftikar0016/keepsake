@@ -24,6 +24,10 @@ pub trait Kept: Send + Sync {
     /// hears the keepers, never while the device is shut by the same thread; must not wait for the machine.
     fn let_go(&self, _save: u64) {}
 
+    /// Whether what the machine says is held back from now on. `false` once the machine is protected no more: everything goes
+    /// out now, and from then on at once.
+    fn hold(&self, _on: bool) {}
+
     /// The machine goes on from a save, and these packets were sealed in it or shortly before: whether they ever went out is
     /// not known, so they go out now. Whoever gets one twice throws the second away, as with any network.
     fn again(&self, _packets: Vec<Vec<u8>>) {}
@@ -63,14 +67,16 @@ pub struct Sealed {
 /// Rung by a device that has something for the outside, so that a save is taken soon. An idle machine says nothing, and is
 /// hardly ever saved.
 #[derive(Clone, Default)]
-pub struct Bell(Arc<(AtomicBool, Mutex<()>, Condvar)>);
+pub struct Bell(Arc<(AtomicBool, Mutex<u32>, Condvar)>);
 
 impl Bell {
-    /// Cheap to ring again and again: only the first ring since the last answer wakes anybody.
+    /// Cheap to ring again and again: only the first ring since the last answer wakes anybody, and only somebody who waits.
     pub fn ring(&self) {
         if !self.0.0.swap(true, Ordering::AcqRel) {
-            let _held = self.0.1.lock().unwrap_or_else(PoisonError::into_inner);
-            self.0.2.notify_all();
+            let waited = self.0.1.lock().unwrap_or_else(PoisonError::into_inner);
+            if *waited > 0 {
+                self.0.2.notify_all();
+            }
         }
     }
 
@@ -90,12 +96,14 @@ impl Bell {
             if left == Duration::ZERO {
                 return false;
             }
+            *held += 1;
             held = self
                 .0
                 .2
                 .wait_timeout(held, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            *held -= 1;
         }
         true
     }

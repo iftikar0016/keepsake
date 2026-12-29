@@ -67,6 +67,14 @@ pub trait Function: Send {
     fn repair(&mut self) {}
     /// Tells the driver once of what the function's queues hold.
     fn announce(&self) {}
+    /// Has another device serve a net, from where this one stands; the machine's processors are held.
+    #[cfg(feature = "testing")]
+    fn exchange(
+        &mut self,
+        _make: &mut super::virtio::Make<'_>,
+    ) -> anyhow::Result<Option<Arc<dyn super::kept::gate::Kept>>> {
+        Ok(None)
+    }
 }
 
 pub struct Config {
@@ -412,6 +420,18 @@ impl Root {
 
     pub fn functions(&mut self) -> impl Iterator<Item = &mut Box<dyn Function>> {
         self.functions.iter_mut().flatten()
+    }
+
+    /// Has another device serve the machine's first net.
+    #[cfg(feature = "testing")]
+    pub fn exchange_net(
+        &mut self,
+        make: &mut super::virtio::Make<'_>,
+    ) -> anyhow::Result<Option<Arc<dyn super::kept::gate::Kept>>> {
+        let net = self
+            .functions()
+            .find(|function| function.label().kind == saved::Kind::Net);
+        net.map_or(Ok(None), |net| net.exchange(make))
     }
 
     pub fn address(&self) -> u32 {
