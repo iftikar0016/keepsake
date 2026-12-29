@@ -219,7 +219,7 @@ failures! {
     proto::NotTakenOver => "virtax.cluster.NotTakenOver", Conflict, "the machine cannot be taken over as the cluster is";
     proto::MachineProtected => "virtax.cluster.MachineProtected", Conflict, "the machine is protected: unprotect it first";
     proto::NotProtected => "virtax.cluster.NotProtected", Conflict, "the machine is not to be protected";
-    proto::TooFewKeepers => "virtax.cluster.TooFewKeepers", Exhausted, "a protected machine needs two other workers that can take it";
+    proto::TooFewKeepers => "virtax.cluster.TooFewKeepers", Exhausted, "a protected machine needs two other workers that can take it, each with room for all of its memory: a copy that is ready to go on stands by there";
     proto::RunsThere => "virtax.cluster.RunsThere", Conflict, "the worker the machine moved to runs it";
     proto::NotArriving => "virtax.cluster.NotArriving", Conflict, "the machine is not between two workers";
     proto::CannotFollow => "virtax.cluster.CannotFollow", Conflict, "the node's build cannot apply the rules the cluster has agreed to";

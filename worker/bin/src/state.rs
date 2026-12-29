@@ -286,6 +286,9 @@ pub struct Protected {
     pub volumes: Vec<(VolumeName, LiveLeft)>,
     /// It is to be protected no more.
     pub ending: bool,
+    /// Which protection of the machine this is, as its keepers know it.
+    #[serde(default)]
+    pub token: String,
 }
 
 /// A protected machine goes on on `to`, whose keeper claimed it in `term`.
@@ -757,6 +760,7 @@ pub enum Change {
         machine: MachineId,
         term: u64,
         volumes: Vec<(VolumeName, LiveLeft)>,
+        token: String,
     },
     /// From the fifteenth rules: the machine is protected no more.
     Unprotected {
@@ -1913,6 +1917,7 @@ impl State {
                 machine,
                 term,
                 volumes,
+                token,
             } => {
                 let found = self
                     .machines
@@ -1922,6 +1927,7 @@ impl State {
                     Some(kept) if *term == 0 || !kept.ending => {
                         kept.term = *term;
                         kept.volumes.clone_from(volumes);
+                        kept.token.clone_from(token);
                         Ok(())
                     }
                     _ => Err(Refused::Wrong(String::from(

@@ -190,9 +190,11 @@ pub fn reporting(change: &Change) -> Reporting {
             machine,
             term,
             volumes,
+            token,
         } => R::Protected(cluster::reported::Kept {
             machine: machine.0.clone(),
             term: *term,
+            token: token.clone(),
             volumes: volumes
                 .iter()
                 .map(|(volume, left)| cluster::KeptVolume {

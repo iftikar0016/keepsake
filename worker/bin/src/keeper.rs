@@ -1,6 +1,6 @@
 //! This server's keeper, asked over its socket: `virtax_keeper::wire` says what is said.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -27,10 +27,10 @@ pub async fn ask(at: &Path, ask: &Ask) -> anyhow::Result<Answer> {
 }
 
 /// Hands on every machine the keeper claims because the server it ran on fell silent, for as long as `gone` listens.
-pub async fn watch(at: PathBuf, gone: impl Fn(Answer)) {
+pub async fn watch(at: &Path, gone: impl Fn(Answer)) {
     loop {
         let told = async {
-            let mut keeper = open(&at, &Ask::Watch).await?;
+            let mut keeper = open(at, &Ask::Watch).await?;
             loop {
                 gone(next(&mut keeper).await?);
             }

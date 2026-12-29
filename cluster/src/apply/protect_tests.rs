@@ -85,6 +85,7 @@ fn kept(term: u64) -> Reported {
     Reported::Protected(proto::reported::Kept {
         machine: String::from("m1"),
         term,
+        token: String::from("the first time"),
         volumes: vec![proto::KeptVolume {
             volume: String::from("d1"),
             left: Some(proto::LiveLeft {
@@ -239,6 +240,7 @@ fn a_running_machine_gets_its_own_worker_and_two_others_as_keepers_and_its_ends_
     let state = protected_now();
     assert_eq!(keeping(&state).term, 1);
     assert_eq!(keeping(&state).volumes[0].left.as_ref().unwrap().end, 4096);
+    assert_eq!(keeping(&state).token, "the first time");
     let mut again = state.clone();
     done(&mut again, protect());
     assert!(again == state, "asked again, nothing changes");
@@ -678,4 +680,69 @@ fn a_machine_is_protected_only_where_nothing_else_is_under_way() {
         }),
     );
     refused_as(&captured, protect(), "virtax.machine.WrongPhase");
+}
+
+/// A copy stands by at each other keeper, with all of the machine's memory: placement counts it there, wherever the machine is.
+#[test]
+fn a_protected_machines_memory_counts_on_all_three_of_its_keepers() {
+    let given = |state: &State| -> Vec<u64> {
+        ["w1", "w2", "w3", "w4"]
+            .into_iter()
+            .map(|worker| {
+                let given = place::given_to(state, worker);
+                assert_eq!(given, place::given_to_walked(state, worker), "{worker}");
+                given >> 30
+            })
+            .collect()
+    };
+    assert_eq!(given(&running()), [1, 0, 0, 0]);
+    let mut state = protected_now();
+    assert_eq!(given(&state), [1, 1, 1, 0]);
+    done(&mut state, over("w1", "w3", 2));
+    assert_eq!(given(&state), [1, 1, 1, 0], "as before");
+    let mut ending = state.clone();
+    done(&mut ending, unprotect());
+    done(
+        &mut ending,
+        says("w3", 1, Reported::Unprotected(String::from("m1"))),
+    );
+    assert_eq!(given(&ending), [0, 0, 1, 0]);
+    done(&mut state, stop());
+    done(&mut state, is("w3", 1, Phase::Stopped));
+    assert_eq!(given(&state), [0, 0, 0, 0]);
+}
+
+/// Workers with room for a machine of 1 GiB, but for those of `full`.
+fn with_room_but(full: &[&str]) -> State {
+    let mut state = running();
+    for worker in ["w1", "w2", "w3", "w4"] {
+        done(
+            &mut state,
+            Change::Capacity(proto::Capacity {
+                node: String::from(worker),
+                cpus: 8,
+                memory_total: 8 << 30,
+                memory_in_use: Some(if full.contains(&worker) {
+                    (8 << 30) - (1 << 29)
+                } else {
+                    1 << 30
+                }),
+                ..Default::default()
+            }),
+        );
+    }
+    state
+}
+
+#[test]
+fn a_machine_is_not_protected_where_its_copies_do_not_fit() {
+    let mut state = with_room_but(&["w2"]);
+    done(&mut state, protect());
+    assert_eq!(keeping(&state).keepers, ["w1", "w3", "w4"]);
+    let refusal = refused_as(
+        &with_room_but(&["w2", "w4"]),
+        protect(),
+        "virtax.cluster.TooFewKeepers",
+    );
+    assert!(refusal.reason.contains("room for all of its memory"));
 }

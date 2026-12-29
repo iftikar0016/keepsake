@@ -37,6 +37,7 @@ fn a_protected_machine_is_answered_with_its_keepers_and_not_with_where_its_volum
     let placed = Placed {
         protected: Some(virtax_cluster::proto::Protected {
             volumes: vec![Default::default()],
+            token: String::from("between its keepers"),
             ..kept.clone()
         }),
         ..Placed::default()

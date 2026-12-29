@@ -12,6 +12,7 @@ use virtax_keeper::wire::{Answer, Ask, At, Begin, Keeper};
 use virtax_vmm as vmm;
 
 use super::redirect::Toward;
+use super::standby::StandsBy;
 use super::{Hand, LEFT_BEHIND, Shared, durable, fresh, lock, refused, unless_stopped};
 use crate::cluster::Cluster;
 use crate::link::Order;
@@ -30,6 +31,13 @@ const SWEPT_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 
 const AGAIN: Duration = Duration::from_millis(300);
 /// The longest a takeover waits for a cluster without a leader.
 const TAKING_OVER: Duration = Duration::from_secs(60);
+/// The longest the disks of a machine that goes on may take to be opened from what was followed, before they are read from the
+/// pool instead.
+const OPENING: Duration = Duration::from_secs(1);
+/// How often it is looked whether this worker could go on with a machine, and how long it may be unable to before its keeper
+/// is to claim none.
+const READY: Duration = Duration::from_millis(50);
+const UNREADY: Duration = Duration::from_secs(2);
 /// How often the other two keepers' workers are told of a machine's open connections. Those opened since are lost when its
 /// server dies.
 const FLOWS_EVERY: Duration = Duration::from_millis(100);
@@ -37,22 +45,34 @@ const FLOWS_EVERY: Duration = Duration::from_millis(100);
 const FLOWS_AGAIN: Duration = Duration::from_secs(5);
 
 /// How a new run of a machine begins.
-pub(super) enum Begins {
+pub(super) enum Begins<P: Processes> {
     /// From its volumes, as any machine.
     Booted,
     /// From its newest save.
-    From(Box<GoesOn>),
+    From(Box<GoesOn<P>>),
     /// Not now: its keepers cannot say yet which save is the newest. It says so.
     Waits,
 }
 
 /// What a keeper answered a claim with, for a machine that goes on.
-pub(super) struct GoesOn {
+pub(super) struct GoesOn<P: Processes> {
     term: u64,
     at: At,
     dir: PathBuf,
-    token: String,
+    pub(super) token: String,
     keepers: Vec<Keeper>,
+    /// The copy that stood by here for the machine, when it is ready.
+    pub(super) standing: Option<StandsBy<P>>,
+    /// What is sent to the machine comes to that copy's taps already, and its open connections are known.
+    pointed: bool,
+}
+
+/// A machine this worker's keeper claimed: what of a takeover nobody outside sees is done while the cluster decides.
+pub(super) struct ComingOver {
+    term: u64,
+    volumes: Vec<VolumeName>,
+    /// What the keeper answers the claim with, once the disks are open too or cannot be from here.
+    ready: tokio::task::JoinHandle<Option<Answer>>,
 }
 
 fn to_the_vmm(keepers: &[Keeper]) -> Vec<vmm::Keeper> {
@@ -65,7 +85,14 @@ fn to_the_vmm(keepers: &[Keeper]) -> Vec<vmm::Keeper> {
         .collect()
 }
 
-fn volumes_of(wanted: &Machine) -> Vec<VolumeName> {
+fn claim_of(id: &MachineId) -> Ask {
+    Ask::Claim {
+        machine: id.0.clone(),
+        begin: None,
+    }
+}
+
+pub(super) fn volumes_of(wanted: &Machine) -> Vec<VolumeName> {
     wanted
         .disks
         .iter()
@@ -90,6 +117,15 @@ fn carried(
             .map(|(_, address, _)| address.to_string())
             .collect(),
     }
+}
+
+/// Whether `machine` is protected, runs elsewhere, and has the keeper of `node`.
+pub(super) fn kept_ahead(machine: &Machine, node: &NodeName) -> bool {
+    machine.on.as_ref().is_some_and(|on| on != node)
+        && machine
+            .protected
+            .as_ref()
+            .is_some_and(|kept| kept.term > 0 && kept.keepers.contains(node))
 }
 
 /// Whether another worker went on with machine `id`, so that whatever `node` still has of it is nobody's.
@@ -129,6 +165,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         lock(&self.held).0.entry(id.clone()).or_default().kept = kept;
         self.keep_held(durable::Keeping::Synced);
+    }
+
+    /// Which protection of machine `id` this worker has here, as its keepers know it.
+    fn kept_as(&self, id: &MachineId) -> String {
+        lock(&self.held)
+            .0
+            .get(id)
+            .map(|held| held.kept_as.clone())
+            .unwrap_or_default()
+    }
+
+    /// Notes that the machine is kept as `token`; written down with [`Self::keep_kept`], which follows.
+    fn note_kept_as(&self, id: &MachineId, token: &str) {
+        token.clone_into(&mut lock(&self.held).0.entry(id.clone()).or_default().kept_as);
     }
 
     fn scratch(&self, id: &MachineId) -> PathBuf {
@@ -193,7 +243,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         });
     }
 
-    fn look_at_once(&self, id: &MachineId) {
+    pub(super) fn look_at_once(&self, id: &MachineId) {
         lock(&self.try_now).insert(id.clone());
         lock(&self.look_now).insert(id.clone());
         let _ = self.wake.send(());
@@ -228,6 +278,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 machine: id.clone(),
                 term: 0,
                 volumes: Vec::new(),
+                token: String::new(),
             })
             .await
             .map_err(|why| anyhow!("the cluster does not let its volumes be written: {why}"))
@@ -243,7 +294,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         });
         match still.is_empty() {
             true => Ok(()),
-            false => self.resume_disks(&still).await,
+            false => {
+                lock(&self.opened_kept).retain(|volume, _| !still.contains(volume));
+                self.resume_disks(&still).await
+            }
         }
     }
 
@@ -261,11 +315,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             (None, _) => return Ok(()),
         };
         self.stands_still_no_more(id, wanted).await?;
-        let claim = Ask::Claim {
-            machine: id.0.clone(),
-            begin: None,
-        };
-        let dir = match self.keeper(&claim).await? {
+        let dir = match self.keeper(&claim_of(id)).await? {
             Answer::Claimed { dir, at, .. } if at.save > 0 => PathBuf::from(dir),
             // It is all in its volumes already.
             Answer::Dropped => {
@@ -307,6 +357,38 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         )
     }
 
+    /// Whether this worker could go on with a machine now: it follows the cluster, and the storage server said what it holds.
+    fn could_go_on(&self) -> bool {
+        self.parts.cluster.follows_now()
+            && !self.parts.link.heard.read(crate::link::Heard::warms_wait)
+    }
+
+    /// Hears of the machines this worker's keeper claims, for as long as this worker could go on with them, and no longer: a
+    /// keeper that nobody listens to claims none for silence, and leaves them to one whose worker is ready.
+    async fn watch_the_keeper(self: &Arc<Self>, at: &std::path::Path) {
+        loop {
+            while !self.could_go_on() {
+                tokio::time::sleep(READY).await;
+            }
+            let no_more = async {
+                // A storage server that starts again is back in a moment.
+                let mut since = Instant::now();
+                while since.elapsed() < UNREADY {
+                    tokio::time::sleep(READY).await;
+                    if self.could_go_on() {
+                        since = Instant::now();
+                    }
+                }
+            };
+            tokio::select! {
+                () = crate::keeper::watch(at, |answer| self.gone(answer)) => {}
+                () = no_more => {
+                    tracing::warn!("this worker cannot go on with machines for now: its keeper claims none");
+                }
+            }
+        }
+    }
+
     /// Goes on with a machine whose server fell silent, once the cluster agrees.
     pub(super) fn gone(self: &Arc<Self>, answer: Answer) {
         let Answer::Gone {
@@ -322,6 +404,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let id = MachineId::from(machine.as_str());
         let from = NodeName::from(was.as_str());
         tracing::warn!(%id, %from, term, ?at, "the machine's server fell silent, and this worker's keeper claimed the machine");
+        self.make_ready(&id, term);
         let shared = Arc::clone(self);
         tokio::spawn(async move {
             let node = shared.node();
@@ -356,6 +439,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             continue;
                         }
                         tracing::warn!(%id, term, "the machine does not go on here: {why}");
+                        shared.not_coming_over(&id, term).await;
                         return;
                     }
                     Err(why) => {
@@ -365,20 +449,160 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 }
             }
             tracing::error!(%id, term, "the cluster decided nothing about the takeover: the machine does not go on here");
+            shared.not_coming_over(&id, term).await;
         });
+    }
+
+    /// Does ahead what of a takeover nobody outside can see, while the cluster decides, which takes long when its leader died
+    /// with the machine's server: the claim's answer is had, and the disks are opened. They take no write until the machine is
+    /// protected no more, so if the cluster refuses they are given up as they are.
+    fn make_ready(self: &Arc<Self>, id: &MachineId, term: u64) {
+        let state = self.parts.cluster.state();
+        let ends = state
+            .machines
+            .get(id)
+            .and_then(|machine| machine.protected.as_ref())
+            .map(|kept| kept.volumes.clone())
+            .unwrap_or_default();
+        let volumes = ends.iter().map(|(volume, _)| volume.clone()).collect();
+        let (shared, of) = (Arc::clone(self), id.clone());
+        let ready = tokio::spawn(async move {
+            let claim = claim_of(&of);
+            let (claimed, opened) =
+                tokio::join!(shared.keeper(&claim), shared.open_from_ends(&of, &ends));
+            if let Err(error) = opened {
+                tracing::info!(id = %of, "the disks of a machine that is to go on here are not opened ahead: {error:#}");
+            }
+            claimed.ok()
+        });
+        lock(&self.coming_over).insert(
+            id.clone(),
+            ComingOver {
+                term,
+                volumes,
+                ready,
+            },
+        );
+    }
+
+    /// What was made ready of machine `id`, if the cluster agreed to the takeover of `term`.
+    fn came_over(&self, id: &MachineId, term: u64) -> Option<ComingOver> {
+        let mut coming = lock(&self.coming_over);
+        match coming.get(id).is_some_and(|coming| coming.term == term) {
+            true => coming.remove(id),
+            false => None,
+        }
+    }
+
+    /// The takeover of `term` does not happen: the disks opened for it are let go, and followed again.
+    async fn not_coming_over(&self, id: &MachineId, term: u64) {
+        let Some(coming) = self.came_over(id, term) else {
+            return;
+        };
+        let _ = coming.ready.await;
+        let opened: Vec<VolumeName> = {
+            let mut opened = lock(&self.opened_kept);
+            coming
+                .volumes
+                .into_iter()
+                .filter(|volume| opened.remove(volume).is_some())
+                .collect()
+        };
+        if !opened.is_empty()
+            && let Err(error) = self.give_up_disks(&opened).await
+        {
+            tracing::warn!(%id, "the disks opened for a machine that does not go on here are not given up: {error:#}");
+        }
+        lock(&self.followed_kept).remove(id);
+        let _ = self.wake.send(());
+    }
+
+    /// The disks opened, or being opened, for machines that may go on here: in use, though the cluster has them elsewhere.
+    pub(super) fn volumes_coming_over(&self) -> Vec<VolumeName> {
+        lock(&self.coming_over)
+            .values()
+            .flat_map(|coming| coming.volumes.iter().cloned())
+            .collect()
+    }
+
+    /// Opens a protected machine's disks from where they ended, `ends`, by what was followed of them here: nothing of their logs is
+    /// read again. They take no write until they are resumed. Fails when one was not followed to its end.
+    async fn open_from_ends(
+        &self,
+        id: &MachineId,
+        ends: &[(VolumeName, LiveLeft)],
+    ) -> anyhow::Result<()> {
+        if ends.is_empty() {
+            bail!("the cluster does not say where they ended");
+        }
+        let still = |volume: &VolumeName, left: &LiveLeft| {
+            let opened = lock(&self.opened_kept).get(volume) == Some(left);
+            self.parts.link.heard.read(|heard| {
+                heard.warm.contains(volume)
+                    && (opened && heard.held.contains(volume)
+                        || heard.released.get(volume).is_some_and(|released| {
+                            (&released.live, released.end, released.sequence)
+                                == (&left.layer, left.end, left.sequence)
+                        }))
+            })
+        };
+        let lacking: Vec<&(VolumeName, LiveLeft)> = ends
+            .iter()
+            .filter(|(volume, left)| !still(volume, left))
+            .collect();
+        if lacking.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut coming = lock(&self.coming_disks);
+            self.parts.link.heard.read(|heard| {
+                for (volume, left) in &lacking {
+                    if heard.warm.contains(volume) {
+                        bail!("disk {volume} is open here from elsewhere than its end");
+                    }
+                    if !heard.followed.get(volume).is_some_and(|followed| {
+                        followed.ready
+                            && followed.at >= left.end
+                            && followed.sequence == left.sequence
+                    }) {
+                        bail!("disk {volume} is not followed here to its end");
+                    }
+                }
+                Ok(())
+            })?;
+            for (volume, left) in &lacking {
+                // No longer coming before the order is given, and the order ends the following: the pass that ends stray
+                // follows never comes between.
+                coming.remove(volume);
+                lock(&self.opened_kept).insert(volume.clone(), left.clone());
+                self.parts.link.order(Order::TakeOver {
+                    volume: volume.clone(),
+                    live: left.layer.clone(),
+                    end: left.end,
+                    sequence: left.sequence,
+                    newest: None,
+                });
+            }
+        }
+        let started = Instant::now();
+        self.until_heard(
+            OPENING,
+            "its disks to be opened from what was followed",
+            |order| {
+                matches!(order, Order::TakeOver { volume, .. } if lacking.iter().any(|(of, _)| of == volume))
+            },
+            |heard| lacking.iter().all(|(volume, _)| heard.warm.contains(volume)),
+        )
+        .await?;
+        tracing::info!(%id, disks = lacking.len(), took_us = started.elapsed().as_micros(), "the disks of a machine that goes on here are opened from what was followed");
+        Ok(())
     }
 
     /// At a keeper of a machine that runs elsewhere, its volumes are read ahead, as a coming machine's are: a takeover then
     /// opens them from what is here. And followed no more once it is not one.
     pub(super) fn follow_kept(&self, state: &State) {
         let node = self.node();
-        let ahead = |machine: &Machine| {
-            machine.on.as_ref().is_some_and(|on| *on != node)
-                && machine
-                    .protected
-                    .as_ref()
-                    .is_some_and(|kept| kept.term > 0 && kept.keepers.contains(&node))
-        };
+        let ahead = |machine: &Machine| kept_ahead(machine, &node);
         let now: BTreeSet<MachineId> = state
             .machines
             .iter()
@@ -526,20 +750,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let (state, node) = (self.parts.cluster.state(), self.node());
             told.retain(|(id, _), _| state.machines.contains_key(id));
             for (id, machine) in state.here(&node) {
-                let Some(kept) = machine.protected.as_ref().filter(|kept| kept.term > 0) else {
+                let Some(kept) = machine
+                    .protected
+                    .as_ref()
+                    .filter(|_| self.knows_flows(id, machine))
+                else {
                     continue;
                 };
-                // Placed here is not running here: after a power cut this worker knows no connections until the machine goes on,
-                // and that word would take the place of what the three servers wrote down.
-                let runs = self
-                    .parts
-                    .sockets
-                    .read()
-                    .expect("the sockets are not poisoned")
-                    .contains_key(id);
-                if !runs {
-                    continue;
-                }
                 let nets = self.nets_of(id, machine);
                 let Ok(Some(connections)) = self.connections_on(&nets) else {
                     continue;
@@ -563,6 +780,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 }
             }
         }
+    }
+
+    /// Whether this worker's network knows the open connections of `machine`: while it runs here protected. Placed here is not
+    /// running here: after a power cut this worker knows none until the machine goes on, and that word would take the place of
+    /// what the three servers wrote down.
+    pub(super) fn knows_flows(&self, id: &MachineId, machine: &Machine) -> bool {
+        let runs = |sockets: std::sync::RwLockReadGuard<'_, BTreeMap<MachineId, PathBuf>>| {
+            sockets.contains_key(id)
+        };
+        machine.protected.as_ref().is_some_and(|kept| kept.term > 0)
+            && self.parts.sockets.read().is_ok_and(runs)
     }
 
     async fn tell_flows_to(
@@ -611,6 +839,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let nets = self.nets_of(id, wanted);
         // Left there: a start that fails is tried again.
         let told = self.noted_flows(id);
+        #[cfg(test)]
+        if let Some(connections) = told.as_ref().and_then(|told| told.connections.as_ref()) {
+            let count = connections.public.len() + connections.outside.len();
+            self.parts.processes.connections_known(&id.0, count);
+        }
         if let (Some(network), Some(told)) = (&self.parts.network, told) {
             let addresses = super::redirect::carried_for(id, &told.from, &told.addresses, &nets);
             let public = told
@@ -720,7 +953,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.shared.watch_vmm(id, &running.socket);
         }
         let volumes = self.stand_still(id, wanted, kept).await?;
-        if kept.term == term && kept.volumes == volumes {
+        let token = self.shared.kept_as(id);
+        if (kept.term, &kept.volumes, &kept.token) == (term, &volumes, &token) {
             return Ok(());
         }
         self.parts
@@ -729,6 +963,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 machine: id.clone(),
                 term,
                 volumes,
+                token,
             })
             .await
             .map_err(|why| anyhow!("the cluster does not take it as protected yet: {why}"))?;
@@ -784,7 +1019,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 term,
                 on: self.node().0,
                 keepers: to_the_vmm(&keepers),
-                token,
+                token: token.clone(),
                 scratch: self.shared.fresh_scratch(id)?,
                 goes_on: None,
                 pace: None,
@@ -792,6 +1027,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }),
         };
         // Written down first: from here on the machine's volumes may lack what it wrote.
+        self.shared.note_kept_as(id, &token);
         self.shared.keep_kept(id, Some(false));
         let started = Instant::now();
         let stopping = self.stopping.clone();
@@ -921,40 +1157,78 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.shared.is_kept_here(id) || wanted.protected.as_ref().is_some_and(|kept| kept.term > 0)
     }
 
+    /// The disks of a machine that goes on here, open and standing still: from what was followed of them, else as the pool has
+    /// them.
+    pub(super) async fn open_kept(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+        let ends = wanted
+            .protected
+            .as_ref()
+            .map(|kept| kept.volumes.as_slice())
+            .unwrap_or_default();
+        let Err(why) = self.shared.open_from_ends(id, ends).await else {
+            return Ok(());
+        };
+        tracing::info!(%id, "the machine's disks are read from the pool: {why:#}");
+        let volumes = volumes_of(wanted);
+        let elsewhere: Vec<VolumeName> = {
+            let mut opened = lock(&self.opened_kept);
+            volumes
+                .iter()
+                .filter(|volume| opened.remove(*volume).is_some())
+                .cloned()
+                .collect()
+        };
+        if !elsewhere.is_empty() {
+            self.give_up_disks(&elsewhere).await?;
+        }
+        self.give_up_let_go(id, wanted, &volumes).await?;
+        self.warm_as(id, &wanted.disks, true).await?;
+        lock(&self.opened_kept).extend(ends.iter().cloned());
+        Ok(())
+    }
+
     /// How the machine begins here. A machine the cluster was told is protected is never booted: it goes on from its newest
     /// save, or waits until its keepers can say which that is.
     pub(super) async fn begins(
         &mut self,
         id: &MachineId,
         wanted: &Machine,
-    ) -> anyhow::Result<Begins> {
+    ) -> anyhow::Result<Begins<P>> {
         if !self.may_go_on(id, wanted) {
             return Ok(Begins::Booted);
         }
         let promised = self.shared.kept_here(id) == Some(true)
             || wanted.protected.as_ref().is_some_and(|kept| kept.term > 0);
-        // A claim ends whoever runs the machine now. So first everything the cluster agreed meanwhile: a worker that was
-        // away may see the machine here though another one goes on with it.
-        if !self.parts.cluster.seen_agreed().await {
-            self.wait_for_keepers(
-                id,
-                "the cluster does not say yet that it is still this worker's",
-            );
-            return Ok(Begins::Waits);
-        }
-        if self
-            .parts
-            .cluster
-            .placed_where(id)
-            .is_none_or(|(on, _)| on.as_ref() != Some(&self.node()))
-        {
-            return Ok(Begins::Waits);
-        }
-        let claim = Ask::Claim {
-            machine: id.0.clone(),
-            begin: None,
+        // This worker's keeper claimed it, and the cluster agreed: the claim's answer is here, and nobody else goes on.
+        let term = wanted.protected.as_ref().map_or(0, |kept| kept.term);
+        let claimed = match self.shared.came_over(id, term) {
+            Some(coming) => coming.ready.await.ok().flatten(),
+            None => None,
         };
-        let why = match self.shared.keeper(&claim).await {
+        let claimed = match claimed {
+            Some(answer) => Ok(answer),
+            None => {
+                // A claim ends whoever runs the machine now. So first everything the cluster agreed meanwhile: a worker that
+                // was away may see the machine here though another one goes on with it.
+                if !self.parts.cluster.seen_agreed().await {
+                    self.wait_for_keepers(
+                        id,
+                        "the cluster does not say yet that it is still this worker's",
+                    );
+                    return Ok(Begins::Waits);
+                }
+                if self
+                    .parts
+                    .cluster
+                    .placed_where(id)
+                    .is_none_or(|(on, _)| on.as_ref() != Some(&self.node()))
+                {
+                    return Ok(Begins::Waits);
+                }
+                self.shared.keeper(&claim_of(id)).await
+            }
+        };
+        let why = match claimed {
             Ok(Answer::Claimed {
                 term,
                 at,
@@ -963,17 +1237,32 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 keepers,
             }) if at.save > 0 => {
                 let dir = PathBuf::from(dir);
-                // What an earlier run left here of it is not this run's.
-                self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Kept)
-                    .await?;
+                let standing = self.standing_for(id, wanted, &token).await;
+                // Its taps are there: what is sent to it waits on them from now on, while its disks are still being opened.
+                let pointed = standing.is_some()
+                    && self
+                        .shared
+                        .point_here(id, wanted)
+                        .inspect_err(|error| {
+                            tracing::info!(%id, "what is sent to the machine does not come here yet: {error:#}");
+                        })
+                        .is_ok();
+                if standing.is_none() {
+                    // What an earlier run left here of it is not this run's.
+                    self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Kept)
+                        .await?;
+                }
+                self.shared.note_kept_as(id, &token);
                 self.shared.keep_kept(id, Some(promised));
-                tracing::info!(%id, term, ?at, "the machine goes on here from its newest save");
+                tracing::info!(%id, term, ?at, stood_by = standing.is_some(), "the machine goes on here from its newest save");
                 return Ok(Begins::From(Box::new(GoesOn {
                     term,
                     at,
                     dir,
                     token,
                     keepers,
+                    standing,
+                    pointed,
                 })));
             }
             Ok(Answer::Dropped) => {
@@ -993,7 +1282,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     /// A machine that was protected boots from its volumes, which take writes from here on.
-    async fn boots_again(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<Begins> {
+    async fn boots_again(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<Begins<P>> {
         self.shared.stands_still_no_more(id, wanted).await?;
         self.shared.resume_kept(wanted).await?;
         self.shared.forget_kept(id).await?;
@@ -1011,16 +1300,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.shared.look_again(id, AGAIN);
     }
 
-    /// Hands the vmm of a machine that goes on where it goes on from. It reads the machine's state and memory there itself.
+    /// What the vmm of a machine that goes on is told: it reads the machine's state and memory there itself. From here on what
+    /// is sent to the machine comes to the taps it has here. `stood_by`: those a copy had before, and has still.
     pub(super) fn goes_on(
         &self,
         id: &MachineId,
         wanted: &Machine,
-        from: &GoesOn,
-        fittings: &mut vmm::Fittings,
-    ) -> anyhow::Result<()> {
-        self.shared.point_here(id, wanted)?;
-        fittings.kept = Some(vmm::Kept {
+        from: &GoesOn<P>,
+        stood_by: bool,
+    ) -> anyhow::Result<vmm::Kept> {
+        if !(stood_by && from.pointed) {
+            self.shared.point_here(id, wanted)?;
+        }
+        Ok(vmm::Kept {
             term: from.term,
             on: self.node().0,
             keepers: to_the_vmm(&from.keepers),
@@ -1033,8 +1325,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }),
             pace: None,
             node_key: self.shared.node_key(),
-        });
-        Ok(())
+        })
     }
 
     /// Leaves a machine that another worker goes on with: its vmm ends at once, and nothing is said of it or let go of its
@@ -1073,7 +1364,7 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
         };
         tokio::spawn(async move {
             tokio::select! {
-                () = crate::keeper::watch(at, |answer| gone.gone(answer)) => {}
+                () = gone.watch_the_keeper(&at) => {}
                 () = flows.tell_flows() => {}
                 () = sweeping => {}
                 () = stop.cancelled() => {}

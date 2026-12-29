@@ -242,7 +242,16 @@ pub fn given_to_walked(state: &State, worker: &str) -> u64 {
     let moving = machines
         .on::<MachineMoving>(&named)
         .filter(|machine| machine.on.as_deref() != Some(worker));
+    let standing_by = machines.in_order().filter(|machine| {
+        machine
+            .protected
+            .as_ref()
+            .is_some_and(|kept| kept.keepers.contains(&named))
+            && machine.on.as_ref() != Some(&named)
+            && machine.moving.as_ref() != Some(&named)
+    });
     on.chain(moving)
+        .chain(standing_by)
         .filter_map(|machine| machine.shape.as_ref())
         .map(|shape| shape.memory)
         .fold(0, u64::saturating_add)

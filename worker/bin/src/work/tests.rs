@@ -1091,6 +1091,10 @@ struct Held {
     kept: Option<vmm::Kept>,
     /// The newest of its saves that two keepers have.
     confirmed: u64,
+    /// It stands by for its machine, and does not run it.
+    stands_by: bool,
+    /// It went on with its machine after it stood by for it.
+    went_on: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1322,6 +1326,12 @@ struct StartsOf {
     rings: Mutex<BTreeSet<String>>,
     /// The first save of a machine is not confirmed yet.
     saves_late: std::sync::atomic::AtomicBool,
+    /// The vmms that stand by are not ready yet.
+    standby_late: std::sync::atomic::AtomicBool,
+    /// The vmms that stand by fail to go on.
+    standby_fails: std::sync::atomic::AtomicBool,
+    /// What these vmms were asked and their worker made ready, in order.
+    events: Mutex<Vec<String>>,
 }
 
 type Starts = Arc<StartsOf>;
@@ -1362,7 +1372,14 @@ impl FakeVmm {
                 confirmed: held.confirmed,
                 ..Default::default()
             }),
-            standby: None,
+            standby: held.stands_by.then(|| vmm::StandbyNow {
+                term: 1,
+                save: 7,
+                ready: !self
+                    .6
+                    .standby_late
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            }),
         }))
     }
 
@@ -1657,6 +1674,59 @@ impl Vmm for FakeVmm {
         }
     }
 
+    async fn standby(
+        &self,
+        request: Request<vmm::StandbyRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        let request = request.into_inner();
+        let fittings = request.fittings.unwrap_or_default();
+        if fittings.kept.is_some() || fittings.state.is_some() || request.keeper.is_empty() {
+            return Err(Status::invalid_argument("not what a vmm stands by with"));
+        }
+        {
+            let mut held = self.0.lock().unwrap();
+            if held.holding.is_some() {
+                return Err(Status::failed_precondition(
+                    "this vmm already has a machine",
+                ));
+            }
+            held.holding = Some((
+                request.machine.unwrap_or_default(),
+                machine::Phase::Stopped.into(),
+            ));
+            held.stands_by = true;
+        }
+        self.busy()
+    }
+
+    async fn go_on(
+        &self,
+        request: Request<vmm::GoOnRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        self.6.events.lock().unwrap().push(String::from("go on"));
+        if self
+            .6
+            .standby_fails
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Status::unavailable("its memory cannot be had"));
+        }
+        {
+            let mut held = self.0.lock().unwrap();
+            let kept = request.into_inner().kept.unwrap_or_default();
+            if !held.stands_by || kept.goes_on.is_none() {
+                return Err(Status::failed_precondition("it stands by for nothing"));
+            }
+            held.stands_by = false;
+            held.went_on = true;
+            held.kept = Some(kept);
+            held.confirmed = 1;
+            held.boots += 1;
+            held.ran = true;
+        }
+        self.to(machine::Phase::Running)
+    }
+
     async fn protect(
         &self,
         request: Request<vmm::ProtectRequest>,
@@ -1687,6 +1757,7 @@ impl Vmm for FakeVmm {
         request: Request<vmm::StartRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
         self.6.gate.pass(overtaken::Step::Start).await;
+        self.6.events.lock().unwrap().push(String::from("start"));
         self.6
             .asked
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2280,6 +2351,11 @@ impl FakeProcesses {
 }
 
 impl Processes for FakeProcesses {
+    fn connections_known(&self, machine: &str, count: usize) {
+        let mut events = self.starts.events.lock().unwrap();
+        events.push(format!("{machine}: {count} connections known"));
+    }
+
     async fn settle(&self, settles: &crate::vmm::Settles) -> anyhow::Result<()> {
         self.settled.lock().unwrap().push(settles.clone());
         match self.settles_fail.load(std::sync::atomic::Ordering::SeqCst) {

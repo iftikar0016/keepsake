@@ -213,6 +213,13 @@ pub trait Processes: Send + Sync + 'static {
     /// volume, through the storage server; the machine has ended.
     fn settle(&self, settles: &Settles) -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// Said to a stand-in, which has no network: the open connections of
+    /// machine `machine`, `count` of them, are known here from now on.
+    #[cfg(test)]
+    fn connections_known(&self, machine: &str, count: usize) {
+        let _ = (machine, count);
+    }
+
     fn make_tap(&self, tap: &str) -> anyhow::Result<()>;
 
     fn remove_tap(&self, tap: &str);
