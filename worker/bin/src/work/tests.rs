@@ -1335,6 +1335,8 @@ struct StartsOf {
     standby_late: std::sync::atomic::AtomicBool,
     /// The vmms that stand by fail to go on.
     standby_fails: std::sync::atomic::AtomicBool,
+    /// The keepers that do not follow the machines these vmms save.
+    away: Mutex<BTreeSet<String>>,
     /// What these vmms were asked and their worker made ready, in order.
     events: Mutex<Vec<String>>,
 }
@@ -1375,6 +1377,11 @@ impl FakeVmm {
             kept: held.kept.as_ref().map(|kept| vmm::KeptNow {
                 term: kept.term,
                 confirmed: held.confirmed,
+                follow: {
+                    let away = self.6.away.lock().unwrap();
+                    let keepers = kept.keepers.iter().map(|keeper| keeper.name.clone());
+                    keepers.filter(|keeper| !away.contains(keeper)).collect()
+                },
                 ..Default::default()
             }),
             standby: held.stands_by.then(|| vmm::StandbyNow {

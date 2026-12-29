@@ -174,6 +174,7 @@ pub(super) fn said(state: &mut State, said: proto::reported::Kept) -> Applied {
                 kept.term = 0;
                 kept.volumes.clear();
                 kept.token.clear();
+                kept.behind.clear();
             }
         })?;
         return noted();
@@ -219,6 +220,8 @@ pub(super) fn said(state: &mut State, said: proto::reported::Kept) -> Applied {
             kept.term = kept.term.max(said.term);
             kept.volumes = said.volumes;
             kept.token = said.token;
+            kept.behind = said.behind;
+            kept.behind.retain(|keeper| kept.keepers.contains(keeper));
         }
     })?;
     noted()
@@ -293,6 +296,8 @@ pub(super) fn take_over(state: &mut State, over: &proto::TakeOver) -> Applied {
         machine.waiting = None;
         if let Some(kept) = &mut machine.protected {
             kept.term = over.term;
+            // What the worker before knew of them. This one says anew.
+            kept.behind.clear();
         }
         Answer::of(&*machine)
     })?;

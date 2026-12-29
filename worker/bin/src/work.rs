@@ -1408,6 +1408,9 @@ struct Shared<C, P: Processes> {
     /// The machines this worker's keeper claimed, and what is made ready of
     /// each while the cluster decides.
     coming_over: Mutex<BTreeMap<MachineId, protect::ComingOver>>,
+    /// The keepers of each machine that runs here that are behind, or behind
+    /// no more, and since when, until the cluster's record says so.
+    lagging: Mutex<BTreeMap<MachineId, (Vec<NodeName>, Instant)>>,
     /// The disks opened here from where a protected machine's ended.
     opened_kept: Mutex<BTreeMap<VolumeName, crate::state::LiveLeft>>,
     /// Closed when this worker's stop begins: from then on it ends no vmm and
@@ -4093,6 +4096,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 noting_flows: Mutex::default(),
                 standbys: Mutex::default(),
                 coming_over: Mutex::default(),
+                lagging: Mutex::default(),
                 opened_kept: Mutex::default(),
             }),
             slots: BTreeMap::new(),

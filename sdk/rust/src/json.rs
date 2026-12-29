@@ -298,6 +298,7 @@ impl Serialize for crate::Protected {
         out.field("keepers", &self.keepers)?;
         out.field("term", &self.term)?;
         out.field("ending", &self.ending)?;
+        out.field("behind", &self.behind)?;
         out.end()
     }
 }

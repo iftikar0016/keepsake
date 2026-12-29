@@ -565,6 +565,13 @@ pub struct Local {
     pool_room: Mutex<Option<(u64, u64)>>,
     #[cfg(test)]
     decides_after: Mutex<std::time::Duration>,
+    /// How many takeovers from now on are not answered.
+    #[cfg(test)]
+    unanswered: std::sync::atomic::AtomicUsize,
+    /// What a machine's init is told, once it is taken over: the same as
+    /// before, in other words.
+    #[cfg(test)]
+    begins_anew: Mutex<Option<Vec<u8>>>,
 }
 
 impl Local {
@@ -601,6 +608,10 @@ impl Local {
             pool_room: Mutex::default(),
             #[cfg(test)]
             decides_after: Mutex::default(),
+            #[cfg(test)]
+            unanswered: Default::default(),
+            #[cfg(test)]
+            begins_anew: Mutex::default(),
         })
     }
 
@@ -736,7 +747,21 @@ impl Local {
             pool_room: Mutex::default(),
             #[cfg(test)]
             decides_after: Mutex::default(),
+            #[cfg(test)]
+            unanswered: Default::default(),
+            #[cfg(test)]
+            begins_anew: Mutex::default(),
         }
+    }
+
+    /// Has the next takeover go without an answer, and the machine's record
+    /// read in other words, `begin`, once one is agreed: what the worker of a
+    /// machine sees whose server led the cluster too.
+    #[cfg(test)]
+    pub fn loses_an_answer(&self, begin: Vec<u8>) {
+        self.unanswered
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        *self.begins_anew.lock().expect("a test's words") = Some(begin);
     }
 
     /// Has the cluster decide on a takeover only after a while.
@@ -1066,6 +1091,27 @@ impl Cluster for Local {
         {
             let after = *self.decides_after.lock().expect("a test's wait");
             tokio::time::sleep(after).await;
+            let lost = self.unanswered.try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            );
+            if lost.is_ok() {
+                return Err(String::from("a control node did not answer in time"));
+            }
+            let anew = self.begins_anew.lock().expect("a test's words").take();
+            if let Some(begin) = anew {
+                return self
+                    .change(|state| {
+                        let taken = state.take_over(&over);
+                        if let Some(machine) = state.machines.get_mut(&over.machine) {
+                            machine.begin = Some(begin);
+                        }
+                        taken
+                    })
+                    .map(|taken| taken.map_err(|refused| refused.to_string()))
+                    .map_err(|error| format!("cannot keep the state: {error:#}"));
+            }
         }
         self.change(|state| state.take_over(&over))
             .map(|taken| taken.map_err(|refused| refused.to_string()))

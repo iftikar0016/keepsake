@@ -38,6 +38,9 @@ const OPENING: Duration = Duration::from_secs(1);
 /// is to claim none.
 const READY: Duration = Duration::from_millis(50);
 const UNREADY: Duration = Duration::from_secs(2);
+/// How long a keeper of a machine is away or without its copy before the cluster's record says so, and there again before it
+/// says that no more.
+const LAGS: Duration = Duration::from_secs(2);
 /// How often the other two keepers' workers are told of a machine's open connections. Those opened since are lost when its
 /// server dies.
 const FLOWS_EVERY: Duration = Duration::from_millis(100);
@@ -240,6 +243,33 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// Which keepers of machine `id` the cluster's record is to have as behind, if that is other than what it has, `known`:
+    /// those `lacking` now, once it was the same ones for [`LAGS`]. So the record changes no more often than that.
+    fn behind_by_now(
+        self: &Arc<Self>,
+        id: &MachineId,
+        lacking: Vec<NodeName>,
+        known: &[NodeName],
+    ) -> Option<Vec<NodeName>> {
+        let mut lagging = lock(&self.lagging);
+        if lacking == known {
+            lagging.remove(id);
+            return None;
+        }
+        let now = Instant::now();
+        let (seen, since) = lagging
+            .entry(id.clone())
+            .or_insert_with(|| (lacking.clone(), now));
+        if *seen != lacking {
+            (*seen, *since) = (lacking, now);
+        } else if since.elapsed() >= LAGS {
+            lagging.remove(id);
+            return Some(lacking);
+        }
+        self.look_again(id, LAGS / 4);
+        None
+    }
+
     /// Looks at machine `id` again after `wait`, though nothing of it changed.
     fn look_again(self: &Arc<Self>, id: &MachineId, wait: Duration) {
         // One look is enough, however often it is asked for: each look may ask for the next one.
@@ -290,6 +320,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 term: 0,
                 volumes: Vec::new(),
                 token: String::new(),
+                behind: Vec::new(),
             })
             .await
             .map_err(|why| anyhow!("the cluster does not let its volumes be written: {why}"))
@@ -1045,6 +1076,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if kept.keepers.is_empty() {
             return Ok(());
         }
+        let lacking: Vec<NodeName> = now
+            .iter()
+            // A vmm of a build before this does not say it.
+            .filter(|now| !now.follow.is_empty())
+            .flat_map(|now| {
+                let follows = |keeper: &&NodeName| !now.follow.contains(&keeper.0);
+                kept.keepers.iter().filter(follows).cloned()
+            })
+            .collect();
         let term = match now {
             // Being saved is not being protected: what is not confirmed can still be lost. It may take long, or have been
             // begun before this worker was started again.
@@ -1060,11 +1100,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let volumes = self.stand_still(id, wanted, kept).await?;
         let token = self.shared.kept_as(id);
-        if (kept.term, &kept.volumes, &kept.token) == (term, &volumes, &token) {
-            // Told before, by a worker that ended before it wrote that down, or never heard that the cluster took it.
-            self.shared.keep_kept(id, Some(true));
+        let known = (kept.term, &kept.volumes, &kept.token) == (term, &volumes, &token);
+        let behind = match known {
+            true => {
+                // Told before, by a worker that ended before it wrote that down, or never heard that the cluster took it.
+                self.shared.keep_kept(id, Some(true));
+                self.shared.behind_by_now(id, lacking, &kept.behind)
+            }
+            false => Some(Vec::new()),
+        };
+        let Some(behind) = behind else {
             return Ok(());
-        }
+        };
         self.parts
             .cluster
             .decide(Change::Protected {
@@ -1072,9 +1119,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 term,
                 volumes,
                 token,
+                behind: behind.clone(),
             })
             .await
             .map_err(|why| anyhow!("the cluster does not take it as protected yet: {why}"))?;
+        if known {
+            tracing::warn!(%id, ?behind, "which of the machine's keepers are away or still get their copy is another now");
+            return Ok(());
+        }
         self.shared.keep_kept(id, Some(true));
         tracing::info!(%id, term, "the machine is protected");
         Ok(())

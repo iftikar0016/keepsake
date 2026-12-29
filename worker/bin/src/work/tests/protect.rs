@@ -3,6 +3,7 @@
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use virtax_keeper::wire::{Answer, Ask, At, HEAD, Head, Kept, Kind, said, says};
+use virtax_machine::proto as model;
 
 use super::*;
 use crate::state::{LiveLeft, Protected};
@@ -1712,5 +1713,126 @@ async fn a_storage_server_that_started_again_follows_the_disks_of_kept_machines_
         .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(follows(&three), before + 1, "and once");
+
+/// What a machine's init is told, as a new reading of the machine's record has it: the environment in it is in another order
+/// each time.
+fn begins() -> Vec<u8> {
+    struct None;
+    impl crate::inside::Secrets for None {
+        fn secret(&self, _: &model::SecretRef) -> Result<Option<Vec<u8>>, crate::inside::Gone> {
+            Ok(Option::None)
+        }
+
+        fn store(&self, _: &str) -> Result<Vec<(String, Vec<u8>)>, crate::inside::Gone> {
+            Ok(Vec::new())
+        }
+    }
+    let value = |value: &str| model::EnvValue {
+        env_value: Some(model::env_value::EnvValue::Value(value.to_owned())),
+    };
+    let inside = model::Inside {
+        environment: Some(model::Environment {
+            env: ["PATH", "LANG", "GPG_KEY", "PYTHON_VERSION", "HOME", "TERM"]
+                .map(|name| (name.to_owned(), value(name)))
+                .into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    crate::inside::begin("m", "memory", &inside, Vec::new(), &None).bytes
+}
+
+/// The server that died led the cluster too: the first proposal of the takeover gets no answer, the second is agreed. The copy
+/// that stood by all the while is what the machine goes on in, however the record reads by then.
+#[tokio::test]
+async fn a_takeover_agreed_only_at_the_second_try_goes_on_in_the_copy_that_stood_by() {
+    let mut three = Three::standing_by().await;
+    three.change(|m| m.begin = Some(begins()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let anew = begins();
+    eprintln!(
+        three.m().begin != Some(anew.clone())
+    );
+    three.sides[1].local.loses_an_answer(anew.clone());
+    three.goes_to(1).await;
+    assert_eq!(three.m().begin, Some(anew));
+    assert_eq!(three.sides[1].standbys("m"), (0, true));
+    assert!(
+        three.sides[1]
+            .processes
+            .ended_within
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    three.end().await;
+}
+
+#[tokio::test]
+async fn a_copy_stays_when_only_the_words_of_the_machines_record_change() {
+    let three = Three::standing_by().await;
+    for lags in [false, true, false, true] {
+        three.change(|m| {
+            m.begin = Some(begins());
+            m.protected.as_mut().unwrap().behind = match lags {
+                true => vec!["worker-2".into()],
+                false => Vec::new(),
+            };
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for side in &three.sides[1..] {
+        assert_eq!(side.standbys("m"), (1, false));
+        assert!(side.processes.ended_within.lock().unwrap().is_empty());
+    }
+    three.end().await;
+}
+
+#[tokio::test]
+async fn the_record_names_a_keeper_that_is_behind_for_seconds_and_only_that_one() {
+    let mut three = Three::protected().await;
+    let away = |three: &Three, away: bool| {
+        let mut all = three.sides[0].processes.starts.away.lock().unwrap();
+        match away {
+            true => all.insert(String::from("worker-2")),
+            false => all.remove("worker-2"),
+        };
+    };
+    let look = |three: &Three| {
+        let shared = three.sides[0].shared.as_ref().unwrap();
+        shared.look_at_once(&"m".into());
+    };
+    let behind = |three: &Three| three.m().protected.unwrap().behind;
+    // One that is back at once is not worth a word.
+    away(&three, true);
+    look(&three);
+    for step in 0..320 {
+        if step == 70 {
+            away(&three, false);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(behind(&three).is_empty());
+    }
+    let since = Instant::now();
+    away(&three, true);
+    look(&three);
+    three
+        .until("the record says who is behind", |three| {
+            behind(three) == ["worker-2".into()]
+        })
+        .await;
+    assert!(since.elapsed() >= Duration::from_secs(2));
+    assert!(three.term() > 0, "it is protected all the same");
+    away(&three, false);
+    look(&three);
+    three
+        .until("the record says it no more", |three| {
+            behind(three).is_empty()
+        })
+        .await;
+    assert!(since.elapsed() >= Duration::from_secs(4));
+    // Even with one that is behind another one goes on with it.
+    three.change(|m| m.protected.as_mut().unwrap().behind = vec!["worker-1".into()]);
+    three.goes_to(1).await;
     three.end().await;
 }

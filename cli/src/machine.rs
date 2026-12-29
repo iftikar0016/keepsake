@@ -281,19 +281,25 @@ fn protected(kept: &virtax::Protected, on: Option<&virtax::NodeName>) -> String 
     if kept.ending {
         return String::from("being ended: what was kept is written to its disks");
     }
-    let mut by: Vec<String> = kept
-        .keepers
+    let mut keepers: Vec<&virtax::NodeName> = kept.keepers.iter().collect();
+    // The one it runs on first, those that are behind last.
+    keepers.sort_by_key(|worker| (Some(*worker) != on, kept.behind.contains(worker)));
+    let mut by: Vec<String> = keepers
         .iter()
-        .map(|worker| match Some(worker) == on {
+        .map(|worker| match Some(*worker) == on {
             true => format!("{worker} (runs it)"),
             false => worker.to_string(),
         })
         .collect();
-    by.sort_by_key(|worker| !worker.ends_with(')'));
     let Some(last) = by.pop() else {
         return String::from("not yet: it is once it runs and two other workers can take it");
     };
-    let by = format!("by {} and {last}", by.join(", "));
+    let behind = match kept.behind.len() {
+        0 => "",
+        1 => ", which is behind",
+        _ => ", which are both behind",
+    };
+    let by = format!("by {} and {last}{behind}", by.join(", "));
     match kept.now() {
         true => by,
         false => format!("not yet: it is being saved, {by}"),

@@ -310,6 +310,9 @@ message Protected {
   // Which protection of the machine this is: another one each time it begins
   // to be kept, as its keepers know it. Empty until it is protected.
   string token = 5;
+  // Those of its keepers that are away, or still get their copy of it, and
+  // have for some seconds: should another one fail, it may have to wait.
+  repeated string behind = 6;
 }
 
 message KeptVolume {
@@ -699,6 +702,7 @@ message Reported {
     uint64 term = 2;
     repeated KeptVolume volumes = 3;
     string token = 4;
+    repeated string behind = 5;
   }
   oneof reported {
     Transition transition = 1;

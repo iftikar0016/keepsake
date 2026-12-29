@@ -543,6 +543,14 @@ impl Links {
             safe_p50_us,
             safe_p99_us,
             bytes: talk.bytes,
+            follow: self
+                .open
+                .keepers
+                .iter()
+                .zip(&talk.links)
+                .filter(|(_, link)| link.stage == Stage::Whole)
+                .map(|(keeper, _)| keeper.name.clone())
+                .collect(),
         }
     }
 
