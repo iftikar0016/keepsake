@@ -5,6 +5,7 @@ pub mod hotplug;
 pub mod interrupts;
 pub mod memory;
 pub mod pci;
+mod pulse;
 pub mod processors;
 pub mod refill;
 pub mod serial;
@@ -1572,6 +1573,7 @@ impl Built {
             false => refill::Refill::idle(helper),
         });
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
+        pulse::listen(&vm, &guest, processors.stopper());
         steps.mark("started");
         if how == How::Carried {
             arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)

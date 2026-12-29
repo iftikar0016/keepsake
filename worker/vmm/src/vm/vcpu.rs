@@ -351,6 +351,43 @@ impl Processors {
     }
 }
 
+/// Holds a machine's processors still for an instant and lets them go on, from a thread of its own. For the pulse, on a
+/// machine that nobody else pauses meanwhile.
+pub struct Stopper {
+    gate: Arc<Gate>,
+    threads: Vec<libc::pthread_t>,
+}
+
+// SAFETY: a pthread_t names a thread for whoever asks; the processors' threads live as long as the machine.
+unsafe impl Send for Stopper {}
+
+impl Stopper {
+    pub fn stop(&self) {
+        self.gate.set(Wanted::Pause);
+        loop {
+            for thread in &self.threads {
+                kick_thread(*thread);
+            }
+            if self.gate.all_parked(self.threads.len(), Duration::from_millis(5)) {
+                return;
+            }
+        }
+    }
+
+    pub fn go(&self) {
+        self.gate.set(Wanted::Run);
+    }
+}
+
+impl Processors {
+    pub fn stopper(&self) -> Stopper {
+        Stopper {
+            gate: self.gate.clone(),
+            threads: self.running.iter().map(|processor| processor.thread.as_pthread_t()).collect(),
+        }
+    }
+}
+
 impl Drop for Processors {
     fn drop(&mut self) {
         self.throttle(1.0);
