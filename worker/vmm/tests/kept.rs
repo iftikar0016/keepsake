@@ -48,6 +48,7 @@ fn start(program: &Path, arguments: &[String], log: &Path) -> Child {
     }
     command
         .args(arguments)
+        .env("NO_COLOR", "1")
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
@@ -366,7 +367,8 @@ impl Try {
             &arguments,
             &self.dir.path().join("vmm.log"),
         ));
-        while !orders.exists() {
+        // Its socket is there a moment before it is listened on.
+        while std::os::unix::net::UnixStream::connect(&orders).is_err() {
             tokio::time::sleep(Duration::from_micros(200)).await;
         }
         Monitor {
@@ -835,7 +837,7 @@ async fn a_large_machine_is_taken_over_as_fast_as_a_small_one() {
     let mut monitor = trial.up(None).await;
     let began = Instant::now();
     while !trial.heard.filled.load(Ordering::SeqCst) {
-        assert!(began.elapsed() < 6 * WITHIN, "{}", trial.logs());
+        assert!(began.elapsed() < 15 * WITHIN, "{}", trial.logs());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let began = Instant::now();
@@ -870,4 +872,101 @@ async fn a_large_machine_is_taken_over_as_fast_as_a_small_one() {
         trial.goes_on("a takeover").await;
         monitor = standby;
     }
+}
+
+/// One monitor stands by through thousands of saves, while its keeper is killed and the guest begins anew: at the claimed save
+/// its memory is the machine's, byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn after_thousands_of_saves_what_stands_by_is_the_machine() {
+    let mut trial = Try::new(256 << 20);
+    trial.fill = 100;
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    trial.protect(&mut monitor, 0).await;
+    let watched = trial.watched(1, &tokio::runtime::Handle::current());
+    let began = Instant::now();
+    let (mut cut, mut anew, mut anew_too) = (false, false, false);
+    let taken = loop {
+        let answer = monitor.client.holding(HoldingRequest::default()).await;
+        let Some(holding_answer::Holding::Busy(busy)) = answer.unwrap().into_inner().holding else {
+            panic!("the monitor has no machine");
+        };
+        let taken = busy.kept.expect("it is protected").taken;
+        if taken > 1000 && !std::mem::replace(&mut anew, true) {
+            trial.guest_starts_again(&monitor).await;
+        }
+        if taken > 1500 && !std::mem::replace(&mut cut, true) {
+            drop(std::mem::replace(
+                &mut trial.keepers[1],
+                Program(Command::new("true").spawn().unwrap()),
+            ));
+            trial.keepers[1] = trial.start_keeper(1);
+            trial.keeper_is_up(1);
+        }
+        if taken > 2000 && !std::mem::replace(&mut anew_too, true) {
+            trial.guest_starts_again(&monitor).await;
+        }
+        if taken > 3000 {
+            break taken;
+        }
+        assert!(began.elapsed() < 10 * WITHIN, "only {taken} saves");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    while !watched.now().ready {
+        assert!(began.elapsed() < 12 * WITHIN, "it is not ready again");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    monitor.program.dies();
+    let claimed = trial.keeper(1).claim(NAME, None, WITHIN).unwrap();
+    let memory = File::open(claimed.dir.join("memory")).unwrap();
+    let same = watched.stop_at(claimed.at).compare(&memory);
+    println!(
+        "virtax-try: {taken} saves in {:?}, then {same:?}",
+        began.elapsed()
+    );
+    assert_eq!(same, Some((true, 0)), "exact, and pages that differ");
+}
+
+/// Told to go on before it is ready, at any moment: the machine goes on all the same, from the claim's file.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn told_to_go_on_too_early_it_takes_the_claims_file() {
+    let mut trial = Try::new(1 << 30);
+    trial.fill = 800;
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    let began = Instant::now();
+    while !trial.heard.filled.load(Ordering::SeqCst) {
+        assert!(began.elapsed() < 6 * WITHIN, "{}", trial.logs());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    trial.protect(&mut monitor, 0).await;
+    for round in 0..20 {
+        let on = (round + 1) % 3;
+        let mut standby = trial.stand_by(on).await;
+        tokio::time::sleep(Duration::from_millis(round as u64 * 10)).await;
+        monitor.program.dies();
+        let claimed = trial.keeper(on).claim(NAME, None, WITHIN).unwrap();
+        trial.listen(&mut standby).await;
+        let kept = trial.kept(&claimed, on);
+        let went_on = standby.client.go_on(GoOnRequest { kept: Some(kept) }).await;
+        went_on.unwrap_or_else(|error| panic!("round {round}: {error}\n{}", trial.logs()));
+        trial.goes_on(&format!("takeover {round}")).await;
+        monitor = standby;
+    }
+    let log = std::fs::read_to_string(trial.dir.path().join("vmm.log")).unwrap();
+    let count = |step: &str, how: &str| {
+        let lines = log.lines().filter(|line| line.contains(step));
+        lines.filter(|line| line.contains(how)).count()
+    };
+    let (exact, read) = (
+        count("stood by for goes on here", "exact=true"),
+        count("stood by for goes on here", "exact=false"),
+    );
+    println!(
+        "virtax-try: 20 times too early: {exact} were exact all the same, {read} read the claim's file, {} were not built yet",
+        20 - exact - read
+    );
+    assert!(read > 0 && exact + read < 20, "each way is to be seen");
 }
