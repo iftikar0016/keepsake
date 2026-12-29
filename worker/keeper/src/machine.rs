@@ -668,12 +668,8 @@ impl Machine {
         Ok(())
     }
 
-    /// A full copy is all there: it takes the place of what was here before.
-    fn replace(&self, from: From, term: u64, files: Files) -> Result<()> {
-        files.sync()?;
-        let at = files.at;
-        let mut held = lock(&self.held);
-        self.may_write(&held, from)?;
+    fn may_replace(&self, held: &Held, from: From, term: u64, at: At) -> Result<()> {
+        self.may_write(held, from)?;
         let about = self.known.now();
         // Where what was here is lost, a claim goes on from what both other keepers have. If a save is not among that, only
         // this keeper had it, so it was never confirmed.
@@ -685,6 +681,21 @@ impl Machine {
             rules::may_replace(&about.promise(), term, newest, at),
             "a copy of save {at:?} would lead back from {newest:?}"
         );
+        Ok(())
+    }
+
+    /// A full copy is all there: it takes the place of what was here before.
+    fn replace(&self, from: From, term: u64, files: Files) -> Result<()> {
+        let synced = files.sync();
+        let mut held = lock(&self.held);
+        if let Err(error) = synced
+            .map_err(Into::into)
+            .and_then(|()| self.may_replace(&held, from, term, files.at))
+        {
+            let _ = files.remove(&*self.place);
+            return Err(error);
+        }
+        let at = files.at;
         let (done, wait) = channel();
         self.pace.hurry(Duration::from_secs(5));
         self.order(Order::Whole(Box::new(files), done))?;

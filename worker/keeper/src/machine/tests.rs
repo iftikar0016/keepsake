@@ -203,3 +203,23 @@ fn a_copy_of_the_same_save_takes_the_place_of_damaged_files() {
     drop(machine);
     assert!(!a_machine(dir.path(), &never).is_damaged());
 }
+
+/// A copy whose connection was replaced before it was whole leaves nothing on the disk.
+#[test]
+fn a_copy_that_is_whole_too_late_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = a_machine(dir.path(), &Arc::default());
+    let mut intake = Intake::new(&machine, open(&machine), 1, shape());
+    let piece = Piece {
+        disk: 0,
+        first: 0,
+        count: 1,
+        data: None,
+    };
+    take(&mut intake, &piece.frame(Kind::Pages)).unwrap();
+    take(&mut intake, &a_save(1)).unwrap();
+    open(&machine);
+    assert!(take(&mut intake, &frame(Kind::Whole, 1, &[])).is_err());
+    drop(intake);
+    assert!(!dir.path().join("memory.1").exists());
+}
