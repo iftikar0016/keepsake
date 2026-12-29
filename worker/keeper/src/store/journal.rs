@@ -150,6 +150,7 @@ impl Journal {
     pub fn new(place: Arc<dyn Place>, key: &str, size: u64, free: Arc<Free>) -> io::Result<Self> {
         let size = size.next_multiple_of(BLOCK as u64).max(BLOCK as u64);
         let zeros = Blocks::new((1 << 20).min(size as usize));
+        place.remove(NAMES[LARGE])?;
         for name in &NAMES[..2] {
             let file = place.create(name, 0, true)?;
             let mut at = 0;
@@ -241,12 +242,14 @@ impl Journal {
         seal
     }
 
-    /// The saves in an unbroken row after `laid`, oldest first. The next one is written over the oldest, so all of them have
-    /// to be in the files for good before.
-    pub fn read(&self, laid: At) -> anyhow::Result<Vec<Frame>> {
+    /// The saves in an unbroken row after `laid`, oldest first. The journal goes on after them: the parts that hold any are not
+    /// free. `parts` names those that nothing else will free: once these saves are in the files for good, they are.
+    pub fn read(&mut self, laid: At) -> anyhow::Result<(Vec<Frame>, Vec<usize>)> {
         let mut found = HashMap::new();
         let mut last = laid;
         for (part, file) in self.halves.iter().chain(&self.large).enumerate() {
+            // What is found is said to be there for good, and a keeper that was killed may have left it on its way.
+            file.sync()?;
             let size = file.size()? as usize / BLOCK * BLOCK;
             let mut all = Blocks::new(size);
             file.read_at(0, &mut all)?;
@@ -259,14 +262,22 @@ impl Journal {
                 at += frame.blocks.len();
                 last = last.max(frame.at);
                 if frame.at > laid {
-                    found.insert(frame.after, frame);
+                    found.insert(frame.after, (part, frame));
                 }
             }
         }
         let mut row = Vec::new();
         let mut newest = laid;
-        while let Some(frame) = found.remove(&newest) {
+        let mut parts = Vec::new();
+        let mut half = None;
+        while let Some((part, frame)) = found.remove(&newest) {
             newest = frame.at;
+            if part != LARGE {
+                half = Some(part);
+            }
+            if !parts.contains(&part) {
+                parts.push(part);
+            }
             row.push(frame);
         }
         // A save is written only once the one before it is on the disk. So a power cut leaves none behind a gap: this is
@@ -279,7 +290,15 @@ impl Journal {
             newest.save,
             newest.term
         );
-        Ok(row)
+        self.free.held().0 = [false; 3];
+        for part in &parts {
+            self.free.held().0[*part] = true;
+        }
+        // The half with the last save is taken as full: the next one goes into the other, once that is free.
+        (self.half, self.at) = half.map_or((0, 0), |half| (half, self.size));
+        self.free.held().0[self.half] = true;
+        parts.retain(|part| Some(*part) != half);
+        Ok((row, parts))
     }
 
     fn whole(&self, part: usize, at: usize, all: &[u8]) -> Option<Frame> {

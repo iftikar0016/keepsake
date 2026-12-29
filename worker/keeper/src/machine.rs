@@ -155,6 +155,17 @@ struct Held {
     flushes: VecDeque<u32>,
 }
 
+/// Why a promise is wanted.
+#[derive(Debug, Clone, Copy)]
+pub enum For<'a> {
+    /// Another server's worker claims the machine.
+    AClaim,
+    /// Another keeper heard nothing from the monitor.
+    Silence(&'a Times),
+    /// This keeper claims it itself, and knows if what it had is lost.
+    Itself,
+}
+
 /// Who wants something written down.
 #[derive(Debug, Clone, Copy)]
 pub enum From {
@@ -211,6 +222,7 @@ impl Machine {
             journal,
             newest,
             recent,
+            settle: parts,
             damaged,
         } = store;
         if let Some(why) = &damaged {
@@ -283,6 +295,11 @@ impl Machine {
             let _ = settler.join();
         });
         *lock(&machine.back) = Some(back);
+        // The journal is full until then: at full speed.
+        machine.pace.filled.store(1000, Ordering::Release);
+        for part in parts {
+            let _ = machine.order(Order::Settle(part));
+        }
         machine
     }
 
@@ -420,19 +437,18 @@ impl Machine {
     /// Rule 3. Promises `term` to the server `to` and says what the newest save here is. The promise is on the disk before
     /// this returns, and the monitor of a lower term is not heard from then on: what it may still have had answered is part
     /// of what this says.
-    pub fn promise(
-        &self,
-        term: u64,
-        to: &str,
-        silent: Option<&Times>,
-    ) -> Result<Option<At>, NotPromised> {
+    pub fn promise(&self, term: u64, to: &str, wanted: For<'_>) -> Result<Option<At>, NotPromised> {
         let no = |why: String| Err(NotPromised::No(why));
         let mut held = lock(&self.held);
-        if let Some(why) = held.broken.as_ref().or(held.damaged.as_ref()) {
+        let lost = held
+            .damaged
+            .as_ref()
+            .filter(|_| !matches!(wanted, For::Itself));
+        if let Some(why) = held.broken.as_ref().or(lost) {
             return no(format!("what this keeper had is lost: {why}"));
         }
         let about = self.known.now();
-        if let Some(times) = silent {
+        if let For::Silence(times) = wanted {
             let since = |at: u64| Duration::from_millis(now().saturating_sub(at));
             if about.ended {
                 return no("the machine was stopped".into());
@@ -552,10 +568,10 @@ impl Machine {
                 self.order(order)?;
             }
             drop(held);
-            if lags && filled > 800 {
+            if lags && filled > 700 {
                 // The disk does not keep up. The monitor hears later of this save and takes fewer of them, each with more
                 // changes to the same pages: better than none at all for as long as the other half takes.
-                std::thread::sleep(Duration::from_millis((filled - 800) / 5));
+                std::thread::sleep(Duration::from_millis((filled - 700).pow(2) / 450));
             }
             return Ok(());
         }
@@ -580,7 +596,12 @@ impl Machine {
         let mut held = lock(&self.held);
         self.may_write(&held, from)?;
         let about = self.known.now();
-        let newest = held.newest.max(about.laid);
+        // Where what was here is lost, a claim goes on from what both other keepers have. If a save is not among that, only
+        // this keeper had it, so it was never confirmed.
+        let newest = match (from, &held.damaged) {
+            (From::Claim, Some(_)) => None,
+            _ => held.newest.max(about.laid),
+        };
         ensure!(
             rules::may_replace(&about.promise(), term, newest, at),
             "a copy of save {at:?} would lead back from {newest:?}"
@@ -631,6 +652,12 @@ impl Machine {
         wait.recv()
             .context("the files are given up")?
             .context("the directory of the claim cannot be made")
+    }
+
+    /// Whether what it had is lost: its promise says nothing of what was confirmed.
+    #[must_use]
+    pub fn is_damaged(&self) -> bool {
+        lock(&self.held).damaged.is_some()
     }
 
     #[must_use]

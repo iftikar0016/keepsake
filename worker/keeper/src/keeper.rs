@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::disk::Dir;
 use crate::machine::{
-    Claimed, From, Intake, Machine, NotOpened, NotPromised, Times, have, lock, now, read,
+    Claimed, For, From, Intake, Machine, NotOpened, NotPromised, Times, have, lock, now, read,
     send_since,
 };
 use crate::rules;
@@ -401,7 +401,12 @@ impl Keeper {
                     let why = "nothing is known here of such a machine with that token".into();
                     return Ok(stream.write_all(&says(Kind::Answer, 0, &Answer::No { why }))?);
                 };
-                match found.promise(term, &to, silent.then_some(&self.options.times)) {
+                let wanted = if silent {
+                    For::Silence(&self.options.times)
+                } else {
+                    For::AClaim
+                };
+                match found.promise(term, &to, wanted) {
                     Ok(newest) => {
                         crate::say!(
                             "{machine}: promised term {term} to {to}, newest save here {newest:?}"
@@ -782,6 +787,8 @@ impl Keeper {
 
         // The others are asked first. While they say no, nothing changed here, and a machine whose monitor only this keeper
         // lost goes on as it was. One promise is enough, with the one given here next: nobody waits for a dead server.
+        // Unless what this one had is lost: then its own promise counts for nothing, and both others are needed.
+        let needed = if machine.is_damaged() { 2 } else { 1 };
         let mut promised = Vec::new();
         let mut above = 0;
         let mut whys = Vec::new();
@@ -789,7 +796,9 @@ impl Keeper {
             match reply {
                 Ok(Reply::Said(Answer::Promised { newest })) => {
                     promised.push((place, newest));
-                    break;
+                    if promised.len() == needed {
+                        break;
+                    }
                 }
                 Ok(Reply::Refused(refused)) => {
                     above = above.max(refused.term);
@@ -805,15 +814,15 @@ impl Keeper {
                 Err(error) => whys.push(format!("{}: {error:#}", others[place].name)),
             }
         }
-        if promised.is_empty() {
-            let error = anyhow!("no other keeper promised term {term}: {}", whys.join("; "));
+        if promised.len() < needed {
+            let error = anyhow!("too few keepers promised term {term}: {}", whys.join("; "));
             return Err(if above > 0 {
                 NotClaimed::Higher(above, error)
             } else {
                 NotClaimed::No(error)
             });
         }
-        let mine = match machine.promise(term, me, None) {
+        let mine = match machine.promise(term, me, For::Itself) {
             Ok(mine) => mine,
             Err(NotPromised::Promised(refused)) => {
                 // Two keepers that promised the same term to each other: neither can have it. One of them goes on.

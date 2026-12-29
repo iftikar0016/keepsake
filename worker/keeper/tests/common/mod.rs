@@ -1,8 +1,9 @@
 //! A keeper as a program of its own, and a machine that is not one: some memory and a disk that change at random.
-#![allow(dead_code)]
+#![allow(dead_code, clippy::unwrap_used)]
 
 use std::io::{Read, Write as _};
 use std::net::TcpStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -60,7 +61,15 @@ impl Server {
             .append(true)
             .open(self.dir.join("log"))
             .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_virtax-keeper"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_virtax-keeper"));
+        // SAFETY: a plain system call between fork and exec. The keeper dies with the test, however that ends.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        let child = command
             .args([
                 "serve", "--name", &self.name, "--listen", &self.at, "--data",
             ])

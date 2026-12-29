@@ -1,5 +1,7 @@
 //! How long a save takes from its last byte to its `Have`, on a real disk: `cargo test --test speed -- --ignored --nocapture`
 
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use std::net::TcpStream;

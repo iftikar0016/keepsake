@@ -206,7 +206,6 @@ pub struct Settling {
 enum Then {
     Free(usize),
     Whole(Sender<()>),
-    Nothing,
 }
 
 impl Settling {
@@ -230,7 +229,6 @@ impl Settling {
                 tidy(&*self.place, &self.known)?;
                 let _ = done.send(());
             }
-            Then::Nothing => {}
         }
         Ok(())
     }
@@ -312,6 +310,8 @@ pub struct Store {
     pub newest: Option<At>,
     /// The saves that were read back, oldest first.
     pub recent: Vec<Arc<Frame>>,
+    /// The parts of the journal to be settled, now that these saves are laid.
+    pub settle: Vec<usize>,
     /// Why there is no whole copy although there was one. What was promised still holds, but nothing goes on from here.
     pub damaged: Option<String>,
 }
@@ -339,6 +339,7 @@ impl Store {
             journal: None,
             newest: None,
             recent: Vec::new(),
+            settle: Vec::new(),
             damaged: None,
         })
     }
@@ -385,22 +386,20 @@ impl Store {
         })?;
         states.next = 1 - slot;
         drop(states);
-        let journal = Journal::open(
+        let mut journal = Journal::open(
             self.back.place.clone(),
             &about.token,
             self.back.free.clone(),
         )?
         .ok_or_else(|| anyhow::anyhow!("its journal is not there"))?;
-        let row = journal.read(laid)?;
+        let (row, settle) = journal.read(laid)?;
         self.back.files = Some(files);
         for frame in row {
             let frame = Arc::new(frame);
             self.back.follow(Order::Lay(frame.clone()))?;
             self.recent.push(frame);
         }
-        if let Some(settling) = self.back.settling(Then::Nothing) {
-            settling.run()?;
-        }
+        self.settle = settle;
         self.newest = self.back.files.as_ref().map(|files| files.at);
         self.journal = Some(journal);
         Ok(())

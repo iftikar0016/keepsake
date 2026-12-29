@@ -1,6 +1,8 @@
 //! Three real keepers, and a machine that is saved a hundred times a second while keepers, monitors and whole servers are
 //! killed at random. Whatever a claim hands out is compared with what the machine was at that save.
 
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -335,22 +337,36 @@ impl Cluster {
             .map(|monitor| monitor.server)
     }
 
+    fn logs(&self) {
+        for server in &self.servers {
+            let server = server.lock().unwrap();
+            let log = std::fs::read_to_string(server.dir.join("log")).unwrap_or_default();
+            let lines: Vec<_> = log.lines().collect();
+            println!(
+                "--- {}\n{}",
+                server.name,
+                lines[lines.len().saturating_sub(25)..].join("\n")
+            );
+        }
+    }
+
     /// Waits until the machine goes on; how long that took.
     fn goes_on(&self, what: &str) -> Duration {
         let start = Instant::now();
         let from = *self.world.confirmed.lock().unwrap();
         loop {
             if let Some(why) = self.world.failed.lock().unwrap().as_ref() {
+                self.logs();
                 panic!("after {what}: {why}");
             }
             let now = *self.world.confirmed.lock().unwrap();
             if now.term > from.term || now.save > from.save + 5 {
                 return start.elapsed();
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "the machine stands still after {what}"
-            );
+            if start.elapsed() > Duration::from_secs(20) {
+                self.logs();
+                panic!("the machine stands still after {what}");
+            }
             sleep(ms(2));
         }
     }
@@ -465,7 +481,7 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
             cluster.servers[server].lock().unwrap().start();
             cluster.servers[server].lock().unwrap().wait();
         };
-        let (what, time) = match dice.below(6) {
+        let (what, time) = match dice.below(7) {
             0 => {
                 cluster.servers[any].lock().unwrap().kill();
                 let time = cluster.goes_on("a keeper was killed");
@@ -506,6 +522,38 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
                 let time = cluster.goes_on("all were killed");
                 start_again(late);
                 ("all killed, two come back", time)
+            }
+            5 => {
+                // One keeper's state rots on its disk. It is brought up again by the monitor, or by a claim of its own.
+                let mut server = cluster.servers[any].lock().unwrap();
+                server.kill();
+                for name in ["state-0", "state-1"] {
+                    let path = server.dir.join("data/m").join(name);
+                    // The second one is made with the second save that the files are brought up to.
+                    let Ok(mut bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    bytes[40] ^= 1;
+                    std::fs::write(&path, bytes).unwrap();
+                }
+                server.start();
+                server.wait();
+                let client = server.client();
+                drop(server);
+                if dice.below(2) == 0 {
+                    cluster.kill_monitors(on);
+                    cluster.run(any);
+                }
+                let time = cluster.goes_on("a keeper's files were damaged");
+                let start = Instant::now();
+                while !client.state().unwrap()[0].whole {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(10),
+                        "it is never whole again"
+                    );
+                    sleep(ms(5));
+                }
+                ("a keeper's files damaged", time)
             }
             _ => {
                 // Two claim at once, while the machine runs.

@@ -491,6 +491,8 @@ impl Trial {
     fn run(&mut self) -> anyhow::Result<()> {
         // A monitor sends again what the keeper does not have, or another one goes on from there in a new term.
         let newest = self.store.newest;
+        self.orders
+            .extend(self.store.settle.drain(..).map(Order::Settle));
         if let Some(newest) = newest {
             if self.dice.one_in(2) {
                 self.term += 1;
@@ -687,16 +689,16 @@ fn damage_is_refused_in_plain_words() {
         journal.write(&mut frame).unwrap();
         ends.push(journal.used());
     }
-    assert_eq!(journal.read(At::default()).unwrap().len(), 3);
+    assert_eq!(journal.read(At::default()).unwrap().0.len(), 3);
     // Another machine's token opens none of it.
-    let other = Journal::open(place, "another", Arc::default())
+    let mut other = Journal::open(place, "another", Arc::default())
         .unwrap()
         .unwrap();
-    assert_eq!(other.read(At::default()).unwrap().len(), 0);
+    assert_eq!(other.read(At::default()).unwrap().0.len(), 0);
     let rot =
         |at: u64| disk.with(|inside| inside.files[inside.names["journal-0"]].now[at as usize] ^= 1);
     rot(ends[1] + 100); // The last one: as if it was cut off.
-    assert_eq!(journal.read(At::default()).unwrap().len(), 2);
+    assert_eq!(journal.read(At::default()).unwrap().0.len(), 2);
     rot(ends[1] + 100);
     rot(ends[0] + 100);
     let why = journal.read(At::default()).err().unwrap().to_string();
