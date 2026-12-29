@@ -912,6 +912,20 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
     whole(0, "the one that noted it refuses the monitor");
     let monitor = cluster.monitors.lock().unwrap().last().unwrap().clone();
     assert!(!monitor.over());
+
+    // Only this keeper noted that it is over, and a late word of the monitor's changes nothing about that.
+    let at = last(&monitor);
+    monitor.kill();
+    kill(1);
+    kill(2);
+    assert!(cluster.client(0).forget("m").is_err());
+    assert_eq!(forget(0, "five", at), "dropped");
+    assert!(cluster.client(0).forget("m").is_err(), "one is not enough");
+    cluster.start(1);
+    assert!(is_over(0));
+    cluster.start(2);
+    cluster.client(0).forget("m").unwrap();
+    sleep(ms(5500));
 }
 
 /// What a keeper lost it does not say it never had, however often it starts and whoever spoke to it since.

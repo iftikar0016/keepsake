@@ -867,10 +867,13 @@ impl Machine {
         }
         self.known
             .change(|about| {
-                about.forgotten = about.forgotten.max(Some(at));
                 about.laid = None;
                 about.lost = false;
-                about.left = left;
+                // A late word of less changes nothing about who is still to be told.
+                if about.forgotten < Some(at) {
+                    about.forgotten = Some(at);
+                    about.left = left;
+                }
             })
             .map_err(failed)?;
         self.place.close();
