@@ -943,12 +943,17 @@ fn what_is_written_as_a_page_is_watched_again_is_found() {
     let stopper = machine.processors.stopper();
     let mut copy = memory_of(&machine.guest).concat();
     machine.gate.set(Wanted::Run);
-    let mut faulted = 0;
+    let (mut faulted, mut most) = (0, 0);
     for save in 1..=800 {
         let turn = memory.take();
         assert!(stopper.stop());
-        finder.compare().expect("asked");
+        finder.copy().expect("asked");
         faulted += finder.faulted;
+        most = most.max(finder.compared);
+        finder.copied();
+        let held = memory_of(&machine.guest)[0][..LOOKED_AT].to_vec();
+        // Compared while the machine writes on: none of that is this save's.
+        stopper.go();
         for found in finder.changes() {
             let mut left = &found.chunks[..];
             for head in found.heads {
@@ -959,10 +964,9 @@ fn what_is_written_as_a_page_is_watched_again_is_found() {
             }
         }
         assert!(
-            copy[..LOOKED_AT] == memory_of(&machine.guest)[0][..LOOKED_AT],
-            "save {save} lacks something"
+            copy[..LOOKED_AT] == held,
+            "save {save} is not what the machine held"
         );
-        stopper.go();
         drop(turn);
         std::thread::sleep(Duration::from_micros(200));
         finder.watch().expect("watched");
@@ -972,6 +976,7 @@ fn what_is_written_as_a_page_is_watched_again_is_found() {
         faulted > 3_000,
         "only {faulted} pages were watched and written"
     );
+    assert!(most > super::pages::COPIED, "at most {most} at once");
 }
 
 #[test]

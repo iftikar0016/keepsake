@@ -4,6 +4,7 @@ pub mod comeback;
 pub mod hotplug;
 pub mod interrupts;
 pub mod kept;
+pub mod marks;
 pub mod memory;
 pub mod pci;
 pub mod processors;

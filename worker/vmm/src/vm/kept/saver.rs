@@ -26,7 +26,7 @@ use super::{Device, Part, Shuts};
 use crate::proto;
 use crate::proto::saved;
 use crate::vm::memory::GuestMemoryMmap;
-use crate::vm::vcpu::Stopper;
+use crate::vm::vcpu::{Errand, Stopper};
 use links::{Links, Place};
 use pages::{Finder, Memory};
 
@@ -333,6 +333,8 @@ struct Taker {
     machine: String,
     memory: Arc<Memory>,
     finder: Finder,
+    /// What the processors' threads do for a save that has much to copy.
+    helping: Errand,
     devices: Arc<Vec<Device>>,
     stopper: Stopper,
     bell: Bell,
@@ -356,10 +358,12 @@ impl Taker {
             devices: devices.clone(),
             bell: subject.bell.clone(),
         };
+        let help = finder.helping();
         let taker = Self {
             machine: subject.machine,
             memory,
             finder,
+            helping: Arc::new(move |_, _| help()),
             devices,
             stopper: subject.stopper,
             bell: subject.bell,
@@ -377,6 +381,8 @@ impl Taker {
         // Since when no save could be taken.
         let mut failing: Option<Instant> = None;
         let (mut busy, mut ran, mut looked) = (1.0, self.stopper.ran(), Instant::now());
+        // While the machine stands still its processors' threads work too, but not for it.
+        let mut stood = Duration::ZERO;
         let processors = self.stopper.processors().max(1) as f64;
         loop {
             links.room(last, over);
@@ -404,10 +410,12 @@ impl Taker {
                 Ok(held) => {
                     failing = None;
                     let (now, before) = (self.stopper.ran(), std::mem::replace(&mut looked, last));
-                    let could = last.duration_since(before).as_secs_f64() * processors;
-                    if could > 0.0 {
-                        let share = now.saturating_sub(ran).as_secs_f64() / could;
-                        busy += (share.min(1.0) - busy) * NEWEST;
+                    let stood = std::mem::replace(&mut stood, held.unwrap_or_default());
+                    let went = last.duration_since(before).saturating_sub(stood);
+                    if !went.is_zero() {
+                        let ran = now.saturating_sub(ran).as_secs_f64() / processors;
+                        let share = (ran - stood.as_secs_f64()) / went.as_secs_f64();
+                        busy += (share.clamp(0.0, 1.0) - busy) * NEWEST;
                     }
                     ran = now;
                     held.map_or(pace.most, |held| pace.after(held, busy))
@@ -451,9 +459,12 @@ impl Taker {
         let mut shuts = shut(&self.devices);
         // Before the save, with every device shut: what rings after this is for the next one.
         let _ = self.bell.answered();
-        self.finder.compare()?;
+        self.finder.copy()?;
         let state = (self.state)(&shuts);
-        let changes = self.finder.changes();
+        match self.finder.compared >= MUCH {
+            true => self.stopper.with(&self.helping, || self.finder.copied()),
+            false => self.finder.copied(),
+        }
         let state = match state {
             Ok(state) => state,
             Err(error) if last => {
@@ -461,6 +472,7 @@ impl Taker {
                 saved::State::default()
             }
             Err(error) => {
+                let changes = self.finder.changes();
                 self.finder.unsent(&changes);
                 return Err(error.context("its state cannot be read"));
             }
@@ -471,6 +483,8 @@ impl Taker {
         drop(shuts);
         drop(going);
         let held = began.elapsed();
+        // The machine goes on, and full copies wait until what they read is what this save leaves.
+        let changes = self.finder.changes();
         drop(turn);
 
         let head = SaveHead {

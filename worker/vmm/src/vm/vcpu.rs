@@ -205,6 +205,13 @@ impl Gate {
     /// Has every parked processor's own thread run `errand`, all at once,
     /// and returns once each has.
     pub fn each(&self, errand: &Errand) {
+        self.begin(errand);
+        self.finish();
+    }
+
+    /// Has every parked processor's own thread run `errand`, and does not
+    /// wait for them: `finish` has to be called before anything else.
+    fn begin(&self, errand: &Errand) {
         {
             let state = lock(&self.state);
             *lock(&self.errands.what) = Some(errand.clone());
@@ -212,6 +219,9 @@ impl Gate {
             self.errands.turn.fetch_add(1, Ordering::AcqRel);
         }
         self.changed.notify_all();
+    }
+
+    fn finish(&self) {
         let mut looked = 0u32;
         while self.errands.left.load(Ordering::Acquire) != 0 {
             looked += 1;
@@ -501,6 +511,13 @@ impl Stopper {
 
     pub fn go(&self) {
         self.gate.hold(false);
+    }
+
+    /// Has the threads of the processors, which stand still, run `errand` while the caller does `meanwhile`.
+    pub fn with(&self, errand: &Errand, meanwhile: impl FnOnce()) {
+        self.gate.begin(errand);
+        meanwhile();
+        self.gate.finish();
     }
 
     /// How many processors there are.

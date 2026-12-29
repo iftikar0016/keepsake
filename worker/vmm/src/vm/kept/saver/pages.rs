@@ -23,6 +23,15 @@ use crate::vm::memory::GuestMemoryMmap;
 const CAP_MANUAL_DIRTY_LOG_PROTECT2: u32 = 168;
 
 #[repr(C)]
+struct DirtyLog {
+    slot: u32,
+    padding: u32,
+    bitmap: *mut u64,
+}
+/// _IOW(0xAE, 0x42, struct kvm_dirty_log)
+const KVM_GET_DIRTY_LOG: libc::c_ulong = (1 << 30) | (16 << 16) | (0xAE << 8) | 0x42;
+
+#[repr(C)]
 struct ClearDirtyLog {
     slot: u32,
     pages: u32,
@@ -42,6 +51,10 @@ const SOON: u32 = 64;
 
 /// How much of a full copy is read at once: a save may have to wait for that.
 pub const SLICE: usize = 64;
+
+/// How many pages of a save are copied while the machine stands still, and compared once it goes on: a page is copied in a
+/// quarter of the time it takes to compare it and to pick out what changed. What there is more is compared at once.
+pub const COPIED: usize = if cfg!(test) { 256 } else { 8192 };
 
 /// A region of the machine's memory.
 struct Slot {
@@ -89,29 +102,14 @@ impl Memory {
         let mut first = 0;
         for (number, region) in guest.iter().enumerate() {
             let pages = usize::try_from(region.len())? / PAGE;
-            // Touched only where a page is written, so it takes no more room than those.
-            // SAFETY: a new anonymous mapping, with no address asked for.
-            let before = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    pages * PAGE,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                    -1,
-                    0,
-                )
-            };
-            if before == libc::MAP_FAILED {
-                return Err(std::io::Error::last_os_error())
-                    .context("no room for what the machine's memory held before");
-            }
             slots.push(Slot {
                 number: u32::try_from(number)?,
                 at: region.start_addr().0,
                 first,
                 pages,
                 live: region.as_ptr(),
-                before: before.cast(),
+                // Touched only where a page is written.
+                before: room(pages)?,
                 known: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             });
             first += pages as u64;
@@ -235,6 +233,94 @@ unsafe fn renew(live: *const u8, before: *mut u8, whole: bool, out: &mut Vec<u8>
     chunks
 }
 
+/// Where the pages of a save are copied to, each at its item's place in the list. Touched only as far as it is needed.
+struct Copies(*mut u8);
+
+impl Copies {
+    fn new() -> anyhow::Result<Self> {
+        Ok(Self(room(COPIED)?))
+    }
+
+    fn page(&self, index: usize) -> *mut u8 {
+        self.0.wrapping_add(index * PAGE)
+    }
+}
+
+// SAFETY: a mapping that lives as long as this; who may touch which page of it when is what `Work` says.
+unsafe impl Send for Copies {}
+// SAFETY: as above.
+unsafe impl Sync for Copies {}
+
+impl Drop for Copies {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `new` made, of this length; nobody has it any more.
+        unsafe { libc::munmap(self.0.cast(), COPIED * PAGE) };
+    }
+}
+
+/// Memory of its own for so many pages, which takes no more room than what of it is touched.
+fn room(pages: usize) -> anyhow::Result<*mut u8> {
+    // SAFETY: a new anonymous mapping, with no address asked for.
+    let at = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            pages * PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    if at == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error())
+            .context("no room for what the machine's memory held before");
+    }
+    Ok(at.cast())
+}
+
+/// The items of the list as threads take them, some at a time, and how many are done.
+struct Share {
+    next: AtomicUsize,
+    done: AtomicUsize,
+}
+
+/// `Share::next` while there is nothing to take.
+const NOTHING: usize = 1 << 60;
+
+impl Share {
+    fn new() -> Self {
+        Self {
+            next: AtomicUsize::new(NOTHING),
+            done: AtomicUsize::new(0),
+        }
+    }
+
+    fn closed(&self) {
+        self.next.store(NOTHING, Ordering::Relaxed);
+        self.done.store(0, Ordering::Relaxed);
+    }
+
+    fn open(&self) {
+        self.next.store(0, Ordering::Release);
+    }
+
+    /// The next few of `count` items, which are the caller's alone.
+    fn take(&self, count: usize) -> Option<std::ops::Range<usize>> {
+        let from = self.next.fetch_add(8, Ordering::Acquire);
+        (from < count).then(|| from..(from + 8).min(count))
+    }
+
+    fn finished(&self, items: usize) {
+        self.done.fetch_add(items, Ordering::Release);
+    }
+
+    fn wait(&self, count: usize) {
+        while self.done.load(Ordering::Acquire) < count {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 /// The pages of one save to compare. The saver fills it between two turns; in a turn each item is one thread's.
 #[derive(Default)]
 struct List(UnsafeCell<Vec<Item>>);
@@ -243,13 +329,15 @@ struct List(UnsafeCell<Vec<Item>>);
 // by counting `Work::next` up, and nobody else takes those.
 unsafe impl Sync for List {}
 
-/// What the threads that compare share.
+/// What the threads that copy and compare share. A save has two turns: in the first, with the machine standing still, each
+/// page is copied; in the second, while it goes on, the copies are compared.
 struct Work {
     memory: Arc<Memory>,
     list: RwLock<List>,
-    /// The next item nobody took, and how many are done.
-    next: AtomicUsize,
-    done: AtomicUsize,
+    copies: Copies,
+    copying: Share,
+    comparing: Share,
+    /// Odd in a save's first turn, even in its second.
     turn: AtomicU64,
     awake: AtomicBool,
     ended: AtomicBool,
@@ -257,47 +345,71 @@ struct Work {
 }
 
 impl Work {
-    /// Compares pages until none is left. A thread that comes late finds none, and nobody waits for it.
+    /// Copies pages until none is left, and compares those there is no room for. A thread that comes late finds none, or
+    /// helps with the next save; nobody waits for it.
+    fn copy(&self, thread: usize) {
+        let list = self.list.read().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: the list itself changes only while the lock is held to write.
+        let (items, count) =
+            unsafe { ((*list.0.get()).as_ptr().cast_mut(), (*list.0.get()).len()) };
+        while let Some(range) = self.copying.take(count) {
+            let taken = range.len();
+            for index in range {
+                // SAFETY: this thread alone took the index, which is within the list. Its page is within its slot, and so is
+                // its copy's place; the machine stands still.
+                unsafe {
+                    let (slot, page) = place(*items.add(index));
+                    let live = self.memory.slots[slot].live.add(page * PAGE);
+                    match index < COPIED {
+                        true => std::ptr::copy_nonoverlapping(live, self.copies.page(index), PAGE),
+                        false => self.look(items.add(index), live, &mut lock(&self.found[thread])),
+                    }
+                }
+            }
+            self.copying.finished(taken);
+        }
+    }
+
+    /// Compares the copies until none is left.
     fn compare(&self, thread: usize) {
         let mut found = lock(&self.found[thread]);
         let list = self.list.read().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the list itself changes only while the lock is held to write.
         let (items, count) =
             unsafe { ((*list.0.get()).as_ptr().cast_mut(), (*list.0.get()).len()) };
-        loop {
-            let from = self.next.fetch_add(8, Ordering::Relaxed);
-            if from >= count {
-                return;
+        while let Some(range) = self.comparing.take(count.min(COPIED)) {
+            let taken = range.len();
+            for index in range {
+                // SAFETY: as in `copy`; all copies were made before this turn began.
+                unsafe { self.look(items.add(index), self.copies.page(index), &mut found) };
             }
-            let to = (from + 8).min(count);
-            for index in from..to {
-                // SAFETY: this thread alone took the index, which is within the list. Its page is within its slot, the
-                // machine stands still, and `turn` is held to write by the saver, so nobody else touches `before`.
-                unsafe {
-                    let item = items.add(index);
-                    let (slot, page) = place(*item);
-                    let slot = &self.memory.slots[slot];
-                    let whole = !slot.knows(page);
-                    let chunks = renew(
-                        slot.live.add(page * PAGE),
-                        slot.before.add(page * PAGE),
-                        whole,
-                        &mut found.chunks,
-                    );
-                    if whole {
-                        slot.known[page / 64].fetch_or(1 << (page % 64), Ordering::Relaxed);
-                    }
-                    if chunks == 0 {
-                        *item |= SAME;
-                    } else {
-                        found.heads.push(PageHead {
-                            page: slot.first + page as u64,
-                            chunks,
-                        });
-                    }
-                }
+            self.comparing.finished(taken);
+        }
+    }
+
+    /// Compares one page, which holds `now`, with what it held before.
+    ///
+    /// # Safety
+    /// The item is one of the list's and the caller's alone, `now` is a whole page, and `turn` is held to write by the saver,
+    /// so nobody else touches `before`.
+    unsafe fn look(&self, item: *mut Item, now: *const u8, found: &mut Changes) {
+        // SAFETY: as said above; the item's page is within its slot.
+        unsafe {
+            let (slot, page) = place(*item);
+            let slot = &self.memory.slots[slot];
+            let whole = !slot.knows(page);
+            let chunks = renew(now, slot.before.add(page * PAGE), whole, &mut found.chunks);
+            if whole {
+                slot.known[page / 64].fetch_or(1 << (page % 64), Ordering::Relaxed);
             }
-            self.done.fetch_add(to - from, Ordering::Release);
+            if chunks == 0 {
+                *item |= SAME;
+            } else {
+                found.heads.push(PageHead {
+                    page: slot.first + page as u64,
+                    chunks,
+                });
+            }
         }
     }
 
@@ -312,7 +424,10 @@ impl Work {
             let turn = self.turn.load(Ordering::Acquire);
             if turn != seen {
                 seen = turn;
-                self.compare(thread);
+                match turn % 2 {
+                    1 => self.copy(thread),
+                    _ => self.compare(thread),
+                }
             }
             std::hint::spin_loop();
         }
@@ -321,6 +436,8 @@ impl Work {
 
 /// How each slot's pages are watched. The saver's alone.
 struct Watch {
+    /// KVM's log, as last read.
+    log: Vec<u64>,
     /// For how many saves each page did not change, and for how many it may until it is watched again: 0 while it is watched.
     quiet: Vec<u8>,
     limit: Vec<u8>,
@@ -411,6 +528,7 @@ impl Finder {
             .slots
             .iter()
             .map(|slot| Watch {
+                log: vec![0; slot.pages.div_ceil(64)],
                 quiet: vec![0; slot.pages],
                 limit: vec![0; slot.pages],
                 since: vec![0; slot.pages],
@@ -421,12 +539,14 @@ impl Finder {
         let work = Arc::new(Work {
             memory,
             list: RwLock::default(),
-            next: AtomicUsize::new(0),
-            done: AtomicUsize::new(0),
+            copies: Copies::new()?,
+            copying: Share::new(),
+            comparing: Share::new(),
             turn: AtomicU64::new(0),
             awake: AtomicBool::new(false),
             ended: AtomicBool::new(false),
-            found: (0..threads.max(1)).map(|_| Mutex::default()).collect(),
+            // The last one is for whoever helps with the copying alone.
+            found: (0..=threads.max(1)).map(|_| Mutex::default()).collect(),
         });
         log(&vm, &work.memory.guest, true)?;
         let mut finder = Self {
@@ -465,16 +585,26 @@ impl Finder {
         }
     }
 
-    /// Begins to compare what was written: the helpers go ahead until `changes` helps them and waits. The machine stands
-    /// still, its devices are shut and `Memory::take` is held.
-    pub fn compare(&mut self) -> anyhow::Result<()> {
+    /// Looks what was written and begins to copy it: the helpers go ahead until `copied` helps them. The machine stands still,
+    /// its devices are shut and `Memory::take` is held.
+    pub fn copy(&mut self) -> anyhow::Result<()> {
         let slots = &self.work.memory.slots;
         // Asked for all slots before anything is taken from a bitmap: what fails here loses nothing.
-        let logs = slots
-            .iter()
-            .map(|slot| self.vm.get_dirty_log(slot.number, slot.pages * PAGE))
-            .collect::<Result<Vec<_>, _>>()
-            .context("cannot ask KVM what was written")?;
+        for (slot, watch) in slots.iter().zip(&mut self.watches) {
+            let asked = DirtyLog {
+                slot: slot.number,
+                padding: 0,
+                bitmap: watch.log.as_mut_ptr(),
+            };
+            // SAFETY: the log has a bit for each page of the slot, in whole words.
+            let done =
+                unsafe { libc::ioctl(self.vm.as_raw_fd(), KVM_GET_DIRTY_LOG, &raw const asked) };
+            anyhow::ensure!(
+                done == 0,
+                "cannot ask KVM what was written: {}",
+                std::io::Error::last_os_error()
+            );
+        }
         let mut logged = 0;
         {
             let mut list = self
@@ -484,17 +614,23 @@ impl Finder {
                 .unwrap_or_else(PoisonError::into_inner);
             let list = list.0.get_mut();
             list.clear();
-            for (index, ((log, region), watch)) in logs
+            for (index, (region, watch)) in self
+                .work
+                .memory
+                .guest
                 .iter()
-                .zip(self.work.memory.guest.iter())
                 .zip(&mut self.watches)
                 .enumerate()
             {
-                let marked = (**region).bitmap().get_and_reset();
-                for (word, ((log, marked), again)) in
-                    log.iter().zip(marked).zip(&mut watch.again).enumerate()
-                {
-                    let mut bits = log | marked | std::mem::take(again);
+                (**region)
+                    .bitmap()
+                    .take(|word, pages| watch.again[word] |= pages);
+                for (word, (log, again)) in watch.log.iter().zip(&mut watch.again).enumerate() {
+                    let mut bits = log | *again;
+                    if bits == 0 {
+                        continue;
+                    }
+                    *again = 0;
                     while bits != 0 {
                         let bit = bits.trailing_zeros();
                         bits &= bits - 1;
@@ -506,8 +642,10 @@ impl Finder {
                 }
             }
             self.compared = list.len();
-            self.work.done.store(0, Ordering::Relaxed);
-            self.work.next.store(0, Ordering::Relaxed);
+            // A thread that is late with the save before finds nothing to compare.
+            self.work.comparing.closed();
+            self.work.copying.closed();
+            self.work.copying.open();
         }
         self.faulted = logged.saturating_sub(self.unwatched);
         self.unwatched = logged;
@@ -515,12 +653,25 @@ impl Finder {
         Ok(())
     }
 
-    /// Helps to compare, and hands over what changed. The machine may go on after that.
+    /// For the processors' own threads, which have nothing to do while the machine stands still, and what it wrote last in
+    /// their caches.
+    pub fn helping(&self) -> impl Fn() + Send + Sync + 'static {
+        let work = self.work.clone();
+        move || work.copy(work.found.len() - 1)
+    }
+
+    /// Helps to copy, and returns once everything is copied: the machine may go on after that.
+    pub fn copied(&self) {
+        self.work.copy(0);
+        self.work.copying.wait(self.compared);
+    }
+
+    /// Compares what was copied, and hands over what changed. The machine goes on meanwhile; `Memory::take` is still held.
     pub fn changes(&mut self) -> Vec<Changes> {
+        self.work.comparing.open();
+        self.work.turn.fetch_add(1, Ordering::Release);
         self.work.compare(0);
-        while self.work.done.load(Ordering::Acquire) < self.compared {
-            std::hint::spin_loop();
-        }
+        self.work.comparing.wait(self.compared.min(COPIED));
         self.work
             .found
             .iter()
