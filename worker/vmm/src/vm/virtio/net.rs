@@ -1,5 +1,6 @@
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -18,7 +19,7 @@ use super::{
 };
 use crate::proto::saved;
 
-const QUEUE_SIZE: u16 = 256;
+pub(in crate::vm) const QUEUE_SIZE: u16 = 256;
 const CSUM: u64 = 1 << 0;
 const GUEST_CSUM: u64 = 1 << 1;
 const MTU: u64 = 1 << 3;
@@ -29,9 +30,9 @@ const GUEST_ECN: u64 = 1 << 9;
 const HOST_TSO4: u64 = 1 << 11;
 const HOST_TSO6: u64 = 1 << 12;
 const HOST_ECN: u64 = 1 << 13;
-const MRG_RXBUF: u64 = 1 << 15;
+pub(in crate::vm) const MRG_RXBUF: u64 = 1 << 15;
 const CTRL_VQ: u64 = 1 << 17;
-const MQ: u64 = 1 << 22;
+pub(in crate::vm) const MQ: u64 = 1 << 22;
 const VRINGS: u64 = VERSION_1 | RING_EVENT_IDX | RING_INDIRECT_DESC | MRG_RXBUF;
 /// A control command's answers, and the one command carried out: the queue
 /// pairs the driver uses (the virtio specification, 5.1.6.5).
@@ -95,7 +96,7 @@ struct Control {
 /// pairs its driver uses. A tap hashes the flows it is sent over the queues
 /// attached to it, and a queue the driver no longer reads would hold its
 /// flows' packets until the tap drops them.
-struct Used {
+pub(in crate::vm) struct Used {
     taps: Arc<Queues>,
     attached: Vec<bool>,
     /// When the tap's queues last changed.
@@ -105,8 +106,12 @@ struct Used {
 }
 
 impl Used {
-    fn new(taps: Arc<Queues>) -> Self {
-        let attached = vec![true; taps.0.len()];
+    /// The tap says which of its queues are attached: one just opened is, and one taken over from another device of the
+    /// same net is as its driver last had it.
+    pub(in crate::vm) fn new(taps: Arc<Queues>) -> Self {
+        let attached = (0..taps.0.len())
+            .map(|index| taps.attached(index))
+            .collect();
         Self {
             taps,
             attached,
@@ -123,7 +128,7 @@ impl Used {
             .any(|(index, attached)| *attached != (index < pairs))
     }
 
-    fn pairs(&self) -> usize {
+    pub(in crate::vm) fn pairs(&self) -> usize {
         self.attached
             .iter()
             .take_while(|attached| **attached)
@@ -132,7 +137,7 @@ impl Used {
 
     /// Gives packets to the first `pairs` queues only; if the tap refuses,
     /// to those it gave them before.
-    fn only(&mut self, pairs: usize) -> std::io::Result<()> {
+    pub(in crate::vm) fn only(&mut self, pairs: usize) -> std::io::Result<()> {
         let before = self.pairs();
         self.set(pairs).inspect_err(|_| {
             let _ = self.set(before);
@@ -153,7 +158,7 @@ impl Used {
     }
 }
 
-fn lock(used: &Mutex<Used>) -> std::sync::MutexGuard<'_, Used> {
+pub(in crate::vm) fn lock(used: &Mutex<Used>) -> std::sync::MutexGuard<'_, Used> {
     used.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -165,8 +170,8 @@ struct Pair {
 
 type Device = Vhost<Arc<GuestMemoryMmap>>;
 
-/// So many devices of the host's, opened and owned.
-fn idle(pairs: usize, memory: &GuestMemoryMmap) -> Result<Vec<Device>, Unmade> {
+/// `pairs` devices of [`VHOST_NET`], opened and owned.
+fn opened(pairs: usize, memory: &GuestMemoryMmap) -> Result<Vec<Device>, Unmade> {
     (0..pairs)
         .map(|_| {
             let device = Vhost::new(Arc::new(memory.clone())).map_err(unmade)?;
@@ -174,6 +179,64 @@ fn idle(pairs: usize, memory: &GuestMemoryMmap) -> Result<Vec<Device>, Unmade> {
             Ok(device)
         })
         .collect()
+}
+
+/// What a net of `pairs` queue pairs offers its driver, whatever serves it.
+pub(in crate::vm) fn offered(pairs: u16) -> u64 {
+    let multi = if pairs > 1 { MQ } else { 0 };
+    VRINGS
+        | CSUM
+        | GUEST_CSUM
+        | MAC
+        | MTU
+        | GUEST_TSO4
+        | GUEST_TSO6
+        | GUEST_ECN
+        | HOST_TSO4
+        | HOST_TSO6
+        | HOST_ECN
+        | CTRL_VQ
+        | multi
+}
+
+/// Reads a net's configuration, whatever serves it.
+pub(in crate::vm) fn configured(mac: Mac, pairs: u16, largest: u16, offset: u64, data: &mut [u8]) {
+    let mut config = [0u8; 12];
+    config[0..6].copy_from_slice(&mac);
+    config[8..10].copy_from_slice(&pairs.to_le_bytes());
+    config[10..12].copy_from_slice(&largest.to_le_bytes());
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| config.get(offset + index))
+            .copied()
+            .unwrap_or(0);
+    }
+}
+
+/// The hardware address in a saved configuration, if it is another than `mac`.
+pub(in crate::vm) fn another(mac: Mac, saved: &[u8]) -> Option<Mac> {
+    let was = Mac::try_from(saved.get(..6)?).ok()?;
+    (was != mac).then_some(was)
+}
+
+/// What the tap may leave to a driver that took `features`: checksums and the cutting of large packets.
+pub(in crate::vm) fn offload(features: u64) -> u32 {
+    let mut offload = 0;
+    for (feature, flag) in [
+        (GUEST_CSUM, tap::OFFLOAD_CSUM),
+        (GUEST_TSO4, tap::OFFLOAD_TSO4),
+        (GUEST_TSO6, tap::OFFLOAD_TSO6),
+        (GUEST_ECN, tap::OFFLOAD_TSO_ECN),
+    ] {
+        if features & feature != 0 {
+            offload |= flag;
+        }
+    }
+    if offload & tap::OFFLOAD_CSUM == 0 {
+        offload = 0;
+    }
+    offload
 }
 
 pub struct Net {
@@ -187,6 +250,8 @@ pub struct Net {
     pairs: Vec<Pair>,
     idle: Vec<Device>,
     control: Option<Control>,
+    /// The tap's queues were given to another device of the same net, which goes on with what waits in them.
+    handed_on: AtomicBool,
 }
 
 impl Net {
@@ -202,7 +267,7 @@ impl Net {
         memory: &GuestMemoryMmap,
     ) -> Result<Self, Unmade> {
         let pairs = pairs.max(1);
-        let idle = idle(pairs, memory)?;
+        let idle = opened(pairs, memory)?;
         let taps = Arc::new(Queues::open(tap, pairs).map_err(Unmade::Tap)?);
         Ok(Self::with(mac, largest, tap, taps, idle))
     }
@@ -215,7 +280,7 @@ impl Net {
         taps: Arc<Queues>,
         memory: &GuestMemoryMmap,
     ) -> Result<Self, Unmade> {
-        let idle = idle(taps.0.len(), memory)?;
+        let idle = opened(taps.0.len(), memory)?;
         Ok(Self::with(mac, largest, tap, taps, idle))
     }
 
@@ -230,6 +295,7 @@ impl Net {
             pairs: Vec::new(),
             idle,
             control: None,
+            handed_on: AtomicBool::new(false),
         }
     }
 
@@ -301,20 +367,7 @@ impl Backend for Net {
     }
 
     fn features(&self) -> u64 {
-        let multi = if self.pairs() > 1 { MQ } else { 0 };
-        VRINGS
-            | CSUM
-            | GUEST_CSUM
-            | MAC
-            | MTU
-            | GUEST_TSO4
-            | GUEST_TSO6
-            | GUEST_ECN
-            | HOST_TSO4
-            | HOST_TSO6
-            | HOST_ECN
-            | CTRL_VQ
-            | multi
+        offered(self.pairs())
     }
 
     fn queues(&self) -> u16 {
@@ -326,47 +379,24 @@ impl Backend for Net {
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        let mut config = [0u8; 12];
-        config[0..6].copy_from_slice(&self.mac);
-        config[8..10].copy_from_slice(&self.pairs().to_le_bytes());
-        config[10..12].copy_from_slice(&self.largest.to_le_bytes());
-        for (index, byte) in data.iter_mut().enumerate() {
-            *byte = usize::try_from(offset)
-                .ok()
-                .and_then(|offset| config.get(offset + index))
-                .copied()
-                .unwrap_or(0);
-        }
+        configured(self.mac, self.pairs(), self.largest, offset, data);
     }
 
     fn adopt(&mut self, saved: &[u8]) -> bool {
-        match saved.get(..6).and_then(|bytes| Mac::try_from(bytes).ok()) {
-            Some(was) if was != self.mac => {
-                self.mac = was;
-                true
-            }
-            _ => false,
-        }
+        let another = another(self.mac, saved);
+        self.mac = another.unwrap_or(self.mac);
+        another.is_some()
+    }
+
+    fn taps(&self) -> Option<Arc<Queues>> {
+        self.handed_on.store(true, Ordering::Relaxed);
+        Some(Arc::clone(&self.taps))
     }
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         self.reset().end();
         let features = activation.features;
-        let mut offload = 0;
-        for (feature, flag) in [
-            (GUEST_CSUM, tap::OFFLOAD_CSUM),
-            (GUEST_TSO4, tap::OFFLOAD_TSO4),
-            (GUEST_TSO6, tap::OFFLOAD_TSO6),
-            (GUEST_ECN, tap::OFFLOAD_TSO_ECN),
-        ] {
-            if features & feature != 0 {
-                offload |= flag;
-            }
-        }
-        if offload & tap::OFFLOAD_CSUM == 0 {
-            offload = 0;
-        }
-        self.taps.offload(offload)?;
+        self.taps.offload(offload(features))?;
         let memory = Arc::new(activation.memory);
         let pairs = usize::from(self.pairs());
         let multi = features & MQ != 0;
@@ -425,10 +455,6 @@ impl Backend for Net {
             .ok()
             .filter(|pairs| *pairs != 0);
         Ok(())
-    }
-
-    fn taps(&self) -> Option<Arc<Queues>> {
-        Some(self.taps.clone())
     }
 
     /// Stops every ring of every pair and the control queue, whatever one of
@@ -523,6 +549,9 @@ impl Placed for Pair {
 impl Drop for Net {
     fn drop(&mut self) {
         self.reset().end();
+        if self.handed_on.load(Ordering::Relaxed) {
+            return;
+        }
         let unread = self.taps.unread();
         let changes = lock(&self.used).changes;
         let dropped =
@@ -534,10 +563,10 @@ impl Drop for Net {
 }
 
 /// What a net's control queue carries out for its driver.
-struct Commands {
-    used: Arc<Mutex<Used>>,
+pub(in crate::vm) struct Commands {
+    pub(in crate::vm) used: Arc<Mutex<Used>>,
     /// The driver took multiqueue (VIRTIO_NET_F_MQ).
-    multi: bool,
+    pub(in crate::vm) multi: bool,
 }
 
 impl Commands {
@@ -548,7 +577,7 @@ impl Commands {
     /// answered ERR. A change comes no sooner than [`APART`] after the last,
     /// so a driver that changes its pairs over and over waits for its
     /// answers; one that asks for the pairs it has is answered at once.
-    fn answer(&self, said: &[u8]) -> u8 {
+    pub(in crate::vm) fn answer(&self, said: &[u8]) -> u8 {
         let [CTRL_MQ, MQ_VQ_PAIRS_SET, low, high, ..] = *said else {
             return ERR;
         };
@@ -584,7 +613,7 @@ impl Commands {
 /// The start of a request's parts the device reads, up to [`COMMAND`] bytes,
 /// and where its answer goes: the last byte of its last part the device
 /// writes, wherever the driver laid the rest.
-fn command(
+pub(in crate::vm) fn command(
     memory: &GuestMemoryMmap,
     descriptors: &[virtio_queue::desc::split::Descriptor],
 ) -> Option<(Vec<u8>, GuestAddress)> {

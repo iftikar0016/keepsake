@@ -442,6 +442,7 @@ impl Root {
         self.functions.iter_mut().flatten()
     }
 
+
     pub fn address(&self) -> u32 {
         self.address
     }

@@ -297,6 +297,13 @@ impl Vm {
         fittings: &Fittings,
         settle: bool,
     ) -> anyhow::Result<()> {
+        // What is held back still goes out by the device that has it.
+        self.console.hold(false);
+        for (_, function) in lock(&self.root).placed() {
+            if let Some(kept) = function.kept() {
+                kept.hold(false);
+            }
+        }
         let mut first = Ok(());
         for block in machine.blocks.iter() {
             let leaving = self.maker.leaving.clone();
@@ -329,12 +336,6 @@ impl Vm {
                 )?))
             });
             first = first.and(back);
-        }
-        self.console.hold(false);
-        for (_, function) in lock(&self.root).placed() {
-            if let Some(kept) = function.kept() {
-                kept.hold(false);
-            }
         }
         first
     }

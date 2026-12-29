@@ -49,12 +49,51 @@ const TABLE: u64 = 0x4000;
 const PENDING: u64 = 0x5000;
 const BAR_SIZE: u64 = 0x8000;
 
+/// What raises a queue's interrupt.
+pub trait Raise: Send + Sync {
+    fn trigger(&self, vector: u16);
+    fn event(&self, vector: u16) -> Option<&EventFd>;
+}
+
+impl Raise for Msix {
+    fn trigger(&self, vector: u16) {
+        Msix::trigger(self, vector);
+    }
+
+    fn event(&self, vector: u16) -> Option<&EventFd> {
+        Msix::event(self, vector)
+    }
+}
+
+/// For a queue whose driver is the vmm itself: no machine is interrupted, whoever waits on the event is woken.
+impl Raise for EventFd {
+    fn trigger(&self, _vector: u16) {
+        let _ = self.write(1);
+    }
+
+    fn event(&self, _vector: u16) -> Option<&EventFd> {
+        Some(self)
+    }
+}
+
 pub struct Interrupt {
-    msix: Arc<Msix>,
+    msix: Arc<dyn Raise>,
     vector: u16,
 }
 
 impl Interrupt {
+    #[cfg(test)]
+    pub fn new(msix: Arc<Msix>, vector: u16) -> Self {
+        Self { msix, vector }
+    }
+
+    pub fn own(event: EventFd) -> Self {
+        Self {
+            msix: Arc::new(event),
+            vector: 0,
+        }
+    }
+
     pub fn trigger(&self) {
         self.msix.trigger(self.vector);
     }
@@ -219,20 +258,6 @@ pub trait Backend: Send {
     fn adopt(&mut self, _saved: &[u8]) -> bool {
         false
     }
-    fn save_more(&self, _device: &mut saved::Device) {}
-    fn restore_more(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
-        Ok(())
-    }
-    /// The device as a protected machine's saver sees it: `None` for one that cannot be saved while it goes on. The same one
-    /// for as long as the device is there, whether or not its driver started it.
-    fn kept(&self) -> Option<Arc<dyn super::kept::gate::Kept>> {
-        None
-    }
-    /// The open queues of a net's tap, for another device of the same net to go on with. The device that gave them away is
-    /// then only to be stopped and dropped.
-    fn taps(&self) -> Option<Arc<tap::Queues>> {
-        None
-    }
     /// Lets go of the volume the device serves and gives it to whoever serves it next: `None` for a device without one.
     /// The device is quiesced before.
     fn lease(&mut self) -> Option<crate::storage::Lease> {
@@ -242,6 +267,20 @@ pub trait Backend: Send {
     /// quiesced before, and the machine's last save confirmed.
     fn settle(&mut self) -> anyhow::Result<()> {
         Ok(())
+    }
+    fn save_more(&self, _device: &mut saved::Device) {}
+    fn restore_more(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// The open queues of a net's tap, for another device of the same net to go on with. The device that gave them away is
+    /// then only to be stopped and dropped.
+    fn taps(&self) -> Option<Arc<tap::Queues>> {
+        None
+    }
+    /// The device as a protected machine's saver sees it: `None` for one that cannot be saved while it goes on. The same one
+    /// for as long as the device is there, whether or not its driver started it.
+    fn kept(&self) -> Option<Arc<dyn super::kept::gate::Kept>> {
+        None
     }
 }
 
@@ -1038,11 +1077,25 @@ impl Transport {
         }
     }
 
+    /// Quiets the device, unless it does not answer: then it goes on as it was.
+    fn stand_still(&mut self) -> anyhow::Result<()> {
+        let quiet = self.quiesce();
+        if quiet.is_err() || self.lost {
+            self.thaw();
+            if self.lost {
+                self.repair();
+            }
+            quiet?;
+            anyhow::bail!("{} did not answer all it was asked", self.label.shown());
+        }
+        Ok(())
+    }
+
     /// Exchanges what serves the device while the machine runs: the old backend is stopped, `make` makes the new one of it,
     /// and that goes on where the old one stood. If there is no new one, the old one goes on. What ends the old one is
     /// answered, to be ended where no lock is held.
     fn exchange(&mut self, make: &mut super::pci::Exchange<'_>) -> anyhow::Result<Ending> {
-        self.quiesce()?;
+        self.stand_still()?;
         let positions = self.held.take();
         let go_on = |device: &mut Self, error| {
             device.held = positions.clone();
@@ -1421,6 +1474,7 @@ impl Function for Transport {
         Self::thaw(self);
     }
 
+
     fn save(&mut self) -> anyhow::Result<saved::Device> {
         Self::save(self)
     }
@@ -1441,7 +1495,7 @@ impl Function for Transport {
         if self.label.kind != saved::Kind::Block {
             return Ok(());
         }
-        Self::quiesce(self)?;
+        self.stand_still()?;
         self.backend.settle()
     }
 
