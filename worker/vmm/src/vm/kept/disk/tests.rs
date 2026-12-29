@@ -2,6 +2,7 @@
 //! save of it (its memory, where the rings stand, what is under way, what was written) can be gone on from in another
 //! process. The storage server is the real one's vhost-user side over a file.
 
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -627,8 +628,6 @@ impl Machine {
     }
 }
 
-use std::os::fd::AsRawFd;
-
 // ---- the saves ----
 
 /// A save as the test keeps it: the machine's memory, each queue's positions and what was under way, and the writes.
@@ -1154,7 +1153,9 @@ fn wrong_requests_are_treated_as_the_small_disk_treats_them() {
     let alone = Alone::new();
     let (header, status) = ((HEADERS, 16, 0), (STATUSES, 1, 2));
     let last = DISK / SECTOR - 1;
-    let cases: [(&str, u32, u64, &[(u64, u32, u16)], Option<u32>, u8); 14] = [
+    /// What it is, the kind, the sector, the parts, how much is said used, and the status.
+    type Case<'a> = (&'a str, u32, u64, &'a [(u64, u32, u16)], Option<u32>, u8);
+    let cases: [Case<'_>; 14] = [
         (
             "a read of the last sector",
             0,

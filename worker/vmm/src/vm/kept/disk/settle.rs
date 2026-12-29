@@ -71,7 +71,8 @@ pub fn settle(
     data: &Path,
     map: &Path,
 ) -> anyhow::Result<()> {
-    let volume = Volume::join(storage, volume, block, 1)?;
+    let lease = storage.attach(&volume, &block)?;
+    let volume = Volume::join(lease, block, 1)?;
     let store = Store::handed_over(data, map, volume.sectors())?;
     let mut ring = volume.rings()[0]
         .lock()

@@ -94,11 +94,17 @@ impl Disk {
         id.iter_mut()
             .zip(block.as_str().bytes())
             .for_each(|(to, from)| *to = from);
-        let (storage, name) = (lease.storage().clone(), lease.volume().clone());
-        // The lease may have served a link before, and the storage server serves one for each attachment.
-        drop(lease);
+        // A running machine's lease served its plain block before, and the storage server serves one link for each attachment.
+        let lease = match written.kept {
+            Some(_) => lease,
+            None => {
+                let (storage, name) = (lease.storage().clone(), lease.volume().clone());
+                drop(lease);
+                storage.attach(&name, &block)?
+            }
+        };
         // One ring more than the machine's queues, if the storage server has it, for the way back while the machine goes on.
-        let volume = Volume::join(storage, name, block, queues.max(1).saturating_add(1))?;
+        let volume = Volume::join(lease, block, queues.max(1).saturating_add(1))?;
         let queues = queues.max(1).min(u16::try_from(volume.rings().len())?);
         let store = Store::open(&written, volume.sectors())?;
         Ok(Self {

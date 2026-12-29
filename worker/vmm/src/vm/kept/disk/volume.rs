@@ -4,7 +4,7 @@
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use virtax_machine::{BlockName, VolumeName};
 use virtio_queue::desc::split::Descriptor;
@@ -43,6 +43,9 @@ const WRITE: u16 = 2;
 const AGAIN_FIRST: Duration = Duration::from_millis(50);
 const AGAIN_MOST: Duration = Duration::from_secs(2);
 
+/// How long an answer is looked for without sleeping.
+const SOON: Duration = Duration::from_micros(30);
+
 pub struct Volume {
     storage: Storage,
     name: VolumeName,
@@ -69,13 +72,8 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Volume {
     /// Joins the volume, with up to `queues` rings.
-    pub fn join(
-        storage: Storage,
-        name: VolumeName,
-        named: BlockName,
-        queues: u16,
-    ) -> anyhow::Result<Self> {
-        let lease = storage.attach(&name, &named)?;
+    pub fn join(lease: Lease, named: BlockName, queues: u16) -> anyhow::Result<Self> {
+        let (storage, name) = (lease.storage().clone(), lease.volume().clone());
         let block = VhostUserBlock::new(lease, named.clone(), queues)?;
         let queues = block.queues();
         let features = block.features();
@@ -392,14 +390,31 @@ impl Ring {
         })
     }
 
+    /// Looks for an answer for a moment, without sleeping: whether one came. The volume mostly answers sooner than a thread
+    /// falls asleep and wakes again.
+    pub fn soon(&self) -> bool {
+        let until = Instant::now() + SOON;
+        while !self.answered() {
+            if self.quiet() || Instant::now() > until {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+        true
+    }
+
+    fn answered(&self) -> bool {
+        self.memory
+            .load::<u16>(GuestAddress(self.at + USED + 2), Ordering::Acquire)
+            .is_ok_and(|used| used != self.seen)
+    }
+
     /// Has the event ring at the next answer; false when one is there already.
     pub fn wait_for_more(&self) -> bool {
         let event = GuestAddress(self.at + AVAILABLE + 4 + 2 * u64::from(SIZE));
         let _ = self.memory.store(self.seen, event, Ordering::Relaxed);
         fence(Ordering::SeqCst);
-        self.memory
-            .load::<u16>(GuestAddress(self.at + USED + 2), Ordering::Acquire)
-            .is_ok_and(|used| used == self.seen)
+        !self.answered()
     }
 }
 

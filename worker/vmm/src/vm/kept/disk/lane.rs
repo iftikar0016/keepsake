@@ -168,6 +168,9 @@ impl Desk<'_> {
                     }
                 }
             }
+            if self.ring.soon() {
+                continue;
+            }
             if self.ring.wait_for_more() {
                 let stop = match stopping {
                     None => self.serving.stop.fd(),
