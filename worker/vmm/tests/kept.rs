@@ -5,6 +5,9 @@
 #![cfg(target_arch = "x86_64")]
 #![allow(clippy::unwrap_used)]
 
+#[path = "../../bin/src/work/wake/callers.rs"]
+#[allow(dead_code)]
+mod callers;
 #[path = "goes_on/parts.rs"]
 mod parts;
 
@@ -717,6 +720,85 @@ async fn a_protected_machine_goes_on_wherever_its_monitor_dies() {
     let claimed = trial.keeper(2).claim(NAME, None, WITHIN).unwrap();
     assert!(claimed.at.save > 0);
     drop((trial.keepers, trial.net));
+}
+
+/// How many bytes were sent that the other end has not acknowledged.
+fn unacknowledged(stream: &std::net::TcpStream) -> i32 {
+    let mut bytes = 0;
+    // SAFETY: the call writes one int, which lives across it.
+    let asked = unsafe {
+        libc::ioctl(
+            std::os::fd::AsRawFd::as_raw_fd(stream),
+            libc::TIOCOUTQ,
+            &raw mut bytes,
+        )
+    };
+    assert_eq!(asked, 0);
+    bytes
+}
+
+/// The caller has asked something while the machine was gone, and would ask again only seconds later.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn who_asked_a_machine_that_was_gone_is_heard_as_soon_as_it_is_back() {
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    // A caller elsewhere hears nothing of a neighbour that is gone; this one is on the same server.
+    assert!(ip(&format!(
+        "neigh replace 10.98.0.2 lladdr 02:00:0a:62:00:02 dev {BRIDGE} nud permanent"
+    )));
+    let mut caller = std::net::TcpStream::connect("10.98.0.2:7000").unwrap();
+    caller.set_nodelay(true).unwrap();
+    caller.set_read_timeout(Some(WITHIN)).unwrap();
+    let std::net::SocketAddr::V4(from) = caller.local_addr().unwrap() else {
+        panic!("the caller has no IPv4 address");
+    };
+    let (mut answer, mut sum) = ([0; 8], 1u64);
+    caller.write_all(&1u64.to_le_bytes()).unwrap();
+    caller.read_exact(&mut answer).unwrap();
+    trial.protect(&mut monitor, 0).await;
+    trial.goes_on("it was protected").await;
+
+    let mut waits = Vec::new();
+    for (round, wakes) in [(1, true), (2, false)] {
+        drop(monitor.program);
+        caller.write_all(&1u64.to_le_bytes()).unwrap();
+        tokio::time::sleep(Duration::from_millis(7500)).await;
+        let claimed = trial.keeper(round).claim(NAME, None, WITHIN).unwrap();
+        monitor = trial.up(Some(trial.kept(&claimed, round))).await;
+        let runs = Instant::now();
+        let tap = monitor.tap;
+        let waking = std::thread::spawn(move || {
+            wakes.then(|| {
+                let one = callers::Caller {
+                    from,
+                    port: 7000,
+                    sees: vec!["10.98.0.2:7000".parse().unwrap()],
+                };
+                callers::wake(tap, [10, 98, 0, 2].into(), vec![one]).unwrap()
+            })
+        });
+        // Until the machine has the question: its answer also waits for the guest's program, on a busy server for long.
+        while unacknowledged(&caller) > 0 {
+            assert!(runs.elapsed() < WITHIN, "the question is not heard");
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        waits.push(runs.elapsed());
+        caller.read_exact(&mut answer).unwrap();
+        sum += 1;
+        assert_eq!(u64::from_le_bytes(answer), sum);
+        println!(
+            "virtax-try: heard {:?} and answered {:?} after the machine ran again: {:?}",
+            waits[waits.len() - 1],
+            runs.elapsed(),
+            waking.join().unwrap()
+        );
+        trial.goes_on("an outage").await;
+    }
+    assert!(waits[0] < Duration::from_secs(1), "{waits:?}");
+    assert!(waits[1] > Duration::from_secs(2), "{waits:?}");
+    drop(monitor.program);
 }
 
 /// Takeovers by monitors that stand by, `rounds` times, each beside another keeper: from the kill to when the monitor said
