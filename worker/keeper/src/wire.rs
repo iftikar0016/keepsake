@@ -366,6 +366,9 @@ pub struct SaveHead {
     pub taken: u64,
     /// How long the machine stood still for it.
     pub held_us: u32,
+    /// The guest began anew: just before this save's pages, all of its memory was zeros. Its disks go on as they are. So a
+    /// reboot is a save like any other, and there is never a moment without a whole copy.
+    pub wiped: bool,
 }
 
 const SAVE_HEAD: usize = 88;
@@ -412,7 +415,7 @@ pub fn save(
         count as u32,
         writes.len() as u32,
         packets.len() as u32,
-        0,
+        u32::from(head.wiped),
     ] {
         out.extend_from_slice(&value.to_le_bytes());
     }
@@ -496,6 +499,7 @@ impl<'a> Save<'a> {
                 confirmed: u64_at(head, 24),
                 taken: u64_at(head, 32),
                 held_us: u32_at(head, 40),
+                wiped: u32_at(head, 60) & 1 != 0,
             },
             state,
             pages,
@@ -659,6 +663,7 @@ mod tests {
                 confirmed: 39,
                 taken: 1 << 60,
                 held_us: 512,
+                wiped: true,
             },
             b"thirteen byte",
             &[&first, &[], &second],
@@ -705,7 +710,8 @@ mod tests {
                 after: At { term: 6, save: 40 },
                 confirmed: 39,
                 taken: 1 << 60,
-                held_us: 512
+                held_us: 512,
+                wiped: true,
             }
         );
         assert_eq!(read.state, b"thirteen byte");
