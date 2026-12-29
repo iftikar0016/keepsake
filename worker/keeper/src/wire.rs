@@ -33,7 +33,8 @@ pub enum Kind {
     Beat = 5,
     /// The full copy is all there, up to and with the save of this number. No body.
     Whole = 6,
-    /// The machine ended by itself or was stopped; this number was its last save. No body. Nobody takes it over.
+    /// The machine ended by itself or was stopped; this number was its last save. No body. Nobody takes it over. The keeper
+    /// answers with the same frame once it has that on its disk, flushed.
     End = 7,
 
     /// Keeper to monitor, the answer to `Open`: an [`Opened`].
@@ -227,6 +228,7 @@ pub struct Opened {
     /// The newest save the keeper has, if it has the machine whole. The monitor goes on right after it when it can: when it
     /// is the one the monitor's machine went on from, or one of its own it still has at hand. Otherwise a full copy comes
     /// first.
+    /// One of the monitor's own term that it never took is another monitor's: this one was started twice, and ends.
     pub newest: Option<At>,
 }
 
@@ -248,6 +250,24 @@ pub enum Ask {
         token: String,
         term: u64,
         to: String,
+        /// The machine begins to be kept: a keeper that knows nothing of it promises too. Otherwise that one says no, since
+        /// it may have lost what it had.
+        #[serde(default)]
+        begin: bool,
+        /// The one who asks heard nothing from the monitor for a while. A keeper that does hear it says no, so that a
+        /// machine whose link to one keeper broke stays where it is.
+        #[serde(default)]
+        silent: bool,
+    },
+    /// From a monitor that ends being protected, on a connection of its own, and between keepers: everything the machine
+    /// wrote up to the save `at` is in its volumes, flushed. For a monitor that is its last save, in its own term: a keeper
+    /// that promised a later term answers `Refused`, since another server may run the machine by then. Everything kept of it
+    /// goes, and that it is over is written down before `Dropped` is answered. A monitor that two keepers did not answer goes
+    /// on protected: it opens the machine again, and those that forgot it get a full copy.
+    Forget {
+        machine: String,
+        token: String,
+        at: At,
     },
     /// Between keepers: every save after `after`, as `Save` frames, or a full copy where the journal no longer goes back
     /// that far. Ends with an `Answer`.
@@ -287,9 +307,14 @@ pub enum Answer {
     /// The newest save this keeper has whole.
     Promised {
         newest: Option<At>,
+        /// It forgot the machine, and has no whole copy since: everything up to this save is in the volumes.
+        #[serde(default)]
+        forgotten: Option<At>,
     },
     /// The machine may run here, in `term`, with these keepers. `dir` holds what it goes on from; nothing, and `at` 0, for
     /// one that begins to be kept.
+    /// The save it goes on from may be one that was never confirmed: its packets go out only once the first save of the new
+    /// term is confirmed, like everything the machine says from now on.
     Claimed {
         term: u64,
         at: At,
@@ -304,6 +329,8 @@ pub enum Answer {
         term: u64,
         at: At,
     },
+    /// To `Drop` and `Forget`: done, and written down. To `Claim` and `Promise`: the machine is kept no more, and everything it
+    /// wrote is in its volumes. Nobody goes on from anything a keeper has.
     Dropped,
     State {
         machines: Vec<Kept>,
@@ -813,6 +840,8 @@ mod tests {
             token: "t".into(),
             term: 4,
             to: "b".into(),
+            begin: false,
+            silent: true,
         };
         let bytes = says(Kind::Ask, 0, &ask);
         assert_eq!(said::<Ask>(&bytes[HEAD..]).unwrap(), ask);

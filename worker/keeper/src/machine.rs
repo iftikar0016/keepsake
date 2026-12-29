@@ -1,0 +1,1047 @@
+//! One machine as its keeper has it while it runs: who may speak for it, its newest save, and since when it is silent.
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+
+use crate::disk::{Blocks, Place};
+use crate::rules::{self, Opens};
+use crate::store::{Files, Frame, Free, Journal, Known, Order, Past, Settling, Shape, Store};
+use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, says};
+
+/// The last saves stay in memory up to this size, for a keeper that is a few behind.
+const RECENT: usize = 32 << 20;
+/// How much of a full copy is written before it is flushed: so the last flush, for which saves wait, is short.
+const COPIED: u64 = 64 << 20;
+/// What one half of the journal holds is brought to the disk while the other fills, spread out until that one is so full (of a
+/// thousand): the disk has room for the next save at any time, and there is some time left when it is slower than thought.
+const SPREAD: u64 = 650;
+/// And at least one region in so long, also when hardly any saves come.
+const SLOWEST: Duration = Duration::from_millis(20);
+
+pub(crate) fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long a keeper waits before it takes a server for dead.
+#[derive(Debug, Clone, Copy)]
+pub struct Times {
+    /// Nothing came on an open connection.
+    pub silence: Duration,
+    /// So much longer for each keeper that comes before this one.
+    pub line: Duration,
+    /// The connection was closed without a last word: the machine's own server may start its monitor again.
+    pub closed: Duration,
+    /// The machine was promised to a server whose monitor has not spoken yet.
+    pub taken: Duration,
+    /// This keeper just started, and the others may have too.
+    pub started: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            silence: Duration::from_millis(250),
+            line: Duration::from_millis(150),
+            closed: Duration::from_secs(1),
+            taken: Duration::from_secs(10),
+            started: Duration::from_secs(10),
+        }
+    }
+}
+
+/// What the thread that lays saves has to know of what else goes on.
+#[derive(Default)]
+struct Pace {
+    /// How full the half is that is written now, of a thousand.
+    filled: AtomicU64,
+    /// Until this time somebody waits for all saves to be laid.
+    hurry: AtomicU64,
+}
+
+impl Pace {
+    fn hurry(&self, within: Duration) {
+        let until = now() + within.as_millis() as u64;
+        self.hurry.fetch_max(until, Ordering::AcqRel);
+    }
+
+    /// Nobody waits any more.
+    fn calm(&self) {
+        self.hurry.store(0, Ordering::Release);
+    }
+
+    fn is_hurried(&self) -> bool {
+        now() < self.hurry.load(Ordering::Acquire)
+    }
+
+    /// Brings what was laid to the disk little by little. Nothing is laid meanwhile, so that what is flushed at the end is not
+    /// more than this. If somebody waits, all of it is left to that flush.
+    fn write_out(&self, files: &mut Files) -> std::io::Result<()> {
+        let regions = files.regions();
+        for (done, region) in regions.iter().enumerate() {
+            let start = Instant::now();
+            while done as u64 * 1000 / regions.len() as u64
+                >= self.filled.load(Ordering::Acquire) * 1000 / SPREAD
+                && start.elapsed() < SLOWEST
+                && !self.is_hurried()
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if self.is_hurried() {
+                break;
+            }
+            region.write_out()?;
+        }
+        Ok(())
+    }
+}
+
+/// Milliseconds since the program started.
+pub(crate) fn now() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// From when on the machine is silent.
+#[derive(Debug, Clone, Copy)]
+enum Since {
+    Started(u64),
+    Promised(u64),
+    Closed(u64),
+    Hearing,
+}
+
+/// The files of a machine cannot be written.
+fn give_up(machine: &Weak<Machine>, free: &Free, error: &anyhow::Error) {
+    // First of all nobody waits for these threads any more: who does may hold the machine.
+    free.stop();
+    if let Some(machine) = machine.upgrade() {
+        machine.fail(&format!("its files cannot be written: {error:#}"));
+    }
+}
+
+struct Connection {
+    number: u64,
+    stream: TcpStream,
+    /// Whether the monitor of this term spoke, and not only a keeper that passed on what this one lacked.
+    spoke: bool,
+}
+
+/// What a claim got.
+#[derive(Debug, Clone)]
+pub struct Claimed {
+    pub term: u64,
+    pub at: At,
+    pub dir: String,
+    /// The server that fell silent, if that is why.
+    pub was: Option<String>,
+}
+
+struct Held {
+    newest: Option<At>,
+    journal: Option<Journal>,
+    recent: VecDeque<Arc<Frame>>,
+    recent_size: usize,
+    connection: Option<Connection>,
+    connections: u64,
+    /// Claimed for this server, and no monitor has opened it yet.
+    claimed: Option<Claimed>,
+    since: Since,
+    damaged: Option<String>,
+    /// The disk failed, or the machine is dropped: nothing more is said for it.
+    broken: Option<String>,
+    flushes: VecDeque<u32>,
+}
+
+/// Why a promise is wanted.
+#[derive(Debug, Clone, Copy)]
+pub enum For<'a> {
+    /// Another server's worker claims the machine.
+    AClaim,
+    /// Another keeper heard nothing from the monitor.
+    Silence(&'a Times),
+    /// This keeper claims it itself, and knows if what it had is lost.
+    Itself,
+}
+
+/// Who wants something written down.
+#[derive(Debug, Clone, Copy)]
+pub enum From {
+    /// The connection of this number.
+    Monitor(u64),
+    /// This keeper itself, for the claim it was promised.
+    Claim,
+}
+
+/// Why a monitor is not heard.
+pub enum NotOpened {
+    /// It is to end at once.
+    Refused(Refused),
+    /// It may try again.
+    Later(anyhow::Error),
+}
+
+/// Why a term is not promised.
+pub enum NotPromised {
+    /// One at least as high was.
+    Promised(Refused),
+    No(String),
+}
+
+pub struct Machine {
+    pub name: String,
+    place: Arc<dyn Place>,
+    pub known: Arc<Known>,
+    free: Arc<Free>,
+    /// Until the machine is dropped.
+    orders: Mutex<Option<Sender<Order>>>,
+    back: Mutex<Option<std::thread::JoinHandle<()>>>,
+    held: Mutex<Held>,
+    heard: AtomicU64,
+    /// A word of its monitor is being written down: it is not silent, however long the disk takes.
+    working: AtomicBool,
+    /// One claim at a time.
+    pub claim: Mutex<()>,
+    pub claiming: AtomicBool,
+    /// No claim for silence before this time: the last one failed.
+    pub not_before: AtomicU64,
+    pace: Arc<Pace>,
+    copies: AtomicU64,
+    making: Mutex<()>,
+    half: u64,
+}
+
+/// What a keeper says with its promise.
+#[derive(Debug, Clone, Copy)]
+pub struct Given {
+    pub newest: Option<At>,
+    pub forgotten: Option<At>,
+}
+
+/// What a machine is forgotten at when the worker says so: nothing can be newer. The worker speaks for the cluster, and has
+/// written everything to the volumes.
+pub const FOR_GOOD: At = At {
+    term: u64::MAX,
+    save: u64::MAX,
+};
+
+impl Machine {
+    pub fn new(name: &str, place: Arc<dyn Place>, store: Store, half: u64) -> Arc<Self> {
+        let (orders, work) = channel();
+        let Store {
+            known,
+            mut back,
+            journal,
+            newest,
+            recent,
+            settle: parts,
+            damaged,
+        } = store;
+        if let Some(why) = &damaged {
+            crate::say!(
+                "{name}: DAMAGED, nothing goes on from here until a monitor sends a full copy: {why}"
+            );
+        }
+        let machine = Arc::new(Self {
+            name: name.to_owned(),
+            place,
+            known,
+            free: back.free.clone(),
+            orders: Mutex::new(Some(orders)),
+            back: Mutex::new(None),
+            held: Mutex::new(Held {
+                newest,
+                journal,
+                recent_size: recent.iter().map(|frame| frame.bytes().len()).sum(),
+                recent: recent.into(),
+                connection: None,
+                connections: 0,
+                claimed: None,
+                since: Since::Started(now()),
+                damaged,
+                broken: None,
+                flushes: VecDeque::new(),
+            }),
+            heard: AtomicU64::new(now()),
+            working: AtomicBool::new(false),
+            claim: Mutex::new(()),
+            claiming: AtomicBool::new(false),
+            not_before: AtomicU64::new(0),
+            pace: Arc::default(),
+            copies: AtomicU64::new(0),
+            making: Mutex::new(()),
+            half,
+        });
+        // One thread lays, one flushes: laying need not wait for the disk when somebody waits for it.
+        let (settle, settling) = channel::<Settling>();
+        let of = Arc::downgrade(&machine);
+        let free = back.free.clone();
+        let settler = std::thread::spawn(move || {
+            for settling in settling {
+                if let Err(error) = settling.run() {
+                    give_up(&of, &free, &error.into());
+                    return;
+                }
+            }
+        });
+        let of = Arc::downgrade(&machine);
+        let pace = machine.pace.clone();
+        let back = std::thread::spawn(move || {
+            let free = back.free.clone();
+            let mut follow = move |order| -> Result<()> {
+                if let (Order::Settle(_), Some(files)) = (&order, &mut back.files) {
+                    pace.write_out(files)?;
+                }
+                if let Some(settling) = back.follow(order)? {
+                    settle.send(settling).ok().context("the disk failed")?;
+                }
+                Ok(())
+            };
+            for order in work {
+                if let Err(error) = follow(order) {
+                    give_up(&of, &free, &error);
+                    break;
+                }
+            }
+            drop(follow);
+            let _ = settler.join();
+        });
+        *lock(&machine.back) = Some(back);
+        // The journal is full until then: at full speed.
+        machine.pace.filled.store(1000, Ordering::Release);
+        for part in parts {
+            let _ = machine.order(Order::Settle(part));
+        }
+        machine
+    }
+
+    /// Nothing more is said for this machine until the keeper starts again and reads back what the disk really has.
+    pub fn fail(&self, why: &str) {
+        let mut held = lock(&self.held);
+        self.fail_held(&mut held, why);
+    }
+
+    fn fail_held(&self, held: &mut Held, why: &str) {
+        self.free.stop();
+        if held.broken.is_none() {
+            crate::say!("{}: given up: {why}", self.name);
+            held.broken = Some(why.to_owned());
+        }
+        held.newest = None;
+        held.claimed = None;
+        if let Some(connection) = held.connection.take() {
+            let _ = connection.stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn change(&self, held: &mut Held, change: impl FnOnce(&mut crate::store::About)) -> Result<()> {
+        self.known.change(change).map_err(|error| {
+            self.fail_held(held, &format!("a promise cannot be written: {error}"));
+            anyhow!("the disk of this keeper failed: {error}")
+        })
+    }
+
+    fn order(&self, order: Order) -> Result<()> {
+        lock(&self.orders)
+            .as_ref()
+            .and_then(|orders| orders.send(order).ok())
+            .context("the files of this machine are given up")
+    }
+
+    pub fn hears(&self) {
+        self.heard.store(now(), Ordering::Release);
+    }
+
+    pub fn works(&self, on: bool) {
+        self.hears();
+        self.working.store(on, Ordering::Release);
+    }
+
+    /// A monitor wants to be heard.
+    pub fn open(&self, open: &Open, stream: &TcpStream) -> Result<(u64, Opened), NotOpened> {
+        let later = NotOpened::Later;
+        let stream = stream.try_clone().map_err(|error| later(error.into()))?;
+        let mut held = lock(&self.held);
+        if let Some(why) = &held.broken {
+            return Err(later(anyhow!("this machine is given up here: {why}")));
+        }
+        let about = self.known.now();
+        let opens = rules::may_open(&about.promise(), open.term, &open.on);
+        let over = about.forgotten.is_some_and(|at| at.save == u64::MAX);
+        if opens == Opens::Refused || over {
+            return Err(NotOpened::Refused(Refused {
+                why: if over {
+                    "this machine is protected no more".into()
+                } else {
+                    format!("term {} was promised to {}", about.term, about.to)
+                },
+                term: about.term,
+                to: about.to,
+            }));
+        }
+        let said = Shape {
+            memory: open.memory.clone(),
+            disks: open.disks.clone(),
+        };
+        let same = about.shape == said;
+        if opens == Opens::PromiseFirst
+            || about.ended
+            || about.keepers != open.keepers
+            || about.said != said
+        {
+            self.change(&mut held, |about| {
+                about.term = open.term;
+                about.to.clone_from(&open.on);
+                about.keepers.clone_from(&open.keepers);
+                about.ended = false;
+                about.said = said;
+            })
+            .map_err(later)?;
+        }
+        if let Some(before) = held.connection.take() {
+            let _ = before.stream.shutdown(Shutdown::Both);
+        }
+        held.connections += 1;
+        let number = held.connections;
+        held.connection = Some(Connection {
+            number,
+            stream,
+            spoke: false,
+        });
+        held.claimed = None;
+        held.since = Since::Hearing;
+        self.works(false);
+        let newest = held.newest.filter(|_| same);
+        Ok((number, Opened { newest }))
+    }
+
+    /// The connection of this number is over.
+    pub fn closed(&self, number: u64) {
+        let mut held = lock(&self.held);
+        if let Some(connection) = held.connection.take_if(|it| it.number == number) {
+            self.works(false);
+            held.since = if connection.spoke {
+                Since::Closed(now())
+            } else {
+                Since::Promised(now())
+            };
+        }
+    }
+
+    /// The monitor of the promised term spoke.
+    fn spoke(&self, number: u64) {
+        let mut held = lock(&self.held);
+        if let Some(connection) = &mut held.connection
+            && connection.number == number
+        {
+            connection.spoke = true;
+        }
+    }
+
+    /// The machine ended: nobody takes it over. On the disk once this returns.
+    pub fn ended(&self, number: u64) -> Result<()> {
+        let mut held = lock(&self.held);
+        self.may_write(&held, From::Monitor(number))?;
+        self.change(&mut held, |about| about.ended = true)
+    }
+
+    /// Rule 3. Promises `term` to the server `to` and says what the newest save here is. The promise is on the disk before
+    /// this returns, and the monitor of a lower term is not heard from then on: what it may still have had answered is part
+    /// of what this says.
+    pub fn promise(&self, term: u64, to: &str, wanted: For<'_>) -> Result<Given, NotPromised> {
+        let no = |why: String| Err(NotPromised::No(why));
+        let mut held = lock(&self.held);
+        let lost = held
+            .damaged
+            .as_ref()
+            .filter(|_| !matches!(wanted, For::Itself));
+        if let Some(why) = held.broken.as_ref().or(lost) {
+            return no(format!("what this keeper had is lost: {why}"));
+        }
+        let about = self.known.now();
+        if let For::Silence(times) = wanted {
+            let since = |at: u64| Duration::from_millis(now().saturating_sub(at));
+            if about.ended {
+                return no("the machine was stopped".into());
+            }
+            if held.connection.is_some()
+                && (self.working.load(Ordering::Acquire)
+                    || since(self.heard.load(Ordering::Acquire)) < times.silence / 2)
+            {
+                return no("its monitor is heard here".into());
+            }
+            if let Since::Promised(at) = held.since
+                && since(at) < times.taken
+            {
+                return no(format!("it was just promised to {}", about.to));
+            }
+        }
+        if !rules::may_promise(&about.promise(), term) {
+            return Err(NotPromised::Promised(Refused {
+                why: format!("term {} was promised to {}", about.term, about.to),
+                term: about.term,
+                to: about.to,
+            }));
+        }
+        self.change(&mut held, |about| {
+            about.term = term;
+            to.clone_into(&mut about.to);
+            about.ended = false;
+        })
+        .map_err(|error| NotPromised::No(format!("{error:#}")))?;
+        if let Some(mut before) = held.connection.take() {
+            let refused = Refused {
+                why: format!("term {term} was promised to {to}"),
+                term,
+                to: to.to_owned(),
+            };
+            let _ = before.stream.write_all(&says(Kind::Refused, 0, &refused));
+            let _ = before.stream.shutdown(Shutdown::Both);
+        }
+        held.claimed = None;
+        held.since = Since::Promised(now());
+        // Somebody goes on from what is here, soon.
+        self.pace.hurry(Duration::from_secs(1));
+        Ok(Given {
+            newest: held.newest,
+            forgotten: about.forgotten,
+        })
+    }
+
+    fn may_write(&self, held: &Held, from: From) -> Result<()> {
+        if let Some(why) = &held.broken {
+            bail!("this machine is given up here: {why}");
+        }
+        if let From::Monitor(number) = from {
+            let current = held
+                .connection
+                .as_ref()
+                .is_some_and(|it| it.number == number);
+            ensure!(current, "another connection took its place");
+        }
+        Ok(())
+    }
+
+    /// Writes a save down. Once this returns, it and all before it are on the disk (rule 1).
+    fn save(&self, from: From, term: u64, mut frame: Frame) -> Result<()> {
+        loop {
+            let mut held = lock(&self.held);
+            self.may_write(&held, from)?;
+            ensure!(
+                rules::follows(
+                    &self.known.now().promise(),
+                    term,
+                    held.newest,
+                    frame.after,
+                    frame.at
+                ),
+                "save {:?} after {:?} does not follow {:?}",
+                frame.at,
+                frame.after,
+                held.newest
+            );
+            let journal = held.journal.as_mut().context("there is no journal")?;
+            if let Some(part) = journal.needs(&frame) {
+                // Not with the machine held: a promise need not wait for this.
+                drop(held);
+                ensure!(
+                    self.free.wait(part),
+                    "the files of this machine are given up"
+                );
+                continue;
+            }
+            let start = Instant::now();
+            let written = journal.write(&mut frame);
+            let (filled, lags) = journal.filled();
+            self.pace.filled.store(filled, Ordering::Release);
+            let written = match written {
+                Ok(written) => written,
+                Err(error) => {
+                    self.fail_held(
+                        &mut held,
+                        &format!("its journal cannot be written: {error}"),
+                    );
+                    bail!("the disk of this keeper failed: {error}");
+                }
+            };
+            let took = start.elapsed().as_micros() as u32;
+            if held.flushes.len() == 1000 {
+                held.flushes.pop_front();
+            }
+            held.flushes.push_back(took);
+            let frame = Arc::new(frame);
+            held.newest = Some(frame.at);
+            held.recent_size += frame.bytes().len();
+            held.recent.push_back(frame.clone());
+            while held.recent_size > RECENT && held.recent.len() > 1 {
+                if let Some(old) = held.recent.pop_front() {
+                    held.recent_size -= old.bytes().len();
+                }
+            }
+            for order in written.orders(&frame) {
+                self.order(order)?;
+            }
+            drop(held);
+            if lags && filled > 700 {
+                // The disk does not keep up. The monitor hears later of this save and takes fewer of them, each with more
+                // changes to the same pages: better than none at all for as long as the other half takes.
+                std::thread::sleep(Duration::from_millis((filled - 700).pow(2) / 450));
+            }
+            return Ok(());
+        }
+    }
+
+    /// The journal is made while the first full copy comes in, not when the first save waits for it.
+    fn make_journal(&self) -> Result<()> {
+        let _one = lock(&self.making);
+        if lock(&self.held).journal.is_none() {
+            let token = self.known.now().token;
+            let journal = Journal::new(self.place.clone(), &token, self.half, self.free.clone())
+                .context("the journal cannot be made")?;
+            lock(&self.held).journal = Some(journal);
+        }
+        Ok(())
+    }
+
+    /// A full copy is all there: it takes the place of what was here before.
+    fn replace(&self, from: From, term: u64, files: Files) -> Result<()> {
+        files.sync()?;
+        let at = files.at;
+        let mut held = lock(&self.held);
+        self.may_write(&held, from)?;
+        let about = self.known.now();
+        // Where what was here is lost, a claim goes on from what both other keepers have. If a save is not among that, only
+        // this keeper had it, so it was never confirmed.
+        let newest = match (from, &held.damaged) {
+            (From::Claim, Some(_)) => None,
+            _ => held.newest.max(about.laid).max(about.forgotten),
+        };
+        ensure!(
+            rules::may_replace(&about.promise(), term, newest, at),
+            "a copy of save {at:?} would lead back from {newest:?}"
+        );
+        let (done, wait) = channel();
+        self.pace.hurry(Duration::from_secs(5));
+        self.order(Order::Whole(Box::new(files), done))?;
+        wait.recv()
+            .context("the files of this machine are given up")?;
+        self.pace.calm();
+        held.newest = Some(at);
+        held.damaged = None;
+        held.recent.clear();
+        held.recent_size = 0;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn newest(&self) -> Option<At> {
+        lock(&self.held).newest
+    }
+
+    /// The saves after `after`, if they are still at hand.
+    #[must_use]
+    pub fn since(&self, after: Option<At>) -> Option<Vec<Arc<Frame>>> {
+        let held = lock(&self.held);
+        if after == held.newest {
+            return Some(Vec::new());
+        }
+        let first = held
+            .recent
+            .iter()
+            .position(|frame| Some(frame.after) == after)?;
+        Some(held.recent.iter().skip(first).cloned().collect())
+    }
+
+    pub fn copy_to(&self, to: &TcpStream) -> Result<()> {
+        let (done, wait) = channel();
+        self.pace.hurry(Duration::from_secs(5));
+        self.order(Order::Copy(to.try_clone()?, done))?;
+        let sent = wait.recv().context("the files are given up")?;
+        self.pace.calm();
+        Ok(sent?)
+    }
+
+    /// Makes the directory of a claim, as of the newest save.
+    pub fn hand_out(&self, term: u64) -> Result<PathBuf> {
+        let (done, wait) = channel();
+        self.pace.hurry(Duration::from_secs(5));
+        self.order(Order::HandOut(term.to_string(), done))?;
+        let made = wait.recv().context("the files are given up")?;
+        self.pace.calm();
+        made.context("the directory of the claim cannot be made")
+    }
+
+    /// Whether what it had is lost: its promise says nothing of what was confirmed.
+    #[must_use]
+    pub fn is_damaged(&self) -> bool {
+        lock(&self.held).damaged.is_some()
+    }
+
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        lock(&self.held).connection.is_some()
+    }
+
+    #[must_use]
+    pub fn claimed(&self) -> Option<Claimed> {
+        lock(&self.held).claimed.clone()
+    }
+
+    /// Notes what a claim got, unless somebody else was promised a higher term meanwhile.
+    pub fn claims(&self, me: &str, claimed: &Claimed) -> Result<()> {
+        let mut held = lock(&self.held);
+        self.may_write(&held, From::Claim)?;
+        let about = self.known.now();
+        ensure!(
+            (about.term, about.to.as_str()) == (claimed.term, me),
+            "term {} was promised to {} meanwhile",
+            about.term,
+            about.to
+        );
+        held.since = Since::Promised(now());
+        held.claimed = Some(claimed.clone());
+        Ok(())
+    }
+
+    /// The server this machine runs on, if it is silent for so long that this keeper, on the server `me`, takes it for dead.
+    #[must_use]
+    pub fn silent(&self, me: &str, times: &Times) -> Option<String> {
+        // Whoever holds it is at work on what the monitor said.
+        let held = self.held.try_lock().ok()?;
+        let about = self.known.now();
+        if held.broken.is_some()
+            || about.forgotten.is_some()
+            || about.ended
+            || about.to == me
+            || self.working.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let line = about
+            .keepers
+            .iter()
+            .filter(|keeper| keeper.name != about.to);
+        let line = line
+            .map(|keeper| &keeper.name)
+            .position(|name| name == me)?;
+        let (since, wait) = match held.since {
+            Since::Started(at) => (at, times.started),
+            Since::Promised(at) => (at, times.taken),
+            Since::Closed(at) => (at, times.closed),
+            Since::Hearing => {
+                // A monitor that opened and has not spoken is still getting ready.
+                let spoke = held.connection.as_ref().is_some_and(|it| it.spoke);
+                let wait = if spoke { times.silence } else { times.taken };
+                (self.heard.load(Ordering::Acquire), wait)
+            }
+        };
+        let until = since + (wait + times.line * line as u32).as_millis() as u64;
+        (now() >= until.max(self.not_before.load(Ordering::Acquire))).then_some(about.to)
+    }
+
+    #[must_use]
+    pub fn is_given_up(&self) -> bool {
+        lock(&self.held).broken.is_some()
+    }
+
+    /// Everything up to `at` is in the volumes: nothing goes on with this machine from here on, and what is kept of it may be
+    /// removed once this returns. That it is over is on the disk then. This `Machine` is of no more use.
+    pub fn forget(&self, at: At, left: Vec<String>) -> Result<(), NotPromised> {
+        let failed = |error: std::io::Error| NotPromised::No(format!("the disk failed: {error}"));
+        {
+            let mut held = lock(&self.held);
+            if let Some(why) = &held.broken {
+                return Err(NotPromised::No(why.clone()));
+            }
+            let about = self.known.now();
+            if !rules::may_forget(&about.promise(), held.newest, at) {
+                if at.term < about.term {
+                    return Err(NotPromised::Promised(Refused {
+                        why: format!("term {} was promised to {}", about.term, about.to),
+                        term: about.term,
+                        to: about.to,
+                    }));
+                }
+                return Err(NotPromised::No(format!("save {:?} is newer", held.newest)));
+            }
+            // From here on nothing is promised, taken in or answered.
+            self.fail_held(&mut held, "it is protected no more");
+        }
+        // The threads may still be writing down how far the files are. That has to be over first.
+        self.pace.hurry(Duration::from_hours(1));
+        lock(&self.orders).take();
+        let back = lock(&self.back).take();
+        if let Some(back) = back {
+            let _ = back.join();
+        }
+        self.known
+            .change(|about| {
+                about.forgotten = about.forgotten.max(Some(at));
+                about.laid = None;
+                about.left = left;
+            })
+            .map_err(failed)?;
+        self.place.close();
+        Ok(())
+    }
+
+    /// The keeper at `keeper` noted what it was asked to: it need not be told again.
+    pub fn told(&self, ask: Ask, keeper: &str) {
+        let Ask::Forget { token, at, .. } = ask else {
+            return;
+        };
+        let mut held = lock(&self.held);
+        if held.broken.is_some() {
+            return;
+        }
+        // Not if this is no longer what the keepers are told.
+        let _ = self.change(&mut held, |about| {
+            if about.token == token && about.forgotten == Some(at) {
+                about.left.retain(|left| left != keeper);
+            }
+            for past in about.past.iter_mut().filter(|past| past.token == token) {
+                past.left.retain(|left| left != keeper);
+            }
+        });
+    }
+
+    /// A machine that was forgotten begins to be kept again, under another token.
+    pub fn begin_again(&self, token: &str, keepers: &[crate::wire::Keeper]) -> Result<()> {
+        let mut held = lock(&self.held);
+        self.may_write(&held, From::Claim)?;
+        ensure!(
+            self.known.now().forgotten.is_some(),
+            "it is still kept under another token"
+        );
+        self.change(&mut held, |about| {
+            let before = std::mem::replace(&mut about.token, token.to_owned());
+            about.past.push(Past {
+                token: before,
+                left: std::mem::take(&mut about.left),
+            });
+            about.keepers = keepers.to_vec();
+            (about.term, about.to) = (0, String::new());
+            about.ended = false;
+            about.forgotten = None;
+        })?;
+        if let Some(before) = held.connection.take() {
+            let _ = before.stream.shutdown(Shutdown::Both);
+        }
+        // A journal that was made for the old token is not read with the new one.
+        held.journal = None;
+        held.since = Since::Promised(now());
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn state(&self) -> Kept {
+        let held = lock(&self.held);
+        let about = self.known.now();
+        let mut flushes: Vec<u32> = held.flushes.iter().copied().collect();
+        flushes.sort_unstable();
+        let took = |percent: usize| {
+            flushes
+                .get(flushes.len() * percent / 100)
+                .copied()
+                .unwrap_or(0)
+        };
+        Kept {
+            machine: self.name.clone(),
+            on: about.to.clone(),
+            promised: about.term,
+            promised_to: about.to,
+            newest: held.newest,
+            whole: held.newest.is_some(),
+            connected: held.connection.is_some(),
+            silent_ms: now().saturating_sub(self.heard.load(Ordering::Acquire)),
+            journal_bytes: held.journal.as_ref().map_or(0, Journal::used),
+            flush_p50_us: u64::from(took(50)),
+            flush_p99_us: u64::from(took(99)),
+        }
+    }
+}
+
+/// Reads a frame, its head and body in one piece. `heard` is called for every part that arrives: a large save on a slow link
+/// is not silence.
+pub fn read(from: &mut impl Read, most: u64, mut heard: impl FnMut()) -> Result<(Head, Blocks)> {
+    let mut head = [0; HEAD];
+    from.read_exact(&mut head)?;
+    heard();
+    let said = Head::read(&head)?;
+    ensure!(
+        said.length <= most,
+        "a frame of {} bytes, before anything is known of who sends it",
+        said.length
+    );
+    let length = HEAD + said.length as usize;
+    let mut blocks = Frame::room(length);
+    blocks[..HEAD].copy_from_slice(&head);
+    let mut at = HEAD;
+    while at < length {
+        match from.read(&mut blocks[at..length]) {
+            Ok(0) => bail!("the connection ended in the middle of a frame"),
+            Ok(read) => at += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+        heard();
+    }
+    Ok((said, blocks))
+}
+
+struct Copying {
+    files: Files,
+    last: Option<At>,
+    written: u64,
+}
+
+/// Takes in what a monitor sends, or another keeper on a fetch: saves, and full copies with saves in between.
+pub struct Intake<'a> {
+    machine: &'a Machine,
+    from: From,
+    term: u64,
+    shape: Shape,
+    copying: Option<Copying>,
+}
+
+impl<'a> Intake<'a> {
+    #[must_use]
+    pub fn new(machine: &'a Machine, from: From, term: u64, shape: Shape) -> Self {
+        Self {
+            machine,
+            from,
+            term,
+            shape,
+            copying: None,
+        }
+    }
+
+    /// Takes one frame. What is to be answered, if anything: `Have` with the number of the save up to which all is on the disk
+    /// now, or `End` as it came.
+    pub fn take(&mut self, head: &Head, blocks: Blocks) -> Result<Option<Kind>> {
+        let have = match head.kind {
+            Kind::Save => {
+                let frame = Frame::new(blocks)?;
+                let save = frame.save()?;
+                self.shape.takes(&save)?;
+                if frame.at.term == self.term {
+                    self.speaks();
+                }
+                let Some(copying) = &mut self.copying else {
+                    self.machine.save(self.from, self.term, frame)?;
+                    return Ok(Some(Kind::Have));
+                };
+                ensure!(
+                    frame.at.term <= self.term
+                        && copying.last.is_none_or(|last| last == frame.after),
+                    "save {:?} after {:?} does not follow {:?} in a full copy",
+                    frame.at,
+                    frame.after,
+                    copying.last
+                );
+                copying.files.lay(frame.at, &save)?;
+                copying.last = Some(frame.at);
+                copying.wrote(head.length)?;
+                None
+            }
+            Kind::Pages | Kind::Blocks => {
+                let body = &blocks[HEAD..HEAD + head.length as usize];
+                head.holds(body)?;
+                let piece = Piece::read(head.kind, body)?;
+                let copying = self.copying()?;
+                copying.files.piece(head.kind, &piece)?;
+                copying.wrote(head.length)?;
+                None
+            }
+            Kind::Whole => {
+                let copying = self
+                    .copying
+                    .take_if(|it| it.last.is_some_and(|last| last.save == head.number));
+                let copying = copying.context("a copy is said to be whole that is not")?;
+                self.machine.replace(self.from, self.term, copying.files)?;
+                self.speaks();
+                crate::say!(
+                    "{}: a full copy is whole, as of save {}",
+                    self.machine.name,
+                    head.number
+                );
+                Some(Kind::Have)
+            }
+            Kind::Beat => {
+                self.speaks();
+                None
+            }
+            Kind::End => {
+                let From::Monitor(number) = self.from else {
+                    bail!("an end belongs to no fetch");
+                };
+                self.machine.ended(number)?;
+                crate::say!("{}: it ended with save {}", self.machine.name, head.number);
+                Some(Kind::End)
+            }
+            kind => bail!("a {kind:?} is nothing a monitor says"),
+        };
+        Ok(have)
+    }
+
+    fn speaks(&self) {
+        if let From::Monitor(number) = self.from {
+            self.machine.spoke(number);
+        }
+    }
+
+    fn copying(&mut self) -> Result<&mut Copying> {
+        if self.copying.is_none() {
+            let machine = self.machine;
+            crate::say!("{}: a full copy begins", machine.name);
+            machine.make_journal()?;
+            let turn = machine.known.now().turn + 1 + machine.copies.fetch_add(1, Ordering::AcqRel);
+            let files = Files::create(&*machine.place, turn, self.shape.clone())
+                .context("there is no room for a full copy")?;
+            self.copying = Some(Copying {
+                files,
+                last: None,
+                written: 0,
+            });
+        }
+        self.copying.as_mut().context("no copy")
+    }
+}
+
+impl Drop for Intake<'_> {
+    fn drop(&mut self) {
+        if let Some(copying) = &self.copying {
+            crate::say!("{}: a full copy was left unfinished", self.machine.name);
+            let _ = copying.files.remove(&*self.machine.place);
+        }
+    }
+}
+
+impl Copying {
+    fn wrote(&mut self, bytes: u64) -> Result<()> {
+        self.written += bytes;
+        if self.written >= COPIED {
+            self.written = 0;
+            self.files.sync()?;
+        }
+        Ok(())
+    }
+}
+
+/// Sends the saves after `after` to `to`, or all of it as a full copy.
+pub fn send_since(machine: &Machine, after: Option<At>, to: &mut TcpStream) -> Result<()> {
+    if let Some(frames) = machine.since(after) {
+        for frame in frames {
+            to.write_all(frame.bytes())?;
+        }
+        return Ok(());
+    }
+    machine.copy_to(to)
+}
