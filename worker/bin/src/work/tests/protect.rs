@@ -1507,3 +1507,21 @@ async fn the_connections_of_a_machine_are_told_only_from_where_it_runs() {
         .await;
     three.end().await;
 }
+
+/// A worker that ends after the cluster took the machine as protected, and before it wrote that down, still knows that the
+/// machine's volumes stand still: what was kept is written to them in the order every stop has.
+#[tokio::test]
+async fn a_machine_the_cluster_was_told_of_is_stopped_as_one_though_that_was_not_written_down() {
+    let mut three = Three::protected().await;
+    three.sides[0].stop().await;
+    let held = three.sides[0].directory.join("held.json");
+    let was = std::fs::read_to_string(&held).unwrap();
+    std::fs::write(&held, was.replace("\"kept\": true", "\"kept\": false")).unwrap();
+    // Its storage server goes on, and tells the new worker what it let go.
+    let released = String::from("m.root");
+    three.sides[0].here.lock().unwrap().released_on_connect = vec![released];
+    stop(&three);
+    three.sides[0].start().await;
+    stopped(&three).await;
+    three.end().await;
+}

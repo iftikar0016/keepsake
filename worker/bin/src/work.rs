@@ -10185,7 +10185,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
-                    self.unkeep_unfinished(id).await?;
+                    self.unkeep_unfinished(id, wanted).await?;
                     // A stop that is not forced lets the guest shut down. A
                     // paused machine, one a caller paused or one held still
                     // for its own hibernation, a move or a capture that the

@@ -955,6 +955,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let volumes = self.stand_still(id, wanted, kept).await?;
         let token = self.shared.kept_as(id);
         if (kept.term, &kept.volumes, &kept.token) == (term, &volumes, &token) {
+            // Told before, by a worker that ended before it wrote that down, or never heard that the cluster took it.
+            self.shared.keep_kept(id, Some(true));
             return Ok(());
         }
         self.parts
@@ -1134,8 +1136,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     /// Before a machine is stopped that no keeper has whole yet: only its vmm has what it wrote since it began to be saved,
     /// and writes it to its disks.
-    pub(super) async fn unkeep_unfinished(&mut self, id: &MachineId) -> anyhow::Result<()> {
-        if self.shared.kept_here(id) != Some(false) || self.kept_now().await?.is_none() {
+    pub(super) async fn unkeep_unfinished(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
+        // What the cluster has as protected is whole, whatever is written down here: its volumes stand still (rule 6).
+        if wanted.protected.as_ref().is_some_and(|kept| kept.term > 0)
+            || self.shared.kept_here(id) != Some(false)
+            || self.kept_now().await?.is_none()
+        {
             return Ok(());
         }
         let running = self.running.as_mut().context("it has no vmm here")?;
