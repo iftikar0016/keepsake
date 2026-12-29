@@ -974,17 +974,18 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
         .activate(machine.activation(Activated::ByDriver, &[], &[]))
         .unwrap();
     let users = machine.run();
-    let goes_on = |for_ms: u64| {
+    let goes_on = |after: &str, for_ms: u64| {
         let before = machine.done.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(for_ms));
+        let done = machine.done.load(Ordering::SeqCst) - before;
         assert!(
-            machine.done.load(Ordering::SeqCst) > before + for_ms,
-            "the machine goes on"
+            done > for_ms,
+            "after {after} the machine goes on: {done} requests in {for_ms} ms"
         );
         assert!(!users.iter().any(JoinHandle::is_finished));
     };
     for round in 0..2 {
-        goes_on(50);
+        goes_on("its start", 50);
         let mut disk = {
             let _still = machine.still.write().unwrap();
             let positions = plain.quiesce().unwrap();
@@ -996,7 +997,7 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
             disk
         };
         let written = server.stand_in.written.load(Ordering::SeqCst);
-        goes_on(50);
+        goes_on("it is kept", 20);
         let kept = disk.kept().unwrap();
         let mut number = 0;
         let mut copied = vec![None; (DISK / SECTOR) as usize];
@@ -1029,7 +1030,7 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
             });
         };
         for _ in 0..5 {
-            goes_on(10);
+            goes_on("a save", 10);
             saved(&mut copied);
         }
         // The storage server goes away in the middle of it.
@@ -1039,8 +1040,12 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
         std::thread::sleep(Duration::from_millis(150));
         saved(&mut copied);
         server.stand_in.refusing.store(false, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(400));
-        goes_on(100);
+        // Saved all the while: what is written and in no save yet has only so much room, and a quick machine fills it.
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(10));
+            saved(&mut copied);
+        }
+        goes_on("the storage server came back", 20);
         saved(&mut copied);
         assert_eq!(
             server.stand_in.written.load(Ordering::SeqCst),
@@ -1068,7 +1073,7 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
                 ahead.join().unwrap().unwrap();
             });
             assert!(server.stand_in.written.load(Ordering::SeqCst) > written);
-            goes_on(30);
+            goes_on("it is settled ahead", 30);
             saved(&mut copied);
         }
         plain = {
@@ -1090,7 +1095,7 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
             plain
         };
     }
-    goes_on(50);
+    goes_on("it is kept no more", 50);
     machine.end(users);
     plain.quiesce().unwrap();
     assert_eq!(
