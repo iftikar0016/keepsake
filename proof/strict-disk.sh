@@ -1,33 +1,45 @@
 #!/usr/bin/env bash
-# Puts everything virtax keeps on this server (/var/lib/virtax) on a disk that forgets, when the power goes, whatever it was
-# not told to flush. A real disk's cache may do that; the disks of a cloud's servers never do, so a flush that is missing
-# somewhere would stay hidden there.
+# Puts what virtax keeps on this server on a disk that forgets, when the power goes, whatever it was not told to flush. A real
+# disk's cache may do that; the disks of a cloud's servers never do, so a flush that is missing somewhere stays hidden there.
 #
-#   strict-disk.sh strict     nothing that was not flushed is there after a crash
-#   strict-disk.sh lying      the disk says that it flushed, and did not: whoever is judged on it has to fail
-#   strict-disk.sh off        back on the server's own disk
+#   strict-disk.sh strict     all of /var/lib/virtax: nothing that was not flushed is there after a crash
+#   strict-disk.sh lying      the keeper's part on a disk that says it flushed and did not: the judges have to notice
+#   strict-disk.sh off        everything back on the server's own disk
 #
-# Run on each server, with virtax stopped by this. It is nbdkit with its cache filter: writes stay in a file without a name
-# until a flush brings them into the image, and are gone with the server.
+# Run on each server; virtax is stopped for it and started again. A disk is nbdkit with its cache filter: writes stay in a file
+# without a name until a flush brings them into the image, and are gone with the server.
 set -Eeuo pipefail; trap 'echo "strict-disk.sh stopped at line $LINENO" >&2' ERR
-at=/var/lib/virtax own=/var/lib/virtax.own image=/strict/disk.img how=$1
-command -v nbdkit > /dev/null && command -v nbd-client > /dev/null || { sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nbdkit nbd-client; } > /dev/null 2>&1
-units=(virtax-worker virtax-storage virtax-control virtax-keeper)
+how=$1 disks=/etc/strict-disks units=(virtax-worker virtax-storage virtax-control virtax-keeper)
+for need in nbdkit nbd-client rsync; do command -v $need > /dev/null || { sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nbdkit nbd-client rsync; } > /dev/null 2>&1; done
 sudo systemctl stop "${units[@]}"; sudo pkill -x virtax-vmm || true; sleep 1
-if mountpoint -q $at; then # What is on the strict disk comes back first.
-  sudo rsync -aS --delete $at/ $own/; sudo umount $at; sudo systemctl disable -q --now strict-disk; sudo rmdir $at; sudo mv $own $at; sudo rm -f $image; fi
-if [ "$how" != off ]; then
-  cache=writeback; [ "$how" = lying ] && cache=unsafe
-  sudo tee /usr/local/sbin/strict-disk > /dev/null <<S
+sudo tee /usr/local/sbin/strict-disk > /dev/null <<'S'
 #!/bin/sh
-modprobe nbd; rm -f /run/strict.sock; nbdkit -U /run/strict.sock --filter=cache file $image cache=$cache || exit 1
-nbd-client -unix /run/strict.sock /dev/nbd0 -b 4096 > /dev/null || exit 1
-blkid /dev/nbd0 > /dev/null || mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 /dev/nbd0
-exec mount -o noatime /dev/nbd0 $at
+# strict-disk up|down [N]: the disks of /etc/strict-disks, or only disk N. A line is a number, where it is mounted, and its cache.
+modprobe nbd
+up() { mountpoint -q $2 && return; rm -f /run/strict.$1; nbdkit -U /run/strict.$1 -P /run/strict.$1.pid --filter=cache file /strict/$1.img cache=$3 || exit 1
+  # Something may look at a new device for a moment, and it is in use then.
+  tries=0; until nbd-client -unix /run/strict.$1 /dev/nbd$1 -b 4096 > /dev/null 2>&1; do tries=$((tries + 1)); [ $tries -lt 20 ] || exit 1; sleep 0.2; done
+  blkid -p /dev/nbd$1 > /dev/null || mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 /dev/nbd$1 || exit 1
+  mount -o noatime /dev/nbd$1 $2 || exit 1; }
+down() { umount $2 && nbd-client -d /dev/nbd$1 > /dev/null; pkill -F /run/strict.$1.pid; while pgrep -F /run/strict.$1.pid > /dev/null 2>&1; do sleep 0.1; done; rm -f /run/strict.$1.pid; }
+while read -r n at cache; do [ -n "$2" ] && [ "$2" != "$n" ] || $1 "$n" "$at" "$cache"; done < /etc/strict-disks
 S
-  sudo chmod 755 /usr/local/sbin/strict-disk
-  printf '[Unit]\nDescription=A disk that forgets what was not flushed\nBefore=virtax-worker.service virtax-storage.service virtax-control.service virtax-keeper.service\n[Service]\nType=forking\nRemainAfterExit=yes\nGuessMainPID=no\nExecStart=/usr/local/sbin/strict-disk\n[Install]\nWantedBy=multi-user.target\nRequiredBy=virtax-worker.service virtax-storage.service virtax-control.service virtax-keeper.service\n' | sudo tee /etc/systemd/system/strict-disk.service > /dev/null
-  sudo mkdir -p /strict; sudo truncate -s 40G $image; sudo mv $at $own; sudo mkdir $at; sudo systemctl daemon-reload; sudo systemctl enable -q strict-disk; sudo systemctl start strict-disk
-  sudo rsync -aS $own/ $at/; sync
-fi
-sudo systemctl start "${units[@]}"; findmnt -no SOURCE,FSTYPE $at || echo "$at is on the server's own disk"; systemctl is-active "${units[@]}" | tr '\n' ' '; echo
+sudo chmod 755 /usr/local/sbin/strict-disk
+printf '[Unit]\nDescription=Disks that forget what was not flushed\nBefore=%s\nConditionPathExists=/etc/strict-disks\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/sbin/strict-disk up\n[Install]\nWantedBy=multi-user.target\nRequiredBy=%s\n' "${units[*]/%/.service}" "${units[*]/%/.service}" | sudo tee /etc/systemd/system/strict-disk.service > /dev/null
+back() { # back N AT: what is on the disk goes where the disk was
+  sudo rsync -aS "$2/" "$2.back/"; sudo strict-disk down "$1"; sudo rmdir "$2"; sudo mv "$2.back" "$2"; sudo rm "/strict/$1.img"; sudo sed -i "/^$1 /d" $disks; }
+put() { # put N AT CACHE: what is there goes on a disk of its own, flushed, and only then the disk begins to lie, if it is to
+  sudo mkdir -p /strict; sudo truncate -s 30G "/strict/$1.img"; sudo mv "$2" "$2.own"; sudo mkdir "$2"
+  echo "$1 $2 writeback" | sudo tee -a $disks > /dev/null; sudo strict-disk up "$1"; sudo rsync -aS "$2.own/" "$2/"; sudo sync -f "$2"; sudo rm -r "$2.own"
+  [ "$3" = writeback ] || { sudo strict-disk down "$1"; sudo sed -i "s|^$1 .*|$1 $2 $3|" $disks; sudo strict-disk up "$1"; }; }
+at() { grep -q "^$1 " $disks 2> /dev/null; }
+! at 1 || back 1 /var/lib/virtax/keeper
+case $how in
+  strict) at 0 || put 0 /var/lib/virtax writeback ;;
+  lying) put 1 /var/lib/virtax/keeper unsafe ;;
+  off) ! at 0 || back 0 /var/lib/virtax ;;
+esac
+sudo systemctl daemon-reload
+if [ -s $disks ]; then sudo systemctl enable -q strict-disk; else sudo systemctl disable -q strict-disk; sudo rm -f $disks; fi
+sync; sudo systemctl start "${units[@]}"
+findmnt -rno TARGET,SOURCE,FSTYPE | grep /dev/nbd || echo "/var/lib/virtax is on the server's own disk"; cat $disks 2> /dev/null || true; systemctl is-active "${units[@]}" | tr '\n' ' '; echo
