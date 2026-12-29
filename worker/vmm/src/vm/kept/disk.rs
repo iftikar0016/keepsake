@@ -1,5 +1,8 @@
-//! A protected machine's disk. Virtax's volume stays as it was when the machine began to be kept, and is only read. What the
-//! machine writes since then goes to a file of this vmm's own and into the next save.
+//! A protected machine's disk. Virtax's volume stays as it was when the machine was protected, and is only read. What the
+//! machine writes goes to a file of this vmm's own and into the next save.
+//!
+//! While the machine only begins to be protected, what it writes goes to the volume too, and is answered once the volume has
+//! answered it; so is a flush. The first save that is not open ends that (`Through`).
 //!
 //! To the machine it is the disk it had: the same features, size and queues. A flush is answered at once, for nothing the
 //! machine says after it leaves before two keepers have what was written before it on their disks.
@@ -15,7 +18,7 @@ mod store;
 mod volume;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -67,11 +70,55 @@ struct Worker {
 struct Shared {
     store: Store,
     volume: Volume,
+    through: Through,
     id: [u8; ID_BYTES],
     lanes: Vec<Mutex<Option<Lane>>>,
     /// Set while the device is being shut or is shut; whoever shut it holds the door.
     shutting: AtomicBool,
     door: Mutex<()>,
+}
+
+/// What goes to the volume as well.
+struct Through {
+    /// Whether what the machine asks from now on does. Changed only while the device is shut.
+    on: AtomicBool,
+    /// The requests taken while it was, and not answered yet.
+    asked: AtomicUsize,
+    /// What the volume was asked by a thread that gave up waiting, and did not answer yet.
+    late: AtomicUsize,
+    /// The runs of sectors of those requests. One that touches another's waits for it: the volume serves them in any order, and
+    /// would keep another one of the two than the scratch.
+    runs: Mutex<Vec<(u64, u64)>>,
+}
+
+impl Through {
+    fn runs(&self) -> MutexGuard<'_, Vec<(u64, u64)>> {
+        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes all of these runs, unless one of them touches one that is taken.
+    fn takes(&self, wanted: &[(u64, u64)]) -> bool {
+        let mut runs = self.runs();
+        let free = !runs
+            .iter()
+            .any(|(from, to)| wanted.iter().any(|(first, end)| first < to && from < end));
+        if free {
+            runs.extend_from_slice(wanted);
+        }
+        free
+    }
+
+    /// A request is answered, or nobody's any more.
+    fn done(&self, taken: &[(u64, u64)]) {
+        let mut runs = self.runs();
+        for run in taken {
+            if let Some(at) = runs.iter().position(|it| it == run) {
+                runs.swap_remove(at);
+            }
+        }
+        drop(runs);
+        self.asked.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -107,10 +154,18 @@ impl Disk {
         let volume = Volume::join(lease, block, queues.max(1).saturating_add(1))?;
         let queues = queues.max(1).min(u16::try_from(volume.rings().len())?);
         let store = Store::open(&written, volume.sectors())?;
+        let through = Through {
+            // One that goes on from a save is protected from its first instruction on.
+            on: AtomicBool::new(written.kept.is_none()),
+            asked: AtomicUsize::new(0),
+            late: AtomicUsize::new(0),
+            runs: Mutex::default(),
+        };
         Ok(Self {
             shared: Arc::new(Shared {
                 store,
                 volume,
+                through,
                 id,
                 lanes: (0..queues).map(|_| Mutex::new(None)).collect(),
                 shutting: AtomicBool::new(false),
@@ -293,6 +348,15 @@ impl Kept for Shared {
         self.store.confirmed(save);
     }
 
+    fn still(&self) -> bool {
+        let Through {
+            on, asked, late, ..
+        } = &self.through;
+        !on.load(Ordering::SeqCst)
+            && asked.load(Ordering::SeqCst) == 0
+            && late.load(Ordering::SeqCst) == 0
+    }
+
     fn written_from(&self, from: u64, into: &mut Vec<u8>) -> std::io::Result<Option<u64>> {
         into.clear();
         let Some((_, first, _)) = self.store.next_written(from, COPY_MOST) else {
@@ -342,7 +406,10 @@ impl Shut for Closed<'_> {
             .collect()
     }
 
-    fn seal(&mut self, save: u64) -> Sealed {
+    fn seal(&mut self, save: u64, open: bool) -> Sealed {
+        if !open {
+            self.shared.through.on.store(false, Ordering::SeqCst);
+        }
         Sealed {
             writes: self.shared.store.seal(save),
             packets: Vec::new(),

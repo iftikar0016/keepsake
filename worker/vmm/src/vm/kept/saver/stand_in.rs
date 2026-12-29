@@ -24,6 +24,8 @@ pub struct Has {
     /// Each sector it was told, by disk and number.
     pub disks: BTreeMap<(u16, u64), Vec<u8>>,
     pub newest: At,
+    /// Nobody goes on from that one.
+    pub open: bool,
     pub whole: bool,
     pub promised: u64,
     pub ended: Option<u64>,
@@ -94,6 +96,7 @@ impl StandIn {
                 memory: open("memory")?,
                 disks: BTreeMap::new(),
                 newest: At::default(),
+                open: false,
                 whole: false,
                 promised: 0,
                 ended: None,
@@ -148,6 +151,12 @@ impl StandIn {
     pub fn newest(&self) -> Option<At> {
         let has = self.has();
         has.whole.then_some(has.newest)
+    }
+
+    /// Whether somebody could go on from what it has.
+    pub fn goes_on(&self) -> bool {
+        let has = self.has();
+        has.whole && !has.open
     }
 
     /// Waits until its copy is whole and as new as `save`.
@@ -302,6 +311,7 @@ impl StandIn {
                         journal.sync_data()?;
                     }
                     has.newest = at;
+                    has.open = save.head.open;
                     came = Some(at);
                     if has.whole {
                         if let Err(wrong) = (self.check)(&save, &has) {

@@ -15,9 +15,9 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress};
 use vmm_sys_util::eventfd::EventFd;
 
-use super::request::{self, IN, Request, Runs, Status};
+use super::request::{self, FLUSH, IN, OUT, RANGE, Request, Runs, Status, UNMAP, WRITE_ZEROES};
 use super::store::Place;
-use super::volume::{PART, Ring};
+use super::volume::{Done, PART, Ring};
 use super::{SECTOR, Shared};
 use crate::vm::memory::GuestMemoryMmap;
 use crate::vm::virtio::Interrupt;
@@ -25,6 +25,9 @@ use crate::vm::virtio::ring::{self, Stop};
 
 /// How much of a write goes into the scratch, and into the save, in one piece.
 const PIECE: usize = 1 << 20;
+
+/// How many parts may wait for a place in the volume's ring before no more requests are taken: 64 MiB of writes.
+const WAITING: usize = 1024;
 
 /// How long a queue told to stop waits for the volume to answer what it was asked.
 const PATIENCE: Duration = if cfg!(test) {
@@ -65,17 +68,20 @@ impl Lane {
     }
 }
 
-/// The machine reset the device, or started it anew: this thread's requests are nobody's.
+/// The machine reset the device, or started it anew: this thread's requests are nobody's. Or they are left to the next one.
 #[derive(Debug)]
 pub struct Gone;
 
-/// A read whose sectors, some of them, are asked of the volume.
+/// A request of which some parts are asked of the volume.
 struct Reading {
     head: u16,
     status: GuestAddress,
+    /// Where a read's data goes; nothing for any other.
     data: Runs,
     left: usize,
     well: bool,
+    /// For one that goes to the volume too (`Through`): the runs of sectors it has taken.
+    through: Option<Vec<(u64, u64)>>,
 }
 
 impl Reading {
@@ -88,12 +94,16 @@ impl Reading {
     }
 }
 
-/// A part of a read to ask the volume for.
+/// A part of a request to ask the volume for.
 struct Part {
     reading: usize,
+    kind: u32,
     sector: u64,
+    /// Where it belongs in a read's data.
     from: u64,
     length: usize,
+    /// What it carries, for any other.
+    data: Vec<u8>,
 }
 
 pub struct Serving {
@@ -124,6 +134,7 @@ impl Serving {
                 "a kept block's queue ends with its device's reset"
             );
         }
+        desk.leave();
         ring.forget();
     }
 
@@ -135,7 +146,7 @@ impl Serving {
 struct Desk<'a> {
     serving: &'a Serving,
     ring: &'a mut Ring,
-    /// Reads under way, each in a place of its own.
+    /// The requests under way with the volume, each in a place of its own.
     readings: Vec<Option<Reading>>,
     /// What waits for a place in the volume's ring.
     parts: VecDeque<Part>,
@@ -150,7 +161,7 @@ impl Desk<'_> {
         let mut stopping: Option<Instant> = None;
         loop {
             while let Some(done) = self.ring.done() {
-                self.answered(done.part, done.asker.is_some(), done.well)?;
+                self.answered(done)?;
             }
             self.ask();
             if stopping.is_none() && self.serving.stop.is_set() {
@@ -158,7 +169,7 @@ impl Desk<'_> {
             }
             match stopping {
                 None => {
-                    if self.take()? {
+                    if self.parts.len() < WAITING && self.take()? {
                         continue;
                     }
                 }
@@ -240,20 +251,48 @@ impl Desk<'_> {
 
     fn begin(&mut self, head: u16, chain: &[Descriptor]) -> Result<(), Gone> {
         let shared = &self.serving.shared;
+        let through = &shared.through;
         let asked = self.serving.step(|lane| {
-            let asked = request::read(&lane.memory, chain, shared.store.sectors, &shared.id);
-            match asked {
-                None => lane.answer(head, 0),
-                Some(request::Asked {
-                    request: Request::Answered(status, written),
-                    status: at,
-                }) => lane.finish(head, at, status, u64::from(written)),
-                asked => return asked,
+            let asked = request::read(&lane.memory, chain, shared.store.sectors, &shared.id)
+                .or_else(|| {
+                    lane.answer(head, 0);
+                    None
+                })?;
+            // Within the step: a save has the request under way, or it is one of after that save.
+            let on = through.on.load(Ordering::SeqCst);
+            match asked.request {
+                Request::Answered(status, written) => {
+                    lane.finish(head, asked.status, status, u64::from(written));
+                    None
+                }
+                // What is written is in the next save, and nothing the machine says after this answer leaves before two
+                // keepers have that save on their disks (rule 2): more than a flush promises.
+                Request::Flush if !on => {
+                    lane.finish(head, asked.status, Status::Done, 0);
+                    None
+                }
+                Request::In { .. } => Some((asked, false)),
+                _ => {
+                    through.asked.fetch_add(usize::from(on), Ordering::SeqCst);
+                    Some((asked, on))
+                }
             }
-            None
         })?;
-        let Some(request::Asked { request, status }) = asked else {
+        let Some((request::Asked { request, status }, on)) = asked else {
             return Ok(());
+        };
+        let through = match (&request, on) {
+            (_, false) => None,
+            (Request::Out { sector, data }, true) => {
+                Some(vec![(*sector, sector + data.length() / SECTOR)])
+            }
+            (Request::Zero(ranges), true) => Some(
+                ranges
+                    .iter()
+                    .map(|(sector, count)| (*sector, sector + count))
+                    .collect(),
+            ),
+            (_, true) => Some(Vec::new()),
         };
         match request {
             Request::In { sector, data } => self.read(head, status, sector, data),
@@ -263,7 +302,7 @@ impl Desk<'_> {
                     let size = (length - from).min(PIECE as u64) as usize;
                     (sector + from / SECTOR, size, Some((&data, from)))
                 });
-                self.write(head, status, pieces)
+                self.write(head, status, pieces, through)
             }
             Request::Zero(ranges) => {
                 let most = PIECE as u64 / SECTOR;
@@ -273,7 +312,27 @@ impl Desk<'_> {
                         (sector + from, size as usize, None)
                     })
                 });
-                self.write(head, status, pieces)
+                self.write(head, status, pieces, through)
+            }
+            Request::Flush => {
+                let place = self.place(Reading {
+                    head,
+                    status,
+                    data: Runs::default(),
+                    left: 1,
+                    well: true,
+                    through,
+                });
+                self.parts.push_back(Part {
+                    reading: place,
+                    kind: FLUSH,
+                    sector: 0,
+                    from: 0,
+                    length: 0,
+                    data: Vec::new(),
+                });
+                self.ask();
+                Ok(())
             }
             Request::Answered(..) => Ok(()),
         }
@@ -281,26 +340,34 @@ impl Desk<'_> {
 
     /// Writes pieces, each from where the request's data is in the machine's memory, or zeroes. The last one is told to the
     /// next save in the same step that answers the request: a save has either both or neither.
+    ///
+    /// With `through` they go to the volume too, and the request is answered once that has answered all of them. Until then
+    /// it is under way in every save, which may have some of its pieces: whoever goes on does it again.
     fn write<'r>(
-        &self,
+        &mut self,
         head: u16,
         status: GuestAddress,
         pieces: impl Iterator<Item = (u64, usize, Option<(&'r Runs, u64)>)>,
+        through: Option<Vec<(u64, u64)>>,
     ) -> Result<(), Gone> {
-        let store = &self.serving.shared.store;
+        let place = match through {
+            None => None,
+            Some(runs) => Some(self.goes_through(head, status, runs)?),
+        };
+        let serving = self.serving;
+        let store = &serving.shared.store;
         let mut pieces = pieces.peekable();
         let mut outcome = Status::Done;
         while let Some((sector, size, from)) = pieces.next() {
-            while !store.has_room() && !self.serving.stop.is_set() {
+            while !store.has_room() && !serving.stop.is_set() {
                 store.wait();
+                self.hear()?;
             }
             let mut data = vec![0; size];
             if let Some((runs, from)) = from {
                 for (part, into) in data.chunks_mut(PART).enumerate() {
                     let from = from + (part * PART) as u64;
-                    let copied = self
-                        .serving
-                        .step(|lane| runs.gather(&lane.memory, from, into))?;
+                    let copied = serving.step(|lane| runs.gather(&lane.memory, from, into))?;
                     if copied.is_err() {
                         outcome = Status::Failed;
                     }
@@ -309,14 +376,20 @@ impl Desk<'_> {
             if outcome == Status::Failed {
                 break;
             }
+            if let Some(place) = place {
+                match from {
+                    Some(_) => self.asks(place, sector, &data),
+                    None => self.asks_for_zeroes(place, sector, size),
+                }
+            }
             match store.lay(sector, data) {
-                Ok(laid) if pieces.peek().is_none() => {
-                    return self.serving.step(|lane| {
+                Ok(laid) if place.is_none() && pieces.peek().is_none() => {
+                    return serving.step(|lane| {
                         laid.tell();
                         lane.finish(head, status, Status::Done, 0);
                     });
                 }
-                Ok(laid) => self.serving.step(|_| laid.tell())?,
+                Ok(laid) => serving.step(|_| laid.tell())?,
                 Err(error) => {
                     tracing::error!(%error, sector, "cannot keep what a machine wrote to its disk");
                     outcome = Status::Failed;
@@ -324,8 +397,134 @@ impl Desk<'_> {
                 }
             }
         }
-        self.serving
-            .step(|lane| lane.finish(head, status, outcome, 0))
+        let Some(place) = place else {
+            return serving.step(|lane| lane.finish(head, status, outcome, 0));
+        };
+        self.ask();
+        // The part that stood for the pieces still to come.
+        let last = |reading: &mut Reading| reading.well &= outcome == Status::Done;
+        self.part_done(place, last, |_, _| ())
+    }
+
+    /// Has a write wait until no other one that is under way with the volume touches the same sectors, and gives it its place.
+    fn goes_through(
+        &mut self,
+        head: u16,
+        status: GuestAddress,
+        runs: Vec<(u64, u64)>,
+    ) -> Result<usize, Gone> {
+        let place = self.place(Reading {
+            head,
+            status,
+            data: Runs::default(),
+            left: 1,
+            well: true,
+            through: Some(Vec::new()),
+        });
+        let serving = self.serving;
+        let began = Instant::now();
+        while !serving.shared.through.takes(&runs) {
+            serving.step(|_| ())?;
+            if serving.stop.is_set() && began.elapsed() > PATIENCE {
+                // The queue stops with it under way, as with any other that the volume does not answer.
+                return Err(Gone);
+            }
+            // It may be one of this queue's own.
+            self.hear()?;
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        if let Some(reading) = &mut self.readings[place] {
+            reading.through = Some(runs);
+        }
+        Ok(place)
+    }
+
+    fn asks(&mut self, place: usize, sector: u64, data: &[u8]) {
+        for (part, data) in data.chunks(PART).enumerate() {
+            self.asks_for(Part {
+                reading: place,
+                kind: OUT,
+                sector: sector + (part * PART) as u64 / SECTOR,
+                from: 0,
+                length: data.len(),
+                data: data.to_vec(),
+            });
+        }
+    }
+
+    fn asks_for_zeroes(&mut self, place: usize, sector: u64, size: usize) {
+        let mut range = [0; RANGE];
+        range[..8].copy_from_slice(&sector.to_le_bytes());
+        range[8..12].copy_from_slice(&((size as u64 / SECTOR) as u32).to_le_bytes());
+        range[12..].copy_from_slice(&UNMAP.to_le_bytes());
+        self.asks_for(Part {
+            reading: place,
+            kind: WRITE_ZEROES,
+            sector: 0,
+            from: 0,
+            length: RANGE,
+            data: range.to_vec(),
+        });
+    }
+
+    fn asks_for(&mut self, part: Part) {
+        if let Some(reading) = &mut self.readings[part.reading] {
+            reading.left += 1;
+        }
+        self.parts.push_back(part);
+    }
+
+    fn place(&mut self, reading: Reading) -> usize {
+        let place = match self.readings.iter().position(Option::is_none) {
+            Some(place) => place,
+            None => {
+                self.readings.push(None);
+                self.readings.len() - 1
+            }
+        };
+        self.readings[place] = Some(reading);
+        place
+    }
+
+    /// Takes in what the volume answered, and asks it for more, while a request waits for something else.
+    fn hear(&mut self) -> Result<(), Gone> {
+        while let Some(done) = self.ring.done() {
+            self.answered(done)?;
+        }
+        self.ask();
+        Ok(())
+    }
+
+    /// Before the thread ends: what was to go to the volume does, so that it has what the scratch has, whatever became of the
+    /// request. One that the volume does not answer in time is counted until it does.
+    fn leave(&mut self) {
+        self.parts.retain(|part| part.kind != IN);
+        let until = Instant::now() + PATIENCE;
+        let writes = |desk: &Self| {
+            let asked = desk.asked.iter().flatten();
+            asked.filter(|part| part.kind != IN).count()
+        };
+        while !self.parts.is_empty() || writes(self) > 0 {
+            if Instant::now() > until {
+                break;
+            }
+            self.ask();
+            while let Some(done) = self.ring.done() {
+                self.asked_for(&done);
+                self.ring.give_back(done.part);
+            }
+            if self.ring.wait_for_more() {
+                wait([self.ring.fd(), -1, -1]);
+            }
+            self.ring.hear();
+        }
+        let through = &self.serving.shared.through;
+        through.late.fetch_add(writes(self), Ordering::SeqCst);
+        for reading in self.readings.drain(..).flatten() {
+            if let Some(runs) = reading.through {
+                through.done(&runs);
+            }
+        }
     }
 
     fn read(
@@ -337,14 +536,8 @@ impl Desk<'_> {
     ) -> Result<(), Gone> {
         let store = &self.serving.shared.store;
         let end = sector + data.length() / SECTOR;
-        let place = match self.readings.iter().position(Option::is_none) {
-            Some(place) => place,
-            None => {
-                self.readings.push(None);
-                self.readings.len() - 1
-            }
-        };
-        let (mut at, mut left, mut well) = (sector, 0, true);
+        let mut parts = Vec::new();
+        let (mut at, mut well) = (sector, true);
         while at < end {
             let (from, upto) = store.place(at, end);
             let mut part = at;
@@ -352,13 +545,7 @@ impl Desk<'_> {
                 let length = ((upto - part) * SECTOR).min(PART as u64) as usize;
                 let offset = (part - sector) * SECTOR;
                 if from == Place::Volume {
-                    self.parts.push_back(Part {
-                        reading: place,
-                        sector: part,
-                        from: offset,
-                        length,
-                    });
-                    left += 1;
+                    parts.push((part, offset, length));
                 } else {
                     self.buffer.resize(length, 0);
                     match store.read(from, part, &mut self.buffer) {
@@ -383,13 +570,24 @@ impl Desk<'_> {
             head,
             status,
             data,
-            left,
+            left: 0,
             well,
+            through: None,
         };
-        if left == 0 {
+        if parts.is_empty() {
             return self.serving.step(|lane| reading.finish(lane));
         }
-        self.readings[place] = Some(reading);
+        let place = self.place(reading);
+        for (sector, from, length) in parts {
+            self.asks_for(Part {
+                reading: place,
+                kind: IN,
+                sector,
+                from,
+                length,
+                data: Vec::new(),
+            });
+        }
         self.ask();
         Ok(())
     }
@@ -403,10 +601,17 @@ impl Desk<'_> {
             let Some(part) = self.parts.pop_front() else {
                 break;
             };
-            if let Err(error) =
+            let laid = match part.data.is_empty() {
+                true => Ok(()),
+                false => (self.ring.memory())
+                    .write_slice(&part.data, self.ring.data(place))
+                    .map_err(anyhow::Error::from),
+            };
+            let asker = Some(part.reading);
+            if let Err(error) = laid.and_then(|()| {
                 self.ring
-                    .ask(place, IN, part.sector, part.length, Some(part.reading))
-            {
+                    .ask(place, part.kind, part.sector, part.length, asker)
+            }) {
                 // Only this vmm's own memory is written: it cannot fail but by a mistake of ours.
                 tracing::error!(error = format!("{error:#}"), "cannot ask the volume");
             }
@@ -419,40 +624,68 @@ impl Desk<'_> {
         self.ring.tell();
     }
 
-    /// The volume answered a part: `ours` is false for one that a thread before this asked for.
-    fn answered(&mut self, place: u16, ours: bool, well: bool) -> Result<(), Gone> {
-        let part = self
-            .asked
-            .get_mut(usize::from(place))
-            .and_then(Option::take)
-            .filter(|_| ours);
-        let reading = part
-            .as_ref()
-            .and_then(|part| self.readings[part.reading].as_mut());
-        let (Some(part), Some(reading)) = (part, reading) else {
-            self.ring.give_back(place);
+    /// The part that the volume answered; none for one that a thread before this asked for.
+    fn asked_for(&mut self, done: &Done) -> Option<Part> {
+        if done.asker.is_none() {
+            if !done.read {
+                self.serving
+                    .shared
+                    .through
+                    .late
+                    .fetch_sub(1, Ordering::SeqCst);
+            }
+            return None;
+        }
+        self.asked.get_mut(usize::from(done.part))?.take()
+    }
+
+    /// The volume answered a part.
+    fn answered(&mut self, done: Done) -> Result<(), Gone> {
+        let Some(part) = self.asked_for(&done) else {
+            self.ring.give_back(done.part);
             return Ok(());
         };
-        let (source, at) = (self.ring.memory(), self.ring.data(place));
-        reading.left -= 1;
-        reading.well &= well;
-        let copied = self.serving.step(|lane| {
-            if reading.well {
+        let (source, at) = (self.ring.memory().clone(), self.ring.data(done.part));
+        let well = |reading: &mut Reading| reading.well &= done.well;
+        let told = self.part_done(part.reading, well, |reading, lane| {
+            if reading.well && part.kind == IN {
                 let length = part.length as u64;
                 reading.well = reading
                     .data
-                    .scatter_from(&lane.memory, part.from, source, at, length)
+                    .scatter_from(&lane.memory, part.from, &source, at, length)
                     .is_ok();
             }
-            if reading.left == 0 {
+        });
+        self.ring.give_back(done.part);
+        told
+    }
+
+    /// One part less of a request is under way: `with` is done in the same step that answers it, if it was the last.
+    fn part_done(
+        &mut self,
+        place: usize,
+        well: impl FnOnce(&mut Reading),
+        with: impl FnOnce(&mut Reading, &mut Lane),
+    ) -> Result<(), Gone> {
+        let Some(reading) = self.readings[place].as_mut() else {
+            return Ok(());
+        };
+        reading.left -= 1;
+        well(reading);
+        let last = reading.left == 0;
+        self.serving.step(|lane| {
+            with(reading, lane);
+            if last {
                 reading.finish(lane);
             }
-        });
-        if reading.left == 0 {
-            self.readings[part.reading] = None;
+        })?;
+        if last
+            && let Some(reading) = self.readings[place].take()
+            && let Some(runs) = reading.through
+        {
+            self.serving.shared.through.done(&runs);
         }
-        self.ring.give_back(place);
-        copied
+        Ok(())
     }
 }
 

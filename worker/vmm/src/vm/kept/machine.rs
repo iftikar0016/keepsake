@@ -302,7 +302,8 @@ impl Vm {
     }
 
     /// Protects the machine, which goes on running: exchanges its disks and nets for those made for it, and begins to save it.
-    /// It is protected once `Vm::kept_now` says that a save is confirmed.
+    /// It is protected once `Vm::kept_now` says that a save is confirmed: until then what it says goes out at once, and its
+    /// disks write to its volumes as before.
     pub fn protect(
         &self,
         machine: &Machine,
@@ -344,7 +345,7 @@ impl Vm {
     /// written to its volumes, and two of its keepers forget it: in this order, as nobody may go on from what the keepers have
     /// once the machine writes to its volumes itself. If any of it fails the machine goes on protected.
     ///
-    /// One that no keeper has whole yet needs none of that: nobody can go on with it.
+    /// One that only begins to be protected needs none of that: nobody goes on with it, and its volumes have everything.
     pub fn unprotect(&self, machine: &Machine, fittings: &Fittings) -> anyhow::Result<()> {
         let mut saver = lock(&self.saver);
         let kept = saver.as_mut().context("the machine is not protected")?;
@@ -572,7 +573,7 @@ impl Vm {
             if let Err(error) = settled {
                 tracing::error!(
                     error = format!("{error:#}"),
-                    "what the machine wrote since it began to be saved is not in its volumes, and lost"
+                    "the volumes of a machine that began to be protected are not flushed"
                 );
             }
             return;
@@ -598,6 +599,7 @@ impl Vm {
         }
         let mut kit = Kit {
             bell: self.bell.clone(),
+            holds: !saver.is_open(),
             ..Kit::default()
         };
         let mut ended = Ending::default();

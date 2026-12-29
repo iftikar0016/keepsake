@@ -196,7 +196,7 @@ impl Saver {
         self.state_us.push(us(reading));
         let mut writes = Vec::new();
         for (device, shut) in &mut shuts {
-            let sealed = shut.seal(self.number);
+            let sealed = shut.seal(self.number, false);
             if matches!(device.part, Part::Disk { .. }) {
                 writes.extend(
                     sealed

@@ -89,8 +89,8 @@ struct Talk {
     confirmed: u64,
     links: Vec<Link>,
     over: Over,
-    /// Whether a keeper may have the machine whole, of a machine that begins to be kept.
-    whole: bool,
+    /// The first save that is not open, of a machine that begins to be protected. None: every save up to now is open.
+    closing: Option<u64>,
     /// The keepers are asked to forget the machine: until it is known whether they did, no save is taken and no connection
     /// opened.
     forgetting: bool,
@@ -210,7 +210,7 @@ impl Links {
                 confirmed: from.save,
                 links,
                 over: Over::Not,
-                whole: false,
+                closing: None,
                 forgetting: false,
                 waiting: VecDeque::new(),
                 told: None,
@@ -442,12 +442,53 @@ impl Links {
         }
     }
 
-    /// Ends it all, if the machine began to be kept here and no keeper was ever told that it has it whole: then nobody can go
-    /// on with it, now or later. Says whether it did.
+    /// Whether the machine only begins to be protected: every save of it is open.
+    pub fn is_open(&self) -> bool {
+        self.from == 0 && lock(&self.talk).closing.is_none()
+    }
+
+    /// Whether `save`, which is being taken with every device shut, is one that somebody may go on from. The first such one
+    /// is taken once two keepers have the machine whole. From then on what it says is held back, so this waits for them, and
+    /// callers wait for no more than a few saves.
+    pub fn closes(&self, save: u64) -> bool {
+        let mut talk = lock(&self.talk);
+        if self.from != 0 || talk.closing.is_some() {
+            return true;
+        }
+        if talk.confirmed == 0 || talk.over != Over::Not {
+            return false;
+        }
+        talk.closing = Some(save);
+        true
+    }
+
+    /// The newest save that is confirmed, once the machine is protected; 0 before.
+    fn protected(&self, talk: &Talk) -> u64 {
+        let closed = self.from != 0
+            || talk.closing.is_some_and(|save| talk.confirmed >= save)
+                && self.place().devices.iter().all(|it| it.kept.still());
+        if closed { talk.confirmed } else { 0 }
+    }
+
+    /// Waits until the machine is protected and `save` confirmed.
+    pub fn safe(&self, save: u64, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        let mut talk = lock(&self.talk);
+        while self.protected(&talk) < save.max(1) {
+            if Instant::now() >= until || talk.over == Over::Gone {
+                return false;
+            }
+            // Not woken as the last write reaches a volume: it looks again by itself.
+            talk = self.wait(&self.moved, talk, Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Ends it all, if the machine only begins to be protected: nobody can go on with it, now or later. Says whether it did.
     pub fn give_up(&self) -> bool {
         {
             let mut talk = lock(&self.talk);
-            if self.from != 0 || talk.whole {
+            if self.from != 0 || talk.closing.is_some() {
                 return false;
             }
             talk.over = Over::Gone;
@@ -483,7 +524,7 @@ impl Links {
         crate::proto::KeptNow {
             term: self.open.term,
             taken: talk.taken.save,
-            confirmed: talk.confirmed,
+            confirmed: self.protected(&talk),
             whole: self
                 .open
                 .keepers
@@ -513,8 +554,8 @@ impl Links {
         if confirmed <= talk.confirmed {
             return;
         }
-        // Until the first one is confirmed the machine is not protected, and its saves wait for a full copy.
-        let protected = talk.confirmed > self.from;
+        // Until then its saves wait for a full copy.
+        let protected = self.protected(&talk) != 0;
         talk.confirmed = confirmed;
         while let Some(waits) = talk.waiting.pop_front_if(|waits| waits.save <= confirmed) {
             let took = waits.began.elapsed();
@@ -532,8 +573,12 @@ impl Links {
                 );
             }
         }
+        let closes = self.from == 0 && talk.closing.is_none();
         drop(talk);
         self.moved.notify_all();
+        if closes {
+            self.place().bell.ring();
+        }
         // One at a time, and never back: another keeper's word may have come further meanwhile.
         let mut let_go = lock(&self.let_go);
         let confirmed = self.confirmed();
@@ -667,7 +712,6 @@ impl Links {
                 .map(|frame| frame.number)
         });
         if let (Some(next), Some(newest)) = (next, newest) {
-            talk.whole = true;
             let link = &mut talk.links[index];
             link.next = next;
             link.stage = Stage::Whole;
@@ -766,12 +810,10 @@ impl Links {
                 Next::Save(save, frame) => {
                     stream.write_all(&frame)?;
                     let mut talk = lock(&self.talk);
-                    let given_up = talk.over == Over::Gone;
                     let link = &mut talk.links[index];
                     link.next = save + 1;
-                    if matches!(link.stage, Stage::Closing(at) if save > at) && !given_up {
+                    if matches!(link.stage, Stage::Closing(at) if save > at) {
                         link.stage = Stage::Whole;
-                        talk.whole = true;
                         copy = None;
                         drop(talk);
                         stream.write_all(&wire::frame(Kind::Whole, save, &[]))?;

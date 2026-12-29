@@ -134,9 +134,12 @@ impl Outbox {
         true
     }
 
-    /// Rule 2: what was said since the last save goes out once `save` is confirmed. From the first save on everything is held
-    /// back. Answers with a copy for the save.
-    pub fn seal(&self, save: u64) -> Vec<Packet> {
+    /// Rule 2: what was said since the last save goes out once `save` is confirmed. From the first save on that is not `open`
+    /// everything is held back. Answers with a copy for the save.
+    pub fn seal(&self, save: u64, open: bool) -> Vec<Packet> {
+        if open {
+            return Vec::new();
+        }
         let mut state = self.state();
         if !state.holds() {
             state.confirmed = save.saturating_sub(1);

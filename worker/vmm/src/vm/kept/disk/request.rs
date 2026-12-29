@@ -11,16 +11,16 @@ use crate::vm::memory::GuestMemoryMmap;
 const HEADER: u64 = 16;
 /// The most one request may move, as the storage server has it.
 const LARGEST: u64 = 32 << 20;
-const RANGE: usize = 16;
+pub const RANGE: usize = 16;
 const RANGES_MOST: usize = 16;
-const UNMAP: u32 = 1;
+pub const UNMAP: u32 = 1;
 
 pub const IN: u32 = 0;
 pub const OUT: u32 = 1;
 pub const FLUSH: u32 = 4;
 const ID: u32 = 8;
 const DISCARD: u32 = 11;
-const WRITE_ZEROES: u32 = 13;
+pub const WRITE_ZEROES: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -114,6 +114,7 @@ pub enum Request {
     },
     /// Runs of sectors to be zero, each a sector and a count.
     Zero(Vec<(u64, u64)>),
+    Flush,
     /// Answered as it is: how, and how much of the machine's memory was written before the status.
     Answered(Status, u32),
 }
@@ -173,9 +174,7 @@ pub fn read(
         IN if fits(&into, &out) => Request::In { sector, data: into },
         OUT if fits(&out, &into) => Request::Out { sector, data: out },
         IN | OUT => answered(Status::Failed),
-        // What is written is in the next save, and nothing the machine says after this answer leaves before two keepers have
-        // that save on their disks (rule 2): more than a flush promises.
-        FLUSH => answered(Status::Done),
+        FLUSH => Request::Flush,
         ID => {
             let length = into.length().min(id.len() as u64) as usize;
             match into.scatter(memory, 0, &id[..length]) {

@@ -108,8 +108,9 @@ pub struct Saver {
 
 impl Saver {
     /// Begins to save the machine, which may be running. With `kept.goes_on` the keepers have what it goes on from; without,
-    /// they get a full copy first. What the machine says goes out at once until the first save is taken, and from then on
-    /// waits: until two keepers have the full copy nobody hears it, as what its disks are told is with this vmm alone.
+    /// they get a full copy first, and it is protected in two steps. Until two keepers have the copy every save is open: nobody
+    /// goes on from it, what the machine says goes out at once, and its disks write to its volumes. The next save closes that,
+    /// in one standstill: from then on everything is held back, and the volumes are written no more.
     ///
     /// With `kept.goes_on` the processors must not have run yet: what they wrote before this is in no log. What the vmm wrote
     /// is marked, and goes into the first save.
@@ -208,10 +209,15 @@ impl Saver {
         Ok(self)
     }
 
-    /// Waits until the first save is confirmed: from then on the machine is protected.
+    /// Whether the machine only begins to be protected.
+    pub fn is_open(&self) -> bool {
+        self.links.is_open()
+    }
+
+    /// Waits until the machine is protected.
     pub fn protected(&self, within: Duration) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.links.sure(self.from + 1, within),
+            self.links.safe(self.from + 1, within),
             "two keepers did not have the machine within {within:?}"
         );
         Ok(())
@@ -242,8 +248,8 @@ impl Saver {
         self.rests = self.no_more();
     }
 
-    /// Gives up a machine that no keeper has whole yet, and that nobody can go on with: only this vmm has what its disks were
-    /// told, and is to write it to its volumes. Says whether it is given up; if not, everything goes on.
+    /// Gives up a machine that only begins to be protected: nobody can go on with it, and its volumes have all that its disks
+    /// were told, but for a flush. Says whether it is given up; if not, everything goes on.
     pub fn gives_up(&mut self) -> bool {
         let given_up = self.links.give_up();
         if given_up {
@@ -404,6 +410,7 @@ impl Taker {
             }
             self.finder.wake(true);
             last = Instant::now();
+            let was_open = links.is_open();
             let taken = self.take(links, false);
             self.finder.wake(false);
             pause = match taken {
@@ -418,7 +425,12 @@ impl Taker {
                         busy += (share.clamp(0.0, 1.0) - busy) * NEWEST;
                     }
                     ran = now;
-                    held.map_or(pace.most, |held| pace.after(held, busy))
+                    match held {
+                        // What was said since is the first that has to wait: not for long.
+                        Some(_) if was_open && !links.is_open() => pace.least,
+                        Some(held) => pace.after(held, busy),
+                        None => pace.most,
+                    }
                 }
                 Err(error) => {
                     // Usual for a moment, while a guest that reboots is given its new vm.
@@ -477,7 +489,8 @@ impl Taker {
                 return Err(error.context("its state cannot be read"));
             }
         };
-        let (writes, packets) = seal(&mut shuts, save);
+        let open = !links.closes(save);
+        let (writes, packets) = seal(&mut shuts, save, open);
         // Before a device goes on: what a full copy reads of a disk from now on may be in no save up to this one.
         *turn = save;
         drop(shuts);
@@ -496,6 +509,7 @@ impl Taker {
                 .map_or(0, |since| since.as_nanos() as u64),
             held_us: held.as_micros() as u32,
             wiped: std::mem::take(&mut self.wiped),
+            open,
         };
         let heads: Vec<&[PageHead]> = changes.iter().map(|found| &found.heads[..]).collect();
         let chunks: Vec<&[u8]> = changes.iter().map(|found| &found.chunks[..]).collect();
@@ -523,10 +537,10 @@ fn shut(devices: &[Device]) -> Shuts<'_> {
 }
 
 /// The devices leave to the saver which of the machine's disks and nets they are.
-fn seal(shuts: &mut Shuts<'_>, save: u64) -> (Vec<Write>, Vec<Packet>) {
+fn seal(shuts: &mut Shuts<'_>, save: u64, open: bool) -> (Vec<Write>, Vec<Packet>) {
     let (mut writes, mut packets) = (Vec::new(), Vec::new());
     for (device, shut) in shuts {
-        let sealed = shut.seal(save);
+        let sealed = shut.seal(save, open);
         match device.part {
             Part::Disk { number, .. } => {
                 writes.extend(sealed.writes.into_iter().map(|write| Write {
