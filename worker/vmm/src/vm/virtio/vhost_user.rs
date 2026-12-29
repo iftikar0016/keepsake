@@ -1078,6 +1078,12 @@ impl Stopping {
 }
 
 impl Backend for VhostUserBlock {
+    /// The link is closed first: the storage server serves the volume to whoever has the lease next.
+    fn lease(&mut self) -> Option<Lease> {
+        drop(self.let_link_go());
+        self.lease.take()
+    }
+
     fn id(&self) -> u16 {
         2
     }

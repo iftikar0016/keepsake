@@ -149,6 +149,7 @@ fn rig() -> Rig {
     let maker = Maker {
         leaving: Arc::default(),
         joins: Arc::default(),
+        beside: Arc::default(),
         routes: Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes")),
         windows: Arc::new(Windows(Vec::new())),
         guest: crate::vm::memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)])

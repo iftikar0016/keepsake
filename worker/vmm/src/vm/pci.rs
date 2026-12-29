@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use super::bus::{Device, Shared, lock, read_le, write_le};
-use super::virtio::{Ending, Label};
+use super::kept::gate::{Kept, Shut};
+use super::virtio::{Backend, Ending, Label};
 use crate::proto::saved;
 
 pub const CONFIG_SIZE: usize = 4096;
@@ -15,6 +16,9 @@ pub const INTERRUPT_LINE: usize = 0x3c;
 pub const CAPABILITY_MSIX: u8 = 0x11;
 pub const CAPABILITY_EXPRESS: u8 = 0x10;
 pub const CAPABILITY_VENDOR: u8 = 0x09;
+
+/// Makes the backend that takes the place of the one given, which is stopped.
+pub type Exchange<'a> = dyn FnMut(&mut dyn Backend) -> anyhow::Result<Box<dyn Backend>> + 'a;
 
 pub trait Function: Send {
     fn label(&self) -> &Label;
@@ -35,6 +39,26 @@ pub trait Function: Send {
     fn thaw(&mut self);
     fn save(&mut self) -> anyhow::Result<saved::Device>;
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
+    /// The function as a protected machine's saver sees it: none that cannot be saved while it goes on.
+    fn kept(&self) -> Option<Arc<dyn Kept>> {
+        None
+    }
+    /// The function's state, read while a save has it shut.
+    fn save_shut(&self, _shut: &dyn Shut) -> Option<saved::Device> {
+        None
+    }
+    /// Exchanges what serves the function while the machine runs.
+    fn exchange(&mut self, _make: &mut Exchange<'_>) -> anyhow::Result<Ending> {
+        anyhow::bail!("{} cannot be exchanged", self.label().shown())
+    }
+    /// Takes out what serves the function, for the machine's next run: the function is of no use any more.
+    fn take_backend(&mut self) -> Option<Box<dyn Backend>> {
+        None
+    }
+    /// The start of the function's own configuration, as its driver reads it.
+    fn device_config(&self, into: &mut [u8]) {
+        into.fill(0);
+    }
     /// The function is put in `slot`, which may not be the one it was made
     /// in: what it is known by there (its messages' device) follows it.
     fn relocate(&mut self, _slot: usize) {}
@@ -532,6 +556,19 @@ impl Root {
             .collect();
         found.sort();
         found
+    }
+
+    /// The function in `slot`.
+    pub fn function_at(&mut self, slot: usize) -> Option<&mut Box<dyn Function>> {
+        self.functions.get_mut(slot)?.as_mut()
+    }
+
+    /// Every function with its slot.
+    pub fn placed(&self) -> impl Iterator<Item = (usize, &dyn Function)> {
+        self.functions
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, function)| Some((slot, &**function.as_ref()?)))
     }
 
     pub fn quiesce(&mut self) -> anyhow::Result<()> {

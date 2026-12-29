@@ -165,6 +165,17 @@ struct Pair {
 
 type Device = Vhost<Arc<GuestMemoryMmap>>;
 
+/// So many devices of the host's, opened and owned.
+fn idle(pairs: usize, memory: &GuestMemoryMmap) -> Result<Vec<Device>, Unmade> {
+    (0..pairs)
+        .map(|_| {
+            let device = Vhost::new(Arc::new(memory.clone())).map_err(unmade)?;
+            device.set_owner().map_err(unmade)?;
+            Ok(device)
+        })
+        .collect()
+}
+
 pub struct Net {
     mac: Mac,
     largest: u16,
@@ -191,15 +202,25 @@ impl Net {
         memory: &GuestMemoryMmap,
     ) -> Result<Self, Unmade> {
         let pairs = pairs.max(1);
-        let idle = (0..pairs)
-            .map(|_| {
-                let device = Vhost::new(Arc::new(memory.clone())).map_err(unmade)?;
-                device.set_owner().map_err(unmade)?;
-                Ok(device)
-            })
-            .collect::<Result<Vec<_>, Unmade>>()?;
+        let idle = idle(pairs, memory)?;
         let taps = Arc::new(Queues::open(tap, pairs).map_err(Unmade::Tap)?);
-        Ok(Self {
+        Ok(Self::with(mac, largest, tap, taps, idle))
+    }
+
+    /// A net on the open queues of `tap` that another device of the same net hands on ([`Backend::taps`]).
+    pub fn on(
+        mac: Mac,
+        largest: u16,
+        tap: &str,
+        taps: Arc<Queues>,
+        memory: &GuestMemoryMmap,
+    ) -> Result<Self, Unmade> {
+        let idle = idle(taps.0.len(), memory)?;
+        Ok(Self::with(mac, largest, tap, taps, idle))
+    }
+
+    fn with(mac: Mac, largest: u16, tap: &str, taps: Arc<Queues>, idle: Vec<Device>) -> Self {
+        Self {
             mac,
             largest,
             tap: tap.to_owned(),
@@ -209,7 +230,7 @@ impl Net {
             pairs: Vec::new(),
             idle,
             control: None,
-        })
+        }
     }
 
     fn pairs(&self) -> u16 {
@@ -404,6 +425,10 @@ impl Backend for Net {
             .ok()
             .filter(|pairs| *pairs != 0);
         Ok(())
+    }
+
+    fn taps(&self) -> Option<Arc<Queues>> {
+        Some(self.taps.clone())
     }
 
     /// Stops every ring of every pair and the control queue, whatever one of

@@ -26,6 +26,11 @@ struct GateState {
     /// Whether the processors are held back for a while by a throttle, as a
     /// pause holds them, without the machine being wanted paused.
     throttled: bool,
+    /// Whether a save of a protected machine holds the processors still for
+    /// an instant (Stopper), as a pause holds them.
+    held: bool,
+    /// How many processors' threads have ended: they never park again.
+    ended: usize,
     /// How often a parked processor was woken.
     #[cfg(test)]
     woken: usize,
@@ -44,6 +49,8 @@ impl Gate {
                 parked: 0,
                 present,
                 throttled: false,
+                held: false,
+                ended: 0,
                 #[cfg(test)]
                 woken: 0,
             }),
@@ -84,7 +91,11 @@ impl Gate {
     fn wanted_by(&self, id: usize) -> Wanted {
         let state = lock(&self.state);
         match state.wanted {
-            Wanted::Run if state.throttled || !state.present.get(id).copied().unwrap_or(false) => {
+            Wanted::Run
+                if state.throttled
+                    || state.held
+                    || !state.present.get(id).copied().unwrap_or(false) =>
+            {
                 Wanted::Pause
             }
             wanted => wanted,
@@ -97,7 +108,9 @@ impl Gate {
         self.changed.notify_all();
         while state.wanted == Wanted::Pause
             || (state.wanted == Wanted::Run
-                && (state.throttled || !state.present.get(id).copied().unwrap_or(false)))
+                && (state.throttled
+                    || state.held
+                    || !state.present.get(id).copied().unwrap_or(false)))
         {
             state = self
                 .changed
@@ -122,6 +135,31 @@ impl Gate {
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.parked >= count
+    }
+
+    /// A processor's thread ends.
+    fn ends(&self) {
+        lock(&self.state).ended += 1;
+        self.changed.notify_all();
+    }
+
+    fn hold(&self, held: bool) {
+        lock(&self.state).held = held;
+        if !held {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits until each of `count` processors is parked or has ended: `None`
+    /// when that took longer than `patience`, or else whether none has ended.
+    fn all_held(&self, count: usize, patience: Duration) -> Option<bool> {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(lock(&self.state), patience, |state| {
+                state.parked + state.ended < count
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.parked + state.ended >= count).then_some(state.ended == 0)
     }
 }
 
@@ -351,8 +389,10 @@ impl Processors {
     }
 }
 
-/// Holds a machine's processors still for an instant and lets them go on, from a thread of its own. For the pulse, on a
-/// machine that nobody else pauses meanwhile.
+/// Holds a machine's processors still for an instant and lets them go on, from a thread of its own, for a save of a
+/// protected machine. Whoever pauses the machine meanwhile is not disturbed: it stays paused when this lets go.
+///
+/// It must not be used once the machine's `Processors` are dropped.
 pub struct Stopper {
     gate: Arc<Gate>,
     threads: Vec<libc::pthread_t>,
@@ -362,27 +402,31 @@ pub struct Stopper {
 unsafe impl Send for Stopper {}
 
 impl Stopper {
-    pub fn stop(&self) {
-        self.gate.set(Wanted::Pause);
+    /// Returns once no processor runs any more. False when one's thread had ended: the machine is ending.
+    pub fn stop(&self) -> bool {
+        self.gate.hold(true);
+        let mut patience = Duration::ZERO;
         loop {
+            if let Some(whole) = self.gate.all_held(self.threads.len(), patience) {
+                return whole;
+            }
             for thread in &self.threads {
                 kick_thread(*thread);
             }
-            if self
-                .gate
-                .all_parked(self.threads.len(), Duration::from_millis(5))
-            {
-                return;
-            }
+            patience = Duration::from_millis(5);
         }
     }
 
     pub fn go(&self) {
-        self.gate.set(Wanted::Run);
+        self.gate.hold(false);
     }
 }
 
 impl Processors {
+    pub fn gate(&self) -> Arc<Gate> {
+        self.gate.clone()
+    }
+
     pub fn stopper(&self) -> Stopper {
         Stopper {
             gate: self.gate.clone(),
@@ -551,6 +595,7 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
         }
     };
     RUN.with(|run| run.set(null_mut()));
+    gate.ends();
     tracing::debug!(?ending, "a processor stops");
     if let Some(ending) = ending {
         let _ = endings.send(ending);

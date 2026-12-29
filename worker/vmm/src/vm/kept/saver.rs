@@ -42,6 +42,12 @@ impl Saver {
         proto::KeptNow::default()
     }
 
+    /// The guest began anew in another vm, whose memory was all zeros before the vmm wrote the first of it. The processors of
+    /// the old one are stopped for good, those of the new one did not run yet.
+    pub fn rebooted(self, _subject: Subject) -> anyhow::Result<Self> {
+        Ok(self)
+    }
+
     /// The machine ended by itself or was stopped, and its processors stay stopped: takes a last save, waits until it is
     /// confirmed, and tells every keeper that nobody is to take the machine over.
     pub fn end(self) -> anyhow::Result<()> {

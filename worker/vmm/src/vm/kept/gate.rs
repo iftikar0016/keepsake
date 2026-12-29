@@ -28,11 +28,22 @@ pub trait Kept: Send + Sync {
     /// not known, so they go out now. Whoever gets one twice throws the second away, as with any network.
     fn again(&self, _packets: Vec<Vec<u8>>) {}
 
+    /// Holds back what the device is told to send from now on, before any save was taken: the machine goes on from one. Or
+    /// never again (`false`): the machine is protected no more, and what is still held goes out. The disks and nets made for
+    /// a protected machine are told the first as they are made.
+    fn hold(&self, _back: bool) {}
+
     /// For a full copy to a keeper: reads into `into` the next run of sectors, at `from` or after it, that were written since
     /// the machine began to be kept, at most 1 MiB of them, and says where the run starts. `None` when there are no more.
     /// What it reads may be newer than the last save. Called while the device goes on.
     fn written_from(&self, _from: u64, _into: &mut Vec<u8>) -> std::io::Result<Option<u64>> {
         Ok(None)
+    }
+
+    /// While the machine goes on and is still being saved: begins what `Backend::settle` does, so that little is left for it
+    /// and the machine stands still only shortly as it is protected no more. Takes as long as what was written takes.
+    fn settle_ahead(&self) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 

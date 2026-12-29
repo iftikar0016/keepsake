@@ -1,6 +1,9 @@
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use crate::vm::kept::door::Door;
+use crate::vm::kept::gate::Kept;
 use crate::vm::memory::GuestMemoryMmap;
 use virtio_queue::{Queue, QueueT};
 use vm_memory::Bytes;
@@ -24,6 +27,7 @@ struct Worker {
 pub struct Pmem {
     start: u64,
     size: u64,
+    door: Arc<Door>,
     worker: Option<Worker>,
 }
 
@@ -32,6 +36,7 @@ impl Pmem {
         Self {
             start,
             size,
+            door: Arc::default(),
             worker: None,
         }
     }
@@ -73,12 +78,14 @@ impl Backend for Pmem {
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         self.reset().end();
+        self.door.starts(&activation.queues);
         let Some(active) = activation.queues.into_iter().next().flatten() else {
             return Ok(());
         };
         let stop = Stop::new()?;
         let serving = Serving {
             memory: activation.memory,
+            door: self.door.clone(),
             stop: stop.clone(),
             active,
         };
@@ -98,6 +105,7 @@ impl Backend for Pmem {
             .thread
             .join()
             .map_err(|_| anyhow::anyhow!("the assets' queue thread panicked"))?;
+        self.door.stopped();
         Ok(vec![Some(Position::of(&queue))])
     }
 
@@ -107,7 +115,12 @@ impl Backend for Pmem {
             worker.stop.set();
             ending.join(worker.thread);
         }
+        self.door.stopped();
         ending
+    }
+
+    fn kept(&self) -> Option<Arc<dyn Kept>> {
+        Some(self.door.clone())
     }
 }
 
@@ -119,6 +132,7 @@ impl Drop for Pmem {
 
 struct Serving {
     memory: GuestMemoryMmap,
+    door: Arc<Door>,
     stop: Stop,
     active: Active,
 }
@@ -167,12 +181,19 @@ impl Serving {
         let memory = &self.memory;
         let queue: &mut Queue = &mut self.active.queue;
         loop {
-            queue.disable_notification(memory)?;
-            if !ring::reachable(queue, memory) {
-                return Ok(());
+            {
+                let _inside = self.door.enter();
+                queue.disable_notification(memory)?;
+                if !ring::reachable(queue, memory) {
+                    return Ok(());
+                }
             }
             let mut pass = ring::Pass::new(&self.stop);
-            while let Some(chain) = pass.next(queue, memory) {
+            loop {
+                let mut inside = self.door.enter();
+                let Some(chain) = pass.next(queue, memory) else {
+                    break;
+                };
                 let head = chain.head_index();
                 let Some(descriptors) = ring::parts(chain, queue.size()) else {
                     ring::wrong(
@@ -183,14 +204,17 @@ impl Serving {
                 };
                 let written = answer(memory, &descriptors);
                 queue.add_used(memory, head, written)?;
+                inside.stands(0, queue);
             }
             if self.stop.is_set() {
                 break;
             }
+            let _inside = self.door.enter();
             if !queue.enable_notification(memory)? {
                 break;
             }
         }
+        let _inside = self.door.enter();
         if queue.needs_notification(memory)? {
             self.active.interrupt.trigger();
         }

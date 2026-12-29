@@ -30,6 +30,8 @@ use crate::storage::Storage;
 use bus::{Bus, lock};
 use hotplug::{Ejected, Hotplug};
 use interrupts::Routes;
+use kept::Kit;
+use kept::door::Door;
 pub use memory::Backing;
 use processors::{Presence, Removed};
 use vcpu::{Buses, Gate, Processors, Wanted};
@@ -111,6 +113,8 @@ pub struct Setup<'a> {
 pub enum Beginning<'a> {
     Boot,
     Carry(&'a saved::State),
+    /// A protected machine goes on from a save, on its own devices. It is held until `Vm::go_on`.
+    GoOn(saved::State, &'a kept::claim::Claim),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +145,54 @@ pub enum Unresizable {
     Failed(#[from] std::io::Error),
 }
 
+/// What of a machine's shape is in each of its states.
+#[derive(Debug, Clone, Copy)]
+pub struct Fixed {
+    size: u64,
+    room: Room,
+    queues: u8,
+}
+
+impl Fixed {
+    fn state(
+        self,
+        present: &[bool],
+        processors: Vec<saved::Processor>,
+        chips: saved::Chips,
+        legacy: saved::Legacy,
+        devices: Vec<saved::Device>,
+        owed: Vec<u32>,
+    ) -> anyhow::Result<saved::State> {
+        Ok(saved::State {
+            architecture: arch::ARCHITECTURE.into(),
+            cpus: u32::try_from(processors.len())?,
+            memory: self.size,
+            present: present
+                .iter()
+                .enumerate()
+                .filter(|(_, present)| **present)
+                .map(|(id, _)| u32::try_from(id))
+                .collect::<Result<_, _>>()?,
+            queues: u32::from(self.queues),
+            possible: u32::from(self.room.cpus),
+            growth: self.room.memory,
+            processors,
+            chips: Some(chips),
+            legacy: Some(legacy),
+            devices,
+            assets: String::new(),
+            owed,
+        })
+    }
+}
+
 pub struct Vm {
+    /// What saves the machine while it is protected. The first to go: it stops the processors and reads everything else.
+    saver: Mutex<Option<kept::saver::Saver>>,
+    /// Said to it once the machine is taken apart (`Vm::take_apart`).
+    gone: Arc<std::sync::atomic::AtomicBool>,
+    bell: kept::gate::Bell,
+    console: Arc<serial::Console>,
     processors: Processors,
     root: Arc<Mutex<pci::Root>>,
     serial: Arc<Mutex<serial::Port>>,
@@ -150,9 +201,9 @@ pub struct Vm {
     _buses: Arc<Buses>,
     _routes: Arc<Routes>,
     vm: Arc<VmFd>,
-    irqchip: arch::Irqchip,
+    irqchip: Arc<arch::Irqchip>,
     _assets: Option<memory::Shown>,
-    host: arch::Host,
+    host: Arc<arch::Host>,
     shown: arch::Shown,
     size: u64,
     room: Room,
@@ -193,6 +244,8 @@ pub struct Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        // Only stopped: another server may take the machine over. One that ended is ended before (`Vm::end`).
+        drop(lock(&self.saver).take());
         self.running.end();
         self.hotplug.stop();
         for replug in self.replugs.drain(..) {
@@ -243,6 +296,9 @@ pub const EJECT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1
 
 pub struct Maker {
     joins: Arc<Joins>,
+    /// Gone through by whatever touches a device from outside its own threads and the processors, before it takes the root's
+    /// lock: a save of a protected machine shuts it first (`serial::Console`).
+    beside: Arc<Door>,
     /// How the machine's disks end with it (`vhost_user::Leaving`).
     leaving: Arc<virtio::vhost_user::Leaving>,
     routes: Arc<Routes>,
@@ -318,6 +374,7 @@ const MEND_UNJOINED: u8 = 1;
 fn mending(
     root: std::sync::Weak<Mutex<pci::Root>>,
     joins: Arc<Joins>,
+    beside: Arc<Door>,
     label: Label,
     rejoin: Option<virtio::Rejoin>,
 ) -> (
@@ -336,6 +393,7 @@ fn mending(
                     asked => mend(
                         &root,
                         &joins,
+                        &beside,
                         &label,
                         rejoin.as_ref(),
                         asked == MEND_UNJOINED,
@@ -362,6 +420,7 @@ fn mending(
 fn mend(
     root: &std::sync::Weak<Mutex<pci::Root>>,
     joins: &Joins,
+    beside: &Door,
     label: &Label,
     rejoin: Option<&virtio::Rejoin>,
     only_unjoined: bool,
@@ -389,6 +448,7 @@ fn mend(
         let Some(root) = root.upgrade() else {
             return;
         };
+        let inside = beside.enter();
         let mut root = lock(&root);
         let Some(slot) = root.slot_of(label.kind, &label.name) else {
             return;
@@ -418,6 +478,7 @@ fn mend(
             }
         };
         drop(root);
+        drop(inside);
         if !lost {
             if tries > 1 {
                 tracing::info!(device = %label.name, tries, took_ms = began.elapsed().as_millis(), "a device whose link broke is joined again");
@@ -450,6 +511,22 @@ impl Maker {
         label: Label,
         mut device: Box<dyn Backend>,
     ) -> anyhow::Result<Box<dyn pci::Function>> {
+        self.watched(&label, &mut *device);
+        let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
+        let transport = Transport::new(
+            label,
+            device,
+            self.routes.clone(),
+            self.windows.clone(),
+            self.guest.clone(),
+            bar,
+            u32::try_from(slot)? << 3,
+        )?;
+        Ok(Box::new(transport))
+    }
+
+    /// Has the device `label` tell its machine of its changes, and what mends it of its broken links.
+    fn watched(&self, label: &Label, device: &mut dyn Backend) {
         let on = |act: fn(&mut pci::Root, usize)| {
             let root = Arc::downgrade(&self.root);
             let label = label.clone();
@@ -466,23 +543,13 @@ impl Maker {
         let (broken, unjoined) = mending(
             Arc::downgrade(&self.root),
             self.joins.clone(),
+            self.beside.clone(),
             label.clone(),
             rejoin,
         );
         device.watch(
             Changes::with_broken(on(pci::Root::config_changed), broken).with_unjoined(unjoined),
         );
-        let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
-        let transport = Transport::new(
-            label,
-            device,
-            self.routes.clone(),
-            self.windows.clone(),
-            self.guest.clone(),
-            bar,
-            u32::try_from(slot)? << 3,
-        )?;
-        Ok(Box::new(transport))
     }
 
     fn add(&self, label: Label, device: Box<dyn Backend>) -> anyhow::Result<usize> {
@@ -1008,6 +1075,7 @@ enum How {
     Booted,
     Carried,
     Restored,
+    WentOn,
 }
 
 impl How {
@@ -1016,6 +1084,7 @@ impl How {
             Self::Booted => "booted",
             Self::Carried => "carried on",
             Self::Restored => "restored",
+            Self::WentOn => "went on",
         }
     }
 }
@@ -1063,6 +1132,8 @@ struct Built {
     /// Whether the processors the machine is given are in its comeback page:
     /// not yet in a build deferred until its state comes.
     presence_written: bool,
+    bell: kept::gate::Bell,
+    console: Arc<serial::Console>,
 }
 
 /// Makes the machine's processors and readies its interrupt controller for
@@ -1168,7 +1239,7 @@ fn set_back(
 }
 
 impl Built {
-    fn make(setup: Setup<'_>, shape: Shape, defer: bool) -> anyhow::Result<Self> {
+    fn make(setup: Setup<'_>, shape: Shape, defer: bool, mut kit: Kit) -> anyhow::Result<Self> {
         let Setup {
             machine,
             fittings,
@@ -1240,8 +1311,15 @@ impl Built {
             Some(identity) => pci::Root::with_host_bridge(&identity),
             None => pci::Root::new(),
         }));
+        let beside = Arc::new(Door::default());
+        let console = Arc::new(serial::Console::new(
+            out.clone(),
+            kit.bell.clone(),
+            beside.clone(),
+        ));
         let maker = Arc::new(Maker {
             joins: Arc::default(),
+            beside,
             leaving: Arc::default(),
             routes: routes.clone(),
             windows,
@@ -1256,6 +1334,14 @@ impl Built {
         let mut blocks: Vec<_> = machine.blocks.iter().collect();
         blocks.sort_by_key(|block| block.name != machine.boot.block);
         for block in blocks {
+            let label = Label {
+                kind: saved::Kind::Block,
+                name: block.name.to_string(),
+            };
+            if let Some(device) = kit.take(&label) {
+                add(label, device)?;
+                continue;
+            }
             let pending = match defer {
                 false => None,
                 true => Some(
@@ -1275,6 +1361,14 @@ impl Built {
         }
         steps.mark("disks");
         for net in &machine.nets {
+            let label = Label {
+                kind: saved::Kind::Net,
+                name: net.name.to_string(),
+            };
+            if let Some(device) = kit.take(&label) {
+                add(label, device)?;
+                continue;
+            }
             let tap = fittings
                 .taps
                 .get(&net.name)
@@ -1283,7 +1377,8 @@ impl Built {
             add(label, device)?;
         }
         steps.mark("nets");
-        let vsock = virtio::vsock::Vsock::new().context("cannot make the machine's vsock")?;
+        let vsock = virtio::vsock::Vsock::ringing(kit.bell.clone())
+            .context("cannot make the machine's vsock")?;
         let connector = vsock.connector();
         add(
             Label {
@@ -1418,6 +1513,8 @@ impl Built {
             giver,
             steps,
             presence_written: !defer,
+            bell: kit.bell,
+            console,
         })
     }
 
@@ -1526,6 +1623,8 @@ impl Built {
             giver,
             mut steps,
             presence_written,
+            bell,
+            console,
         } = self;
         giver.seal()?;
         if !presence_written {
@@ -1534,10 +1633,12 @@ impl Built {
         let size = shape.size;
         let reporting = shape.reporting;
         let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
-        if how == How::Restored && kernel && comeback::resumed(&guest)? {
+        if matches!(how, How::Restored | How::WentOn) && kernel && comeback::resumed(&guest)? {
             arch::tell_module(&vm).context("cannot tell the machine it was moved")?;
         }
-        if matches!(wanted, Wanted::Pause) {
+        // A machine that goes on from a save is held only until its saver has begun: nothing is put right at the end of that.
+        let held = wanted == Wanted::Pause && how != How::WentOn;
+        if held {
             maker.joins.hold();
         }
         gate.set(wanted);
@@ -1556,7 +1657,7 @@ impl Built {
         let still = match wanted {
             // The machine's processors alone: the helper is set after them,
             // as processor 0, each time their TSCs are set back.
-            Wanted::Pause if kernel => {
+            Wanted::Pause if kernel && held => {
                 let clocked: Vec<_> = vcpus.iter().collect();
                 Some(arch::still(&vm, &clocked)?)
             }
@@ -1574,7 +1675,9 @@ impl Built {
             false => refill::Refill::idle(helper),
         });
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
-        pulse::listen(&vm, &guest, processors.stopper());
+        if how != How::WentOn {
+            pulse::listen(&vm, &guest, processors.stopper());
+        }
         steps.mark("started");
         if how == How::Carried {
             arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)
@@ -1649,6 +1752,10 @@ impl Built {
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
+            saver: Mutex::default(),
+            gone: Arc::default(),
+            bell,
+            console,
             paused_us: std::sync::atomic::AtomicU64::new(0),
             still: Mutex::new(still),
             paused,
@@ -1663,9 +1770,9 @@ impl Built {
             _buses: buses,
             _routes: routes,
             vm,
-            irqchip,
+            irqchip: Arc::new(irqchip),
             _assets: assets,
-            host,
+            host: Arc::new(host),
             shown,
             size,
             room,
@@ -1749,22 +1856,36 @@ impl Vm {
     }
 
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
-        Self::start_as(setup, beginning, Wanted::Run)
+        Self::start_as(setup, beginning, Wanted::Run, Kit::default())
+    }
+
+    /// Starts a protected machine's guest anew, on the disks and nets of its last run: held, until its saver has the new run
+    /// (`Vm::keep_on`).
+    pub fn start_again(setup: Setup<'_>, kit: Kit) -> anyhow::Result<Self> {
+        Self::start_as(setup, Beginning::Boot, Wanted::Pause, kit)
     }
 
     pub fn start_paused(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
-        Self::start_as(setup, beginning, Wanted::Pause)
+        Self::start_as(setup, beginning, Wanted::Pause, Kit::default())
     }
 
     fn start_as(
         setup: Setup<'_>,
         beginning: Beginning<'_>,
         wanted: Wanted,
+        kit: Kit,
     ) -> anyhow::Result<Self> {
         match beginning {
             Beginning::Boot => {
                 let shape = Shape::of_machine(setup.machine)?;
-                let mut built = Built::make(setup, shape, false)?;
+                let again = !kit.devices.is_empty();
+                let mut built = Built::make(setup, shape, false, kit)?;
+                if again {
+                    // The next save says that the memory was zeros and that what is marked came after.
+                    kept::claim::wipe(&built.guest);
+                    built.hold_back();
+                    built.steps.mark("wiped");
+                }
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,
@@ -1790,7 +1911,7 @@ impl Vm {
                     machine: &kept,
                     ..setup
                 };
-                let mut built = Built::make(setup, shape, false)?;
+                let mut built = Built::make(setup, shape, false, kit)?;
                 for device in &differing.standing_in {
                     tracing::warn!(kind = ?device.kind(), name = %device.name, "the state has a device the machine no longer has, as a state kept while its unplug was under way: a device that does nothing stands in for it until it is taken away");
                     built.maker.add(
@@ -1805,6 +1926,7 @@ impl Vm {
                 built.set(state)?;
                 built.finish(wanted, How::Carried)
             }
+            Beginning::GoOn(state, claim) => Self::go_on_from(setup, state, claim),
         }
     }
 
@@ -1815,7 +1937,7 @@ impl Vm {
             setup.memory.keeps_contents(),
             "a machine is restored only into memory that holds what was written into it, and plain memory starts empty"
         );
-        let mut built = Built::make(setup, shape, true)?;
+        let mut built = Built::make(setup, shape, true, Kit::default())?;
         built.steps.log("prepared");
         built.steps = Steps::new();
         Ok(Prepared(built))
@@ -2174,34 +2296,26 @@ impl Vm {
             let clock = lock(&self.clock);
             (u32::from(clock.index()), clock.setting())
         };
-        let state = saved::State {
-            architecture: arch::ARCHITECTURE.into(),
-            cpus: u32::try_from(processors.len())?,
-            memory: self.size,
-            present: present
-                .iter()
-                .enumerate()
-                .filter(|(_, present)| **present)
-                .map(|(id, _)| u32::try_from(id))
-                .collect::<Result<_, _>>()?,
-            queues: u32::from(self.maker.cpus),
-            possible: u32::from(self.room.cpus),
-            growth: self.room.memory,
-            processors,
-            chips: Some(chips),
-            legacy: Some(saved::Legacy {
-                serial: Some(serial.save()),
-                clock_index,
-                pci_address,
-                clock_setting,
-                timer: lock(&self.timer).count(),
-            }),
-            devices,
-            assets: String::new(),
-            owed,
+        let legacy = saved::Legacy {
+            serial: Some(serial.save()),
+            clock_index,
+            pci_address,
+            clock_setting,
+            timer: lock(&self.timer).count(),
         };
+        let state = self
+            .fixed()
+            .state(&present, processors, chips, legacy, devices, owed)?;
         drop(serial);
         Ok((state, steps))
+    }
+
+    fn fixed(&self) -> Fixed {
+        Fixed {
+            size: self.size,
+            room: self.room,
+            queues: self.maker.cpus,
+        }
     }
 
     pub fn connector(&self) -> virtio::vsock::Connector {
