@@ -15,7 +15,9 @@ pub const SECTOR: usize = 512;
 /// The largest body a frame may have: more is a broken frame, never memory to be made for it.
 pub const MOST: u64 = 1 << 30;
 
-const MAGIC: [u8; 4] = *b"vxkp";
+pub(crate) const MAGIC: [u8; 4] = *b"vxkp";
+/// What a keeper that asks for proof says before anything else: see `proof.rs`.
+pub(crate) const ASKS: [u8; 4] = *b"vxkn";
 const VERSION: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,10 @@ impl Kind {
 pub enum Broken {
     #[error("no frame starts here")]
     NoFrame,
+    #[error(
+        "it asks for proof of the cluster's node key, and this one was started without that key"
+    )]
+    Asks,
     #[error("a frame of version {0}, where this speaks {VERSION}")]
     Version(u16),
     #[error("a frame of kind {0}, which this does not know")]
@@ -114,6 +120,9 @@ impl Head {
     }
 
     pub fn read(head: &[u8; HEAD]) -> Result<Self, Broken> {
+        if head[0..4] == ASKS {
+            return Err(Broken::Asks);
+        }
         if head[0..4] != MAGIC || crc32c::crc32c(&head[..28]) != u32_at(head, 28) {
             return Err(Broken::NoFrame);
         }

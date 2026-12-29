@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use virtax_keeper::client::{Client, SOCKET};
 use virtax_keeper::keeper::{Options, serve};
 use virtax_keeper::machine::Times;
+use virtax_keeper::proof::Key;
 
 const HELP: &str = "\
 virtax-keeper serve [OPTIONS]        keeps the saves of protected machines
@@ -13,6 +14,8 @@ virtax-keeper serve [OPTIONS]        keeps the saves of protected machines
   --listen ADDRESS     where monitors and other keepers reach it (0.0.0.0:7410)
   --data DIRECTORY     (/var/lib/virtax/keeper)
   --socket PATH        for this server's worker (/run/virtax/keeper.sock)
+  --node-key-in FILE   the node's configuration with the cluster's node key (node_key in [common]): whoever connects has to
+                       prove that it has the same one. Without this, whoever reaches ADDRESS is believed
   --half-mb N          size of each half of a machine's journal (128)
   --silence-ms N       a server is taken for dead after hearing nothing for so long (250)
   --line-ms N          and so much later by the second keeper in line (150)
@@ -32,6 +35,7 @@ fn main() -> Result<()> {
         socket: SOCKET.into(),
         times: Times::default(),
         half: 128 << 20,
+        key: Key::default(),
     };
     let mut plain = Vec::new();
     while let Some(option) = given.next() {
@@ -53,6 +57,7 @@ fn main() -> Result<()> {
             "--listen" => options.listen = value,
             "--data" => options.data = value.into(),
             "--socket" => options.socket = value.into(),
+            "--node-key-in" => options.key = Key::read(value.as_ref())?,
             "--half-mb" => options.half = number()?.max(1) << 20,
             "--silence-ms" => times.silence = Duration::from_millis(number()?),
             "--line-ms" => times.line = Duration::from_millis(number()?),

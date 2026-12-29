@@ -4,7 +4,6 @@
 
 mod common;
 
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use common::{Dice, Image, Server, receive, send};
@@ -40,8 +39,6 @@ fn a_save_of_300_kb() {
         name: "a".into(),
         at: server.at.clone(),
     }];
-    let mut stream = TcpStream::connect(&server.at).unwrap();
-    stream.set_nodelay(true).unwrap();
     let open = Open {
         machine: "m".into(),
         token: "t".into(),
@@ -51,7 +48,7 @@ fn a_save_of_300_kb() {
         memory: image.memory_runs(),
         disks: image.disks(),
     };
-    send(&mut stream, &says(Kind::Open, 0, &open)).unwrap();
+    let mut stream = common::call(&server.at, &says(Kind::Open, 0, &open)).unwrap();
     assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
     for chunk in image.memory.chunks_mut(8) {
         chunk.copy_from_slice(&dice.roll().to_le_bytes());

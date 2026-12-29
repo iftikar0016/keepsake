@@ -8,8 +8,9 @@ StartLimitIntervalSec=0
 # Ended by the kernel only when nothing else is left: a machine's vmm goes first.
 OOMScoreAdjust=-900
 Type=simple
-# This server's name in the cluster, and the address the other servers reach it at, if not its host name and every address:
-# KEEPER_ARGS=--name NAME --listen ADDRESS:7410
+# This server's name in the cluster, and the address the other servers reach it at, if not its host name and every address,
+# and where the cluster's node key is, which whoever connects has to have:
+# KEEPER_ARGS=--name NAME --listen ADDRESS:7410 --node-key-in /etc/virtax/worker.toml
 EnvironmentFile=-/etc/virtax/keeper.env
 StateDirectory=virtax/keeper
 StateDirectoryMode=0700

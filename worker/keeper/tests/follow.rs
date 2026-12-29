@@ -32,8 +32,6 @@ impl Monitor {
     fn new(keeper: &Server) -> Self {
         let mut image = Image::new(PAGES, 1024);
         let mut dice = Dice(7);
-        let mut stream = TcpStream::connect(&keeper.at).unwrap();
-        stream.set_nodelay(true).unwrap();
         let names = ["a", "b", "c"].map(|name| Keeper {
             name: name.into(),
             at: keeper.at.clone(),
@@ -47,7 +45,7 @@ impl Monitor {
             memory: image.memory_runs(),
             disks: image.disks(),
         };
-        send(&mut stream, &says(Kind::Open, 0, &open)).unwrap();
+        let mut stream = common::call(&keeper.at, &says(Kind::Open, 0, &open)).unwrap();
         assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
         for page in image.memory.chunks_mut(PAGE) {
             page[..8].copy_from_slice(&dice.roll().to_le_bytes());

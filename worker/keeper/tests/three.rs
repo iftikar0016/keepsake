@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
 
-use common::{Dice, Image, Server, free_port, receive, send};
+use common::{Dice, Image, Server, call, free_port, receive, send};
 use virtax_keeper::client::Claimed;
 use virtax_keeper::wire::*;
 
@@ -218,10 +218,7 @@ impl Monitor {
         place: usize,
         claimed: &Claimed,
         name: &str,
-    ) -> std::io::Result<()> {
-        let mut stream = TcpStream::connect(&claimed.keepers[place].at)?;
-        stream.set_nodelay(true)?;
-        self.streams.lock().unwrap().push(stream.try_clone()?);
+    ) -> anyhow::Result<()> {
         let open = {
             let now = self.now.lock().unwrap();
             Open {
@@ -234,7 +231,8 @@ impl Monitor {
                 disks: now.image.disks(),
             }
         };
-        send(&mut stream, &says(Kind::Open, 0, &open))?;
+        let mut stream = call(&claimed.keepers[place].at, &says(Kind::Open, 0, &open))?;
+        self.streams.lock().unwrap().push(stream.try_clone()?);
         let (head, body) = receive(&mut stream)?;
         if head.kind == Kind::Refused {
             self.kill();
@@ -447,13 +445,17 @@ impl Cluster {
 
 /// Garbage, and words with a token that is not the machine's.
 fn a_stranger(at: &str, dice: &mut Dice) {
-    let Ok(mut stream) = TcpStream::connect(at) else {
-        return;
-    };
     let ask = |ask| says(Kind::Ask, 0, &ask);
     let (machine, token) = ("m".to_owned(), "guessed".to_owned());
     let bytes = match dice.below(4) {
-        0 => (0..200).flat_map(|_| dice.roll().to_le_bytes()).collect(),
+        0 => {
+            if let Ok(mut stream) = TcpStream::connect(at) {
+                let garbage: Vec<u8> = (0..200).flat_map(|_| dice.roll().to_le_bytes()).collect();
+                let _ = send(&mut stream, &garbage);
+                let _ = receive(&mut stream);
+            }
+            return;
+        }
         1 => ask(Ask::Promise {
             machine,
             token,
@@ -472,8 +474,9 @@ fn a_stranger(at: &str, dice: &mut Dice) {
         }),
         _ => ask(Ask::Drop { machine }),
     };
-    let _ = send(&mut stream, &bytes);
-    let _ = receive(&mut stream);
+    if let Ok(mut stream) = call(at, &bytes) {
+        let _ = receive(&mut stream);
+    }
 }
 
 #[test]
@@ -677,8 +680,7 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
 
 /// Asks a keeper what a monitor or another keeper would.
 fn ask(at: &str, ask: &Ask) -> (Kind, Vec<u8>) {
-    let mut stream = TcpStream::connect(at).unwrap();
-    send(&mut stream, &says(Kind::Ask, 0, ask)).unwrap();
+    let mut stream = call(at, &says(Kind::Ask, 0, ask)).unwrap();
     let (head, body) = receive(&mut stream).unwrap();
     (head.kind, body)
 }
@@ -822,8 +824,8 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         disks: Vec::new(),
     };
     let opens = |server: usize, token: &str, term| {
-        let mut stream = TcpStream::connect(cluster.at(server)).unwrap();
-        send(&mut stream, &says(Kind::Open, 0, &open(token, term))).unwrap();
+        let first = says(Kind::Open, 0, &open(token, term));
+        let mut stream = call(&cluster.at(server), &first).unwrap();
         (receive(&mut stream).unwrap().0.kind, stream)
     };
     assert_eq!(opens(2, "one", at.term).0, Kind::Refused);
@@ -1009,8 +1011,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
             count: 1,
             data: None,
         };
-        let mut stream = TcpStream::connect(cluster.at(1)).unwrap();
-        send(&mut stream, &says(Kind::Open, 0, &open)).unwrap();
+        let mut stream = call(&cluster.at(1), &says(Kind::Open, 0, &open)).unwrap();
         assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
         send(&mut stream, &piece.frame(Kind::Pages)).unwrap();
         let start = Instant::now();
