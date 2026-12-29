@@ -1344,3 +1344,107 @@ fn a_disk_started_anew_keeps_what_was_not_saved_yet() {
     let sectors: Vec<_> = writes.iter().map(|write| write.sector).collect();
     assert_eq!(sectors, [5, 6]);
 }
+
+/// A machine that went on from a save: some of what a keeper handed over was written again since. Whichever way it is
+/// settled, and whoever asks what was written, nothing handed over is left out.
+#[test]
+fn what_a_keeper_handed_over_is_settled_too() {
+    let (header, status) = ((HEADERS, 16, 0), (STATUSES, 1, 2));
+    for ahead in [true, false] {
+        let server = Server::start(false);
+        let copy = Copy::new(&server);
+        let handed: Vec<_> = [(100, 300), (SECTORS + 7, 1)]
+            .into_iter()
+            .map(|(sector, count)| Write {
+                disk: 0,
+                sector,
+                data: (sector..sector + count)
+                    .flat_map(|at| stamp(at, 5))
+                    .collect(),
+            })
+            .collect();
+        copy.apply(&handed);
+        let kept = Some((copy.data.clone(), copy.map.clone()));
+        let mut disk = server.disk(kept);
+        let machine = Machine::new(None);
+        disk.activate(machine.activation(Activated::ByDriver, &[], &[]))
+            .unwrap();
+        let mut alone = Alone {
+            server,
+            disk,
+            machine,
+        };
+        let mut wanted: Vec<u64> = (0..DISK / SECTOR)
+            .map(|at| match at {
+                100..400 | 16391 => 5,
+                _ => 0,
+            })
+            .collect();
+        let write = |alone: &Alone, wanted: &mut Vec<u64>, sector: u64, number: u64| {
+            let user = alone.machine.user(0);
+            let data = [stamp(sector, number), stamp(sector + 1, number)].concat();
+            user.memory.write_slice(&data, user.at(DATA)).unwrap();
+            let chain = [header, (DATA, 1024, 0), status];
+            assert_eq!(alone.ask(1, sector, &chain), Some(1));
+            wanted[sector as usize..][..2].fill(number);
+        };
+        // Over handed-over sectors, over their edge, and where nothing was.
+        for (sector, number) in [(200, 6), (399, 7), (5000, 8)] {
+            write(&alone, &mut wanted, sector, number);
+        }
+        let kept = alone.disk.kept().unwrap();
+
+        let (mut from, mut run, mut copied) = (0, Vec::new(), vec![0; wanted.len()]);
+        while let Some(start) = kept.written_from(from, &mut run).unwrap() {
+            for (index, data) in run.as_chunks::<512>().0.iter().enumerate() {
+                let at = start as usize + index;
+                assert!(
+                    *data == stamp(at as u64, wanted[at]),
+                    "sector {at} is copied"
+                );
+                copied[at] = wanted[at];
+            }
+            from = start + run.len() as u64 / SECTOR;
+        }
+        assert!(copied == wanted, "a full copy has all of them");
+
+        if ahead {
+            std::thread::scope(|scope| {
+                let ahead = scope.spawn(|| kept.settle_ahead());
+                let mut number = 0;
+                while !ahead.is_finished() {
+                    number += 1;
+                    drop(kept.shut().seal(number));
+                    kept.let_go(number);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                ahead.join().unwrap().unwrap();
+            });
+            assert!(alone.server.stand_in.written.load(Ordering::SeqCst) > 0);
+        }
+        for (sector, number) in [(200, 9), (300, 10), (6000, 11)] {
+            write(&alone, &mut wanted, sector, number);
+        }
+        alone.disk.quiesce().unwrap();
+        alone.disk.settle().unwrap();
+        for (at, number) in wanted.iter().enumerate() {
+            let holds = alone.server.sector(at as u64);
+            assert!(
+                holds == stamp(at as u64, *number),
+                "sector {at}, settled ahead: {ahead}"
+            );
+        }
+        // The same for the worker's way, from what the keeper has alone.
+        settle(
+            alone.server.storage(),
+            VolumeName::from(VOLUME),
+            BlockName::from("data"),
+            &copy.data,
+            &copy.map,
+        )
+        .unwrap();
+        for at in [100, 200, 399, SECTORS + 7] {
+            assert!(alone.server.sector(at) == stamp(at, 5), "sector {at}");
+        }
+    }
+}

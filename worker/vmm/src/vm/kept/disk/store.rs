@@ -234,14 +234,21 @@ impl Store {
     }
 
     /// Begins the way back while the machine goes on: what is written from now on is noted by itself. Returns what was
-    /// written before.
+    /// written before, since the machine began to be kept.
     pub fn begin_back(&self) -> Map {
         let mut told = locked(&self.told);
         told.back = Some(Back {
             since: Map::new(self.sectors),
             first: None,
         });
-        self.map.copy()
+        // What a keeper handed over is as much missing in the volume as what this vmm wrote.
+        let before = Map::new(self.sectors);
+        let mut at = 0;
+        while let Some((_, start, upto)) = self.next_written(at, self.sectors) {
+            before.set(start, upto - start);
+            at = upto;
+        }
+        before
     }
 
     /// Whether everything written before the way back began is in a confirmed save.
