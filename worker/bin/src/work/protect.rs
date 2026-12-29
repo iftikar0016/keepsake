@@ -482,7 +482,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// The open connections of a machine as they were last told or written down here.
-    fn noted_flows(&self, id: &MachineId) -> Option<crate::proto::CarryRequest> {
+    pub(super) fn noted_flows(&self, id: &MachineId) -> Option<crate::proto::CarryRequest> {
         let told = lock(&self.kept_flows).get(id).cloned();
         told.or_else(|| {
             let bytes = durable::read_kept(&self.flows_of(id)).ok()??;
