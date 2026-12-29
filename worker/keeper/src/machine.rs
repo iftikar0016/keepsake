@@ -1,5 +1,8 @@
 //! One machine as its keeper has it while it runs: who may speak for it, its newest save, and since when it is silent.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -319,11 +322,10 @@ impl Machine {
         let of = Arc::downgrade(&machine);
         let free = back.free.clone();
         let settler = std::thread::spawn(move || {
-            for settling in settling {
-                if let Err(error) = settling.run() {
-                    give_up(&of, &free, &error.into());
-                    return;
-                }
+            // What still waits is let go before anything else: whoever waits for that may hold the machine.
+            let failed = settling.into_iter().find_map(|it| it.run().err());
+            if let Some(error) = failed {
+                give_up(&of, &free, &error.into());
             }
         });
         let of = Arc::downgrade(&machine);
@@ -339,11 +341,9 @@ impl Machine {
                 }
                 Ok(())
             };
-            for order in work {
-                if let Err(error) = follow(order) {
-                    give_up(&of, &free, &error);
-                    break;
-                }
+            let failed = work.into_iter().find_map(|order| follow(order).err());
+            if let Some(error) = failed {
+                give_up(&of, &free, &error);
             }
             drop(follow);
             let _ = settler.join();
