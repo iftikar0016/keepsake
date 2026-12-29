@@ -683,6 +683,38 @@ fn ask(at: &str, ask: &Ask) -> (Kind, Vec<u8>) {
     (head.kind, body)
 }
 
+/// A server comes back, its keeper before its worker: what it claimed then, nobody would run, and it would keep the other server
+/// from it. The keeper whose worker listens claims, though it is second in line; the first does so too once its worker is there.
+#[test]
+fn a_keeper_claims_only_while_its_worker_listens() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let options = ["--half-mb", "2", "--closed-ms", "100", "--started-ms", "0"];
+    let cluster = Cluster::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let monitor = cluster.begin("one");
+    cluster.goes_on("the beginning");
+    let mut watch = cluster.client(2).watch().unwrap();
+    monitor.kill();
+    cluster.servers[0].lock().unwrap().kill();
+    let start = Instant::now();
+    let gone = watch.hear().unwrap();
+    assert_eq!((gone.machine.as_str(), gone.term), ("m", 2));
+    assert!(start.elapsed() < ms(3000), "{:?}", start.elapsed());
+    let state = cluster.client(1).state().unwrap();
+    assert_eq!(
+        state[0].promised_to, "c",
+        "the first in line claimed nothing"
+    );
+    // Its worker is gone, and the claim waits for a monitor for nothing. The other one's comes.
+    drop(watch);
+    cluster.servers[2].lock().unwrap().kill();
+    cluster.start(0);
+    sleep(ms(300));
+    let state = cluster.client(1).state().unwrap();
+    assert_eq!(state[0].promised_to, "c", "nobody listens, nobody claims");
+    assert!(cluster.client(0).watch().is_ok());
+}
+
 /// The end of being kept, on three keepers of which some are away: nobody goes on from what is over, and nobody takes for over
 /// what goes on.
 #[test]

@@ -7,7 +7,7 @@ use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,6 +54,8 @@ pub struct Keeper {
     /// One machine at a time ends or begins to be kept.
     ending: Mutex<()>,
     watchers: Mutex<Vec<UnixStream>>,
+    /// How many connections there are on which a worker waits to be told of claims.
+    watching: AtomicUsize,
 }
 
 /// Reads back everything, then listens. Returns only when something fails that all machines need.
@@ -65,6 +67,7 @@ pub fn serve(options: Options) -> Result<()> {
         machines: Mutex::default(),
         ending: Mutex::default(),
         watchers: Mutex::default(),
+        watching: AtomicUsize::new(0),
         options,
     });
     keeper.read_back()?;
@@ -559,6 +562,7 @@ impl Keeper {
     // What this server's worker asks.
 
     fn hear_worker(self: &Arc<Self>, mut stream: UnixStream) {
+        let mut watches = false;
         while let Ok((head, blocks)) = read(&mut stream, STRANGER, || ()) {
             let ask = body(&head, &blocks).and_then(|body| Ok(said::<Ask>(body)?));
             let answer = match ask {
@@ -566,6 +570,9 @@ impl Keeper {
                     // Its answers come as they happen.
                     if let Ok(watcher) = stream.try_clone() {
                         self.watch(watcher);
+                        if !std::mem::replace(&mut watches, true) {
+                            self.watching.fetch_add(1, Ordering::AcqRel);
+                        }
                     }
                     continue;
                 }
@@ -578,6 +585,9 @@ impl Keeper {
             if stream.write_all(&says(Kind::Answer, 0, &answer)).is_err() {
                 break;
             }
+        }
+        if watches {
+            self.watching.fetch_sub(1, Ordering::AcqRel);
         }
         let _ = stream.shutdown(Shutdown::Both);
     }
@@ -682,7 +692,8 @@ impl Keeper {
                 again = at + self.options.times.silence.as_millis() as u64;
             }
             last = at;
-            if at < again {
+            // Without a worker nobody here would go on with a machine: a claim would only keep the other keeper from it.
+            if at < again || self.watching.load(Ordering::Acquire) == 0 {
                 continue;
             }
             let machines: Vec<_> = lock(&self.machines).values().cloned().collect();
