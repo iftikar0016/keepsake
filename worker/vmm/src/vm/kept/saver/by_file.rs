@@ -1,7 +1,8 @@
 //! Saves a machine as a file says, for measuring on a server whose worker cannot protect one yet: its devices are left out.
 //!
 //! The file that VIRTAX_KEPT names says "off", or "LEAST_US MOST_US STILL ring|quiet KEEPER KEEPER KEEPER". With `ring` the
-//! bell rings all the time, as if the machine never stopped talking. Told "off", it writes its figures beside the file.
+//! bell rings all the time, as if the machine never stopped talking. It says so beside the
+//! file once all three have the machine, and as it is told "off" it writes there how it went from then on.
 
 use std::time::{Duration, Instant};
 
@@ -63,6 +64,10 @@ pub fn listen(vm: &std::sync::Arc<kvm_ioctls::VmFd>, guest: &GuestMemoryMmap, st
             let figures = Saver::start(subject, &kept).and_then(|saver| {
                 let protected = saver.protected(Duration::from_secs(60));
                 let took = began.elapsed().as_secs_f64();
+                while saver.now().whole.len() < 3 && read() == order {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                std::fs::write(orders.with_extension("ready"), "")?;
                 let (first, from) = (saver.now(), Instant::now());
                 while read() == order {
                     let until = Instant::now() + Duration::from_millis(50);
