@@ -185,6 +185,8 @@ struct Busy {
     packets: Vec<Packet>,
     /// Sealed, and held back until their save is confirmed.
     held: Vec<(u64, Packet)>,
+    /// A save that is not open was taken.
+    closed: bool,
 }
 
 /// A device that writes the machine's memory as a vmm's own device does, and is told to write to a disk or to send packets.
@@ -226,6 +228,16 @@ impl Scribbler {
                 });
             } else {
                 let said = self.outside.said.fetch_add(1, Ordering::Relaxed);
+                if !busy.closed {
+                    // Out at once, and in no save: nobody may go on from any that a keeper has.
+                    let mut keepers = self.outside.keepers.iter();
+                    if keepers.any(|keeper| keeper.goes_on()) {
+                        let wrong = format!("{said} goes out at once, and a save does not know it");
+                        lock(&self.outside.wrong).push(wrong);
+                    }
+                    lock(&self.outside.heard).push(said);
+                    continue;
+                }
                 busy.packets.push(Packet {
                     net: 0,
                     data: said.to_le_bytes().to_vec(),
@@ -243,8 +255,13 @@ impl Shut for Closed<'_> {
         Positions::default()
     }
 
-    fn seal(&mut self, save: u64) -> Sealed {
+    fn seal(&mut self, save: u64, open: bool) -> Sealed {
         let packets = std::mem::take(&mut self.0.packets);
+        assert!(
+            !open || !self.0.closed,
+            "an open save after one that is not"
+        );
+        self.0.closed = !open;
         self.0
             .held
             .extend(packets.iter().map(|packet| (save, packet.clone())));
@@ -374,7 +391,11 @@ impl Running {
                 let devices = [true, false].map(|disk| {
                     Arc::new(Scribbler {
                         disk,
-                        busy: Mutex::default(),
+                        // One that goes on from a save holds everything back from its first word on.
+                        busy: Mutex::new(Busy {
+                            closed: from.is_some(),
+                            ..Busy::default()
+                        }),
                         outside: outside.clone(),
                     })
                 });
@@ -942,7 +963,7 @@ fn what_is_written_as_a_page_is_watched_again_is_found() {
     const LOOKED_AT: usize = 5 << 20;
     let machine = machine(&SELDOM, None);
     let memory = Arc::new(Memory::new(&machine.guest, 0).expect("room"));
-    let mut finder = Finder::start(machine.vm.clone(), memory.clone(), 2).expect("it starts");
+    let mut finder = Finder::start(machine.vm.clone(), memory.clone(), 2, true).expect("it starts");
     let stopper = machine.processors.stopper();
     let mut copy = memory_of(&machine.guest).concat();
     machine.gate.set(Wanted::Run);

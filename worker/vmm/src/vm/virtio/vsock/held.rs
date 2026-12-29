@@ -113,7 +113,10 @@ impl Shut for Shuttered<'_> {
         self.closed.positions()
     }
 
-    fn seal(&mut self, save: u64) -> Sealed {
+    fn seal(&mut self, save: u64, open: bool) -> Sealed {
+        if open {
+            return Sealed::default();
+        }
         let mut said = lock(&self.held.said);
         if !said.back {
             said.back = true;

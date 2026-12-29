@@ -283,7 +283,10 @@ impl Shut for Closed<'_> {
         Vec::new()
     }
 
-    fn seal(&mut self, save: u64) -> Sealed {
+    fn seal(&mut self, save: u64, open: bool) -> Sealed {
+        if open {
+            return Sealed::default();
+        }
         let mut back = lock(&self.console.out.shared.back);
         back.bell = Some(self.console.bell.clone());
         let open = std::mem::take(&mut back.open);
@@ -462,9 +465,10 @@ mod tests {
         let console = Console::new(output, Bell::default(), Arc::default());
         let mut say = |bytes: &[u8]| out.write_all(bytes).expect("a write is taken");
         say(b"a");
-        let _ = console.shut().seal(1);
+        let _ = console.shut().seal(1, true);
+        let _ = console.shut().seal(1, false);
         say(b"b");
-        let _ = console.shut().seal(2);
+        let _ = console.shut().seal(2, false);
         say(b"c");
         assert_eq!(
             written.taken(),

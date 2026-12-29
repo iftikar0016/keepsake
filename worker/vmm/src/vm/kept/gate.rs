@@ -41,6 +41,12 @@ pub trait Kept: Send + Sync {
         Ok(None)
     }
 
+    /// Whether nothing that the device was told before the first save that is not open is still on its way to the outside. The
+    /// machine is protected only then: from there on its volumes stand still.
+    fn still(&self) -> bool {
+        true
+    }
+
     /// While the machine goes on and is still being saved: begins what `Backend::settle` does, so that little is left for it
     /// and the machine stands still only shortly as it is protected no more. Takes as long as what was written takes.
     fn settle_ahead(&self) -> anyhow::Result<()> {
@@ -61,7 +67,10 @@ pub trait Shut {
 
     /// Closes what the device was told to send and to write since the save before: `save` carries it. The packets stay with
     /// the device too, until `Kept::let_go`. The writes' `disk` and the packets' `net` are left 0: the saver numbers them.
-    fn seal(&mut self, _save: u64) -> Sealed {
+    ///
+    /// An `open` save changes nothing for the outside: what the machine says goes out at once, and what it writes goes to its
+    /// volumes too. From the first one on that is not open everything is held back. No open one follows that.
+    fn seal(&mut self, _save: u64, _open: bool) -> Sealed {
         Sealed::default()
     }
 }

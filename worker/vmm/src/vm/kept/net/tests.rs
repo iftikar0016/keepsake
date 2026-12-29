@@ -126,17 +126,17 @@ fn a_packet_waits_for_the_save_that_knows_of_it() {
     assert!(!outbox.put(0, packet(1, 60)), "nothing is held back yet");
     write();
     assert_eq!(numbers(&mut world), [1]);
-    assert!(outbox.seal(7).is_empty(), "it is out already");
+    assert!(outbox.seal(7, false).is_empty(), "it is out already");
     assert!(outbox.put(0, packet(2, 60)));
     assert!(outbox.put(0, packet(3, 60)));
     outbox.confirmed(7);
     write();
     assert_eq!(numbers(&mut world), [0; 0], "no save knows of these");
-    let sealed = outbox.seal(8);
+    let sealed = outbox.seal(8, false);
     assert_eq!(sealed.len(), 2);
     assert_eq!(sealed[1].data, packet(3, 60));
     assert!(outbox.put(0, packet(4, 60)));
-    let _ = outbox.seal(9);
+    let _ = outbox.seal(9, false);
     assert!(outbox.put(0, packet(5, 60)));
     write();
     assert_eq!(
@@ -167,7 +167,11 @@ fn what_the_save_before_said_goes_out_with_the_first_save_here() {
     assert!(outbox.put(0, packet(1, 60)));
     write();
     assert_eq!(numbers(&mut world), [0; 0], "nothing here is confirmed yet");
-    let sealed: Vec<_> = outbox.seal(42).into_iter().map(|said| said.data).collect();
+    let sealed: Vec<_> = outbox
+        .seal(42, false)
+        .into_iter()
+        .map(|said| said.data)
+        .collect();
     assert_eq!(sealed, [packet(10, 60), packet(11, 60), packet(1, 60)]);
     write();
     assert_eq!(numbers(&mut world), [0; 0]);
@@ -183,9 +187,13 @@ fn more_packets_than_a_save_takes_are_left_out_of_it_whole() {
     for number in 0..5 {
         outbox.put(0, packet(number, 60_000));
     }
-    assert!(outbox.seal(1).is_empty());
+    assert!(outbox.seal(1, false).is_empty());
     outbox.put(0, packet(9, 60_000));
-    assert_eq!(outbox.seal(2).len(), 1, "the next save has its own again");
+    assert_eq!(
+        outbox.seal(2, false).len(),
+        1,
+        "the next save has its own again"
+    );
 }
 
 /// A tap that takes no more makes nobody wait, loses nothing and changes no order.
@@ -197,7 +205,7 @@ fn a_full_tap_is_written_on_once_it_has_room() {
     for number in 0..2000 {
         outbox.put(0, packet(number, 1500));
     }
-    let _ = outbox.seal(1);
+    let _ = outbox.seal(1, false);
     outbox.confirmed(1);
     outbox.write(&taps, &wakes);
     let mut came = Vec::new();
@@ -286,7 +294,7 @@ fn a_shut_device_leaves_the_machine_alone() {
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!((send_used(&memory), receive.used()), (used, 0));
     assert_eq!(shut.positions(), standing);
-    assert_eq!(shut.seal(1).packets.len(), 1);
+    assert_eq!(shut.seal(1, false).packets.len(), 1);
     assert!(!bell.answered());
     drop(shut);
     receive.until_used(2);
@@ -336,7 +344,7 @@ fn a_full_outbox_has_the_machine_wait() {
         usize::from(said) * 60_000 >= MOST,
         "and not before the limit"
     );
-    let _ = kept.shut().seal(1);
+    let _ = kept.shut().seal(1, false);
     kept.let_go(1);
     let until = Instant::now() + Duration::from_secs(5);
     while came < said - 1 {

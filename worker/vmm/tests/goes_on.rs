@@ -196,7 +196,7 @@ impl Saver {
         self.state_us.push(us(reading));
         let mut writes = Vec::new();
         for (device, shut) in &mut shuts {
-            let sealed = shut.seal(self.number);
+            let sealed = shut.seal(self.number, false);
             if matches!(device.part, Part::Disk { .. }) {
                 writes.extend(
                     sealed
@@ -639,7 +639,11 @@ fn a_machine_that_was_gone_for_hours_has_the_right_time() {
     };
     let began = Instant::now();
     while !went_on() {
-        assert!(began.elapsed() < Duration::from_secs(20), "it stands still");
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "it stands still: {:?}, and before {before:?}",
+            trial.heard.workers.lock().unwrap()
+        );
         std::thread::sleep(Duration::from_millis(5));
         let save = saver.take(false).unwrap();
         keeper.lay_down(&save);

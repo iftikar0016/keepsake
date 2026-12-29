@@ -125,9 +125,9 @@ impl Shut for Closed<'_> {
         self.queues.iter().map(|held| position(held)).collect()
     }
 
-    fn seal(&mut self, save: u64) -> Sealed {
+    fn seal(&mut self, save: u64, open: bool) -> Sealed {
         Sealed {
-            packets: self.outbox.seal(save),
+            packets: self.outbox.seal(save, open),
             ..Sealed::default()
         }
     }
@@ -152,7 +152,7 @@ pub struct Net {
 
 impl Net {
     /// A net on the open queues of a tap that the device before it hands on. With `holding` nothing the machine says goes out
-    /// before the save after it is confirmed; without, everything goes out at once until the first save.
+    /// before the save after it is confirmed; without, everything goes out at once until the first save that is not open.
     pub fn new(
         mac: Mac,
         largest: u16,

@@ -234,7 +234,7 @@ pub struct Open {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Opened {
-    /// The newest save the keeper has, if it has the machine whole. The monitor goes on right after it when it can: when it
+    /// The newest save the keeper has, open or not, if it has the machine whole. The monitor goes on right after it when it can: when it
     /// is the one the monitor's machine went on from, or one of its own it still has at hand. Otherwise a full copy comes
     /// first.
     /// One of the monitor's own term that it never took is another monitor's: this one was started twice, and ends.
@@ -316,7 +316,7 @@ pub struct Begin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
-    /// The newest save this keeper has whole.
+    /// The newest save this keeper has whole, unless that is an open one.
     Promised {
         newest: Option<At>,
         /// It forgot the machine, and has no whole copy since: everything up to this save is in the volumes.
@@ -368,6 +368,7 @@ pub struct Kept {
     pub promised: u64,
     pub promised_to: String,
     pub newest: Option<At>,
+    /// The machine can go on from that one.
     pub whole: bool,
     pub connected: bool,
     /// Since the last word from its monitor, in milliseconds.
@@ -420,6 +421,9 @@ pub struct SaveHead {
     /// The guest began anew: just before this save's pages, all of its memory was zeros. Its disks go on as they are. So a
     /// reboot is a save like any other, and there is never a moment without a whole copy.
     pub wiped: bool,
+    /// The machine only begins to be protected: what it says goes out at once, and its disks write to its volumes. Nobody goes
+    /// on from this save, and a machine that ends now starts from its volumes. None that follows one that is not open is.
+    pub open: bool,
 }
 
 const SAVE_HEAD: usize = 88;
@@ -466,7 +470,7 @@ pub fn save(
         count as u32,
         writes.len() as u32,
         packets.len() as u32,
-        u32::from(head.wiped),
+        u32::from(head.wiped) | u32::from(head.open) << 1,
     ] {
         out.extend_from_slice(&value.to_le_bytes());
     }
@@ -551,6 +555,7 @@ impl<'a> Save<'a> {
                 taken: u64_at(head, 32),
                 held_us: u32_at(head, 40),
                 wiped: u32_at(head, 60) & 1 != 0,
+                open: u32_at(head, 60) & 2 != 0,
             },
             state,
             pages,
@@ -719,6 +724,7 @@ mod tests {
                 taken: 1 << 60,
                 held_us: 512,
                 wiped: true,
+                open: true,
             },
             b"thirteen byte",
             &[&first, &[], &second],
@@ -767,6 +773,7 @@ mod tests {
                 taken: 1 << 60,
                 held_us: 512,
                 wiped: true,
+                open: true,
             }
         );
         assert_eq!(read.state, b"thirteen byte");
