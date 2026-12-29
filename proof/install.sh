@@ -33,7 +33,7 @@ there() { # there NAME AT: on a server, in the directory with the programs. Only
   sudo systemctl stop "${units[@]}"; sudo pkill -x virtax-vmm || true
   for program in virtax-*; do [ ! -e "/usr/local/bin/$program" ] || sudo install -m 755 "$program" /usr/local/bin/; done
   # Control nodes choose another leader sooner than after the usual second, so that a takeover does not wait for one.
-  for program in control worker ingress; do sudo sh -c "f=/etc/virtax/$program.toml; [ ! -f \$f ] || grep -q '^elect_after' \$f || sed -i '/^\[common\]/a elect_after = 0.15' \$f"; done
+  for program in control worker ingress; do sudo sh -c "f=/etc/virtax/$program.toml; [ ! -f \$f ] || sed -i -e '/^elect_after/d' -e '/^\[common\]/a elect_after = 0.1' \$f"; done
   if [ "$1" != - ]; then
     sudo install -m 755 virtax-keeper /usr/local/bin/; sudo install -m 644 virtax-keeper.service /etc/systemd/system/
     echo "KEEPER_ARGS=--name $1 --listen $2:7410" | sudo tee /etc/virtax/keeper.env > /dev/null
