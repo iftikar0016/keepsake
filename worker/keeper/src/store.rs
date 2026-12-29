@@ -129,7 +129,41 @@ pub struct Past {
     pub left: Vec<String>,
 }
 
+/// How many of them are remembered.
+const PASTS: usize = 16;
+
+impl Past {
+    /// Notes one more, and lets old ones go. Two keepers noted every token that was ever in use, so that nothing goes on
+    /// under one that this keeper no longer knows. What is still needed is what a keeper that is away has to be told before it
+    /// can join again: that the token it has is over. That is the oldest one it was not told of, since it got none after it.
+    fn note(all: &mut Vec<Self>, one: Self) {
+        all.push(one);
+        while all.len() > PASTS {
+            let told_before = |at: usize| {
+                let left = &all[at].left;
+                left.iter()
+                    .all(|to| all[..at].iter().any(|before| before.left.contains(to)))
+            };
+            let Some(at) = (0..all.len()).find(|at| told_before(*at)) else {
+                break;
+            };
+            all.remove(at);
+        }
+    }
+}
+
 impl About {
+    /// The machine begins to be kept again, under another token.
+    pub fn begin_again(&mut self, token: &str, keepers: &[Keeper]) {
+        let token = std::mem::replace(&mut self.token, token.to_owned());
+        let left = std::mem::take(&mut self.left);
+        Past::note(&mut self.past, Past { token, left });
+        self.keepers = keepers.to_vec();
+        (self.term, self.to) = (0, String::new());
+        self.ended = false;
+        self.forgotten = None;
+    }
+
     #[must_use]
     pub fn promise(&self) -> Promise {
         Promise {
@@ -448,4 +482,32 @@ impl Store {
 #[must_use]
 pub fn word(kind: Kind, number: u64) -> Vec<u8> {
     frame(kind, number, &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Past;
+
+    #[test]
+    fn what_a_keeper_that_is_away_has_to_be_told_is_never_let_go() {
+        let mut all = Vec::new();
+        for number in 0..1000 {
+            let left = match number {
+                0..10 => vec![],
+                10..50 => vec!["b".to_owned()],
+                50..60 => vec!["b".to_owned(), "c".to_owned()],
+                _ => vec!["c".to_owned()],
+            };
+            let token = number.to_string();
+            Past::note(&mut all, Past { token, left });
+            assert!(all.len() <= 16);
+        }
+        let first = |of: &str| {
+            let mut left = all
+                .iter()
+                .filter(|past| past.left.iter().any(|to| to == of));
+            left.next().map(|past| past.token.as_str())
+        };
+        assert_eq!((first("b"), first("c")), (Some("10"), Some("50")));
+    }
 }

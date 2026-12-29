@@ -731,6 +731,11 @@ impl Keeper {
                             }
                         }
                         self.tell_forgotten(Some(&machine));
+                        let there = self.machine(&machine).map(|there| there.known.now());
+                        // Under a token without a term nothing ever ran.
+                        if there.is_some_and(|there| there.token != begin.token && there.term > 0) {
+                            self.two_forgot(&machine)?;
+                        }
                         self.begin(&machine, &begin.token, &begin.keepers, false)?
                     }
                     None => self

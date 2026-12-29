@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::disk::{Blocks, Place};
 use crate::rules::{self, Opens};
-use crate::store::{Files, Frame, Free, Journal, Known, Order, Past, Settling, Shape, Store};
+use crate::store::{Files, Frame, Free, Journal, Known, Order, Settling, Shape, Store};
 use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, says};
 
 /// The last saves stay in memory up to this size, for a keeper that is a few behind.
@@ -931,17 +931,7 @@ impl Machine {
             self.known.now().forgotten.is_some(),
             "it is still kept under another token"
         );
-        self.change(&mut held, |about| {
-            let before = std::mem::replace(&mut about.token, token.to_owned());
-            about.past.push(Past {
-                token: before,
-                left: std::mem::take(&mut about.left),
-            });
-            about.keepers = keepers.to_vec();
-            (about.term, about.to) = (0, String::new());
-            about.ended = false;
-            about.forgotten = None;
-        })?;
+        self.change(&mut held, |about| about.begin_again(token, keepers))?;
         if let Some(before) = held.connection.take() {
             let _ = before.stream.shutdown(Shutdown::Both);
         }
