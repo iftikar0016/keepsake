@@ -1386,6 +1386,8 @@ struct Shared<C, P> {
     /// followed, and the open connections their workers last told.
     followed_kept: Mutex<BTreeSet<MachineId>>,
     kept_flows: Mutex<BTreeMap<MachineId, crate::proto::CarryRequest>>,
+    /// Held while they are written down.
+    noting_flows: Mutex<()>,
     /// Closed when this worker's stop begins: from then on it ends no vmm and
     /// holds no machine still anew.
     gate: Arc<stopping::Gate>,
@@ -4011,6 +4013,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 watched: Mutex::default(),
                 followed_kept: Mutex::default(),
                 kept_flows: Mutex::default(),
+                noting_flows: Mutex::default(),
             }),
             slots: BTreeMap::new(),
             asks: BTreeMap::new(),

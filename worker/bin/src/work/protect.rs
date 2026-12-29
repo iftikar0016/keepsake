@@ -73,6 +73,25 @@ fn volumes_of(wanted: &Machine) -> Vec<VolumeName> {
         .collect()
 }
 
+/// The open connections of machine `id`, which runs on `node`, as they are told to others and written down.
+fn carried(
+    id: &MachineId,
+    node: &NodeName,
+    nets: &[(String, std::net::Ipv4Addr, virtax_network::Scope)],
+    connections: crate::proto::Connections,
+) -> crate::proto::CarryRequest {
+    crate::proto::CarryRequest {
+        machine: id.0.clone(),
+        from: node.0.clone(),
+        connections: Some(connections),
+        left_behind_ms: u64::try_from(LEFT_BEHIND.as_millis()).unwrap_or(u64::MAX),
+        addresses: nets
+            .iter()
+            .map(|(_, address, _)| address.to_string())
+            .collect(),
+    }
+}
+
 /// Whether another worker went on with machine `id`, so that whatever `node` still has of it is nobody's.
 pub(super) fn superseded(state: &State, id: &MachineId, node: &NodeName) -> bool {
     state.machines.get(id).is_some_and(|machine| {
@@ -302,30 +321,36 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let shared = Arc::clone(self);
         tokio::spawn(async move {
             let node = shared.node();
-            let over = TakeOver {
-                machine: id.clone(),
-                from,
-                to: node.clone(),
-                term,
+            let placed = || {
+                let placed = shared.parts.cluster.placed_where(&id);
+                placed.and_then(|(on, _)| on)
             };
             let since = Instant::now();
             while since.elapsed() < TAKING_OVER {
-                if shared
-                    .parts
-                    .cluster
-                    .placed_where(&id)
-                    .is_some_and(|(on, _)| on.as_ref() == Some(&node))
-                {
+                // The cluster knows best where the machine is: the server that fell silent may have claimed it and never
+                // come to run it.
+                let on = placed();
+                if on.as_ref() == Some(&node) {
                     shared.look_at_once(&id);
                     return;
                 }
-                match shared.parts.cluster.take_over(over.clone()).await {
+                let over = TakeOver {
+                    machine: id.clone(),
+                    from: on.clone().unwrap_or_else(|| from.clone()),
+                    to: node.clone(),
+                    term,
+                };
+                match shared.parts.cluster.take_over(over).await {
                     Ok(Ok(())) => {
                         tracing::warn!(%id, term, agreed_ms = since.elapsed().as_millis(), "the machine goes on here");
                         shared.look_at_once(&id);
                         return;
                     }
                     Ok(Err(why)) => {
+                        // Refused for where this worker's view had the machine, maybe: then it is asked again with a newer one.
+                        if shared.parts.cluster.seen_agreed().await && placed() != on {
+                            continue;
+                        }
                         tracing::warn!(%id, term, "the machine does not go on here: {why}");
                         return;
                     }
@@ -384,6 +409,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Ok(Answer::State { machines }) = self.keeper(&Ask::State).await else {
             return;
         };
+        self.forget_flows(&self.parts.cluster.state());
         let node = self.node();
         let stray = |state: &State| -> Vec<MachineId> {
             machines
@@ -419,6 +445,73 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    fn flows_of(&self, id: &MachineId) -> PathBuf {
+        self.parts.paths.held.with_file_name("flows").join(&id.0)
+    }
+
+    /// Notes the open connections of a kept machine here, on the disk too: after a power cut of every server nobody has them
+    /// in memory any more, and any of the three may be the one that goes on.
+    fn note_flows(self: &Arc<Self>, id: &MachineId, request: crate::proto::CarryRequest) {
+        let now = request.connections.clone();
+        let before = lock(&self.kept_flows).insert(id.clone(), request);
+        if before.is_some_and(|before| before.connections == now) {
+            return;
+        }
+        let (shared, id) = (Arc::clone(self), id.clone());
+        tokio::task::spawn_blocking(move || {
+            // One after the other, and each writes what is newest by then.
+            let _one = lock(&shared.noting_flows);
+            let Some(newest) = lock(&shared.kept_flows).get(&id).cloned() else {
+                return;
+            };
+            let at = shared.flows_of(&id);
+            let written = std::fs::create_dir_all(at.with_file_name(""))
+                .map_err(durable::NotKept::Unchanged)
+                .and_then(|()| {
+                    durable::replace(
+                        &durable::Disk,
+                        &at,
+                        &prost::Message::encode_to_vec(&newest),
+                        durable::Keeping::Synced,
+                    )
+                });
+            if let Err(error) = written {
+                tracing::warn!(%id, "the machine's open connections are not written down here: {error}");
+            }
+        });
+    }
+
+    /// The open connections of a machine as they were last told or written down here.
+    fn noted_flows(&self, id: &MachineId) -> Option<crate::proto::CarryRequest> {
+        let told = lock(&self.kept_flows).get(id).cloned();
+        told.or_else(|| {
+            let bytes = durable::read_kept(&self.flows_of(id)).ok()??;
+            prost::Message::decode(&bytes[..]).ok()
+        })
+    }
+
+    /// Removes what was written down of the connections of machines that are kept here no more.
+    fn forget_flows(&self, state: &State) {
+        let node = self.node();
+        let Ok(files) = std::fs::read_dir(self.flows_of(&MachineId::from("-")).with_file_name(""))
+        else {
+            return;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let id = name.to_string_lossy();
+            let id = MachineId::from(id.split('.').next().unwrap_or_default());
+            let kept = state
+                .machines
+                .get(&id)
+                .and_then(|machine| machine.protected.as_ref())
+                .is_some_and(|kept| kept.keepers.contains(&node));
+            if !kept && !self.is_kept_here(&id) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+
     /// Tells the other two keepers' workers of the open connections of each protected machine here, for as long as this
     /// worker works: they are nowhere else, and without them what the machine sends on one is dropped after a takeover.
     pub(super) async fn tell_flows(self: Arc<Self>) {
@@ -436,6 +529,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 let Ok(Some(connections)) = self.connections_on(&nets) else {
                     continue;
                 };
+                self.note_flows(id, carried(id, &node, &nets, connections.clone()));
                 for to in kept.keepers.iter().filter(|to| **to != node) {
                     let key = (id.clone(), to.clone());
                     if told.get(&key).is_some_and(|(before, at)| {
@@ -468,22 +562,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .cluster
             .peer(to)
             .with_context(|| format!("{to} is not known here"))?;
-        let telling = peer.carry(crate::proto::CarryRequest {
-            machine: id.0.clone(),
-            from: self.node().0,
-            connections: Some(connections),
-            left_behind_ms: u64::try_from(LEFT_BEHIND.as_millis()).unwrap_or(u64::MAX),
-            addresses: nets
-                .iter()
-                .map(|(_, address, _)| address.to_string())
-                .collect(),
-        });
+        let telling = peer.carry(carried(id, &self.node(), nets, connections));
         tokio::time::timeout(Duration::from_secs(1), telling).await??;
         Ok(())
     }
 
     /// Keeps the connections of a machine this worker's keeper keeps, as the worker it runs on tells them. Whether it is one.
-    pub(super) fn keeps_flows(&self, id: &MachineId, request: &crate::proto::CarryRequest) -> bool {
+    pub(super) fn keeps_flows(
+        self: &Arc<Self>,
+        id: &MachineId,
+        request: &crate::proto::CarryRequest,
+    ) -> bool {
         let state = self.parts.cluster.state();
         let ours = state.machines.get(id).is_some_and(|machine| {
             machine
@@ -496,7 +585,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     .is_some_and(|kept| kept.keepers.contains(&self.node()))
         });
         if ours {
-            lock(&self.kept_flows).insert(id.clone(), request.clone());
+            self.note_flows(id, request.clone());
         }
         ours
     }
@@ -506,7 +595,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     fn point_here(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
         let nets = self.nets_of(id, wanted);
         // Left there: a start that fails is tried again.
-        let told = lock(&self.kept_flows).get(id).cloned();
+        let told = self.noted_flows(id);
         if let (Some(network), Some(told)) = (&self.parts.network, told) {
             let addresses = super::redirect::carried_for(id, &told.from, &told.addresses, &nets);
             let public = told
