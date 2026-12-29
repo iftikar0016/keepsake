@@ -26,7 +26,7 @@ pub use shown::{NotShown, Shown};
 pub use state::{
     Host, Still, chips_early, clock_again, clock_set_again, count_from, follow, follow_clock,
     later, msrs_carried, msrs_here, processor_as, restore_chips, restore_processor, run_on,
-    save_chips, save_processor, shown_here, shown_saved, still, were_away,
+    save_chips, save_processor, shown_here, shown_saved, still, were_away, wrote_itself,
 };
 
 pub const ARCHITECTURE: crate::proto::saved::Architecture =

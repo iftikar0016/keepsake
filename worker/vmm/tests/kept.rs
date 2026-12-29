@@ -724,6 +724,65 @@ async fn killed_as_it_begins_to_be_protected_it_starts_anew_or_goes_on() {
     assert!(anew > 2 && on > 2, "each way is to be seen");
 }
 
+/// Two keepers have what a machine's saves said since before it went on elsewhere, the third lost everything and got a full
+/// copy of it as it ran: they have the same, page by page. Whatever changes the machine's memory is in a save.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn what_its_saves_say_is_what_a_full_copy_finds() {
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    trial.protect(&mut monitor, 0).await;
+    for round in 0..6 {
+        let on = round % 3;
+        monitor.program.dies();
+        let claimed = trial.keeper(on).claim(NAME, None, WITHIN).unwrap();
+        monitor = trial.up(Some(trial.kept(&claimed, on))).await;
+        trial.goes_on(&format!("takeover {round}")).await;
+        let lost = (round + 1) % 3;
+        trial.keepers[lost] = Program(Command::new("true").spawn().unwrap());
+        let home = trial.dir.path().join(&trial.named[lost].name);
+        std::fs::remove_dir_all(home.join("data")).unwrap();
+        trial.keepers[lost] = trial.start_keeper(lost);
+        trial.keeper_is_up(lost);
+        let began = Instant::now();
+        loop {
+            let answer = monitor.client.holding(HoldingRequest::default()).await;
+            if let Some(holding_answer::Holding::Busy(busy)) = answer.unwrap().into_inner().holding
+                && busy.kept.is_some_and(|now| now.whole.len() == 3)
+            {
+                break;
+            }
+            assert!(began.elapsed() < WITHIN, "{}", trial.logs());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        trial.goes_on("a keeper got a full copy").await;
+        monitor.program.dies();
+        let has = [0, 1, 2].map(|keeper| {
+            let claimed = trial.keeper(keeper).claim(NAME, None, WITHIN).unwrap();
+            let memory = std::fs::read(claimed.dir.join("memory")).unwrap();
+            (claimed.at, memory)
+        });
+        for (keeper, (at, memory)) in has.iter().enumerate() {
+            let pages = memory.chunks(4096).zip(has[0].1.chunks(4096));
+            let differ: Vec<usize> = pages
+                .enumerate()
+                .filter(|(_, (one, other))| one != other)
+                .map(|(page, _)| page)
+                .collect();
+            assert!(
+                *at == has[0].0 && differ.is_empty(),
+                "round {round}: keeper {keeper} has {at:?}, and other pages than the first: {differ:?}"
+            );
+        }
+        let claimed = trial.keeper(on).claim(NAME, None, WITHIN).unwrap();
+        monitor = trial.up(Some(trial.kept(&claimed, on))).await;
+        trial.goes_on("the comparison").await;
+    }
+    println!("virtax-try: six times three keepers had the same, page by page");
+    drop(monitor.program);
+}
+
 /// Asked all the while its guest starts again and again, its monitor never says that it is not kept.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "as the others"]

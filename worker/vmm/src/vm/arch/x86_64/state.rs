@@ -655,6 +655,16 @@ pub fn count_from(vcpus: &[VcpuFd], state: &saved::State) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// What KVM itself wrote into the machine's memory as its processors were set from `state`, where and how long: the hour that
+/// the machine counts from, each time the MSR is set that says where that is. It is in no log of written pages.
+pub fn wrote_itself(state: &saved::State) -> Vec<(u64, usize)> {
+    const WALL_CLOCK: [u32; 2] = [0x11, 0x4b56_4d00];
+    let msrs = state.processors.iter().flat_map(|one| &one.msrs);
+    msrs.filter(|msr| WALL_CLOCK.contains(&msr.index) && msr.data != 0)
+        .map(|msr| (msr.data, 12))
+        .collect()
+}
+
 /// Tells the machine's clock that its processors were away for a while, so that its kernel does not take the time that went by
 /// for a processor that hangs. A processor whose kernel does not use the clock has nowhere to be told.
 pub fn were_away(vcpus: &[VcpuFd]) {

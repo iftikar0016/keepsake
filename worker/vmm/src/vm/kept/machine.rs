@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use virtax_machine::{Block, Machine, Net};
+use vm_memory::bitmap::Bitmap;
+use vm_memory::{GuestAddress, GuestMemoryBackend};
 
 use super::claim::Claim;
 use super::disk::{Disk, Written};
@@ -183,6 +185,12 @@ impl Built {
         arch::count_from(&self.vcpus, &state)?;
         if gap.is_some() {
             arch::were_away(&self.vcpus);
+        }
+        for (at, length) in arch::wrote_itself(&state) {
+            // It goes into the first save, as what the vmm wrote does. The guest says where it is: maybe not in its memory.
+            if let Ok(written) = self.guest.get_slice(GuestAddress(at), length) {
+                written.bitmap().mark_dirty(0, length);
+            }
         }
         {
             let root = lock(&self.root);

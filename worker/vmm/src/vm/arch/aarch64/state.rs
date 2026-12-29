@@ -204,6 +204,11 @@ pub fn count_from(_vcpus: &[VcpuFd], _state: &saved::State) -> anyhow::Result<()
 
 pub fn were_away(_vcpus: &[VcpuFd]) {}
 
+/// As x86-64's: here KVM writes nothing as a processor is set.
+pub fn wrote_itself(_state: &saved::State) -> Vec<(u64, usize)> {
+    Vec::new()
+}
+
 pub fn restore_processor(
     vcpu: &VcpuFd,
     saved: &saved::Processor,

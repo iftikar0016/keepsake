@@ -48,7 +48,7 @@ mod machine {
         Host, Known, Still, chips_early, clock_again, clock_set_again, count_from, follow,
         follow_clock, later, msrs_carried, msrs_here, processor_as, restore_chips,
         restore_processor, run_on, save_again, save_chips, save_processor, shown_here, shown_saved,
-        still, were_away, whole,
+        still, were_away, whole, wrote_itself,
     };
     use super::{boot as loading, cpu, gic, gic_v2, layout, psci, v2m};
     use crate::fitting::{Boot, InterruptController};
