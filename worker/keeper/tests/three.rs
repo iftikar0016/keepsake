@@ -931,6 +931,13 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
     cluster.start(2);
     cluster.client(0).forget("m").unwrap();
     sleep(ms(5500));
+
+    // A keeper that was away as it began to be kept again joins the others.
+    kill(2);
+    let monitor = again("six");
+    cluster.start(2);
+    whole(2, "the one that was away is never a keeper again");
+    monitor.kill();
 }
 
 /// What a keeper lost it does not say it never had, however often it starts and whoever spoke to it since.

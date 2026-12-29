@@ -293,7 +293,11 @@ impl Keeper {
     }
 
     fn hear_monitor(&self, mut stream: TcpStream, open: &Open) -> Result<()> {
-        let machine = self.machine_or_new(&open.machine, &open.token, &open.keepers, true)?;
+        let known = self.machine(&open.machine);
+        let machine = match known.filter(|known| known.known.now().token == open.token) {
+            Some(known) => known,
+            None => self.begin(&open.machine, &open.token, &open.keepers, true)?,
+        };
         let about = machine.known.now();
         if about.past.iter().any(|past| past.token == open.token) {
             let refused = Refused {
@@ -304,7 +308,7 @@ impl Keeper {
             stream.write_all(&says(Kind::Refused, 0, &refused))?;
             return Ok(());
         }
-        // No word of refusal: which of two tokens is the newer one is not known here, and who is refused ends.
+        // What was kept under the token here is not over. No word of refusal: which of two tokens is the newer one is not known here, and who is refused ends.
         ensure!(about.token == open.token, "{}: another token", open.machine);
         let (number, opened) = match machine.open(open, &stream) {
             Ok(opened) => opened,
@@ -381,7 +385,7 @@ impl Keeper {
                 silent,
             } => {
                 if begin {
-                    self.begin(&machine, &token, &[])?;
+                    self.begin(&machine, &token, &[], false)?;
                 }
                 let found = self.machine(&machine);
                 let about = found.as_ref().map(|found| found.known.now());
@@ -651,7 +655,7 @@ impl Keeper {
                             }
                         }
                         self.tell_forgotten(Some(&machine));
-                        self.begin(&machine, &begin.token, &begin.keepers)?
+                        self.begin(&machine, &begin.token, &begin.keepers, false)?
                     }
                     None => self
                         .machine(&machine)
@@ -689,9 +693,10 @@ impl Keeper {
     }
 
     /// The machine under this token: the one that is here, a new one, or one that was forgotten and begins anew.
-    fn begin(&self, name: &str, token: &str, keepers: &[Name]) -> Result<Arc<Machine>> {
+    /// `lost` as for [`Self::machine_or_new`].
+    fn begin(&self, name: &str, token: &str, keepers: &[Name], lost: bool) -> Result<Arc<Machine>> {
         let _one = lock(&self.ending);
-        let machine = self.machine_or_new(name, token, keepers, false)?;
+        let machine = self.machine_or_new(name, token, keepers, lost)?;
         let about = machine.known.now();
         if about.token != token
             && about.forgotten.is_some()
