@@ -32,6 +32,7 @@ path = [
   "guest/program/**",
   "monitoring/**",
   "README.md",
+  "README.virtax.md",
   "CONTRIBUTING.md",
   ".github/pull_request_template.md",
 ]

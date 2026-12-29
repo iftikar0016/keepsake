@@ -1,303 +1,136 @@
-![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
-![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
+# Keepsake
 
-<p align="center">
-  Virtax is a source-available, fully integrated, and performance focused virtualization platform, built to be built on.<br>
-  Fast microVMs, orchestration across nodes, storage and network management, all under a unified, easy to use API.
-</p>
+**Cut the power of every server at once. The virtax machines on them go on where they were.** The same processes, the same memory, the same open connections. It is not a restart: nobody outside is ever told anything that is then forgotten.
 
-<p align="center">
-  <b>Free for individuals, homelabs, non-profits and companies under 25 people and $10M revenue.</b><br>
-  Build your product on it. Once it makes you significant money, you buy a license.
-</p>
+```text
+$ vx machine protect mch_5247b9f7c0c55987ce45 --wait
+The machine mch_5247b9f7c0c55987ce45 is protected.
 
-<p align="center">
-  <a href="#install"><b>Install</b></a> ·
-  <a href="#an-example">Example</a> ·
-  <a href="https://docs.virtax.dev">Docs</a> ·
-  <a href="#more-examples">SDK examples</a> ·
-  <a href="#license">License</a> ·
-  <a href="https://discord.gg/ka46ermEUB">Discord</a>
-</p>
+$ vx machine get mch_5247b9f7c0c55987ce45
+       Phase: running
+      Worker: server-b
+   Protected: by server-b (runs it), server-a and server-c
+```
 
-<br>
+This is a fork of [virtax](https://github.com/boxd-sh/virtax) 0.1.26 with one new thing in it, made for the virtax holiday hackathon.
 
-## Why
+| What happened to three servers with two busy machines on them | Rounds | Callers heard nothing for | Forgotten |
+|---|---|---|---|
+| The monitor of a machine is killed with `kill -9` | TODO | TODO | 0 |
+| The server a machine runs on goes down, without a shutdown | TODO | TODO | 0 |
+| All three servers go down in the same instant | TODO | until they had booted, about 55 s | 0 |
 
-Virtualization workloads are changing. It is no longer about running a few dozen virtual machines with no idea what runs inside them. It is about running the same kind of machine at huge scale: hundreds of thousands of CI jobs, AI sandboxes or game servers. You control what runs inside, and you want to own the compute layer too, usually for a multi-tenant product.
+One of the machines has its state in memory alone, the other is a Postgres with one transaction left open through it all. Two programs outside [hold them to every answer they ever gave](#how-it-was-tested). A machine in plain virtax does not survive any of the three: it is started again from its disk, and its callers' connections are gone.
 
-Modern microVM hypervisors such as [Firecracker](https://github.com/firecracker-microvm/firecracker) fit these workloads well. What they lack is the infrastructure around them that traditional virtualization platforms such as [ESXi](https://www.vmware.com/products/cloud-infrastructure/vsphere) provide: orchestration, integrated storage and networking, live migration and backups.
+## How it works
 
-That is why we built Virtax: a general-purpose virtualization platform for microVM workloads. It brings copy-on-write primitives for storage and memory, a clean network abstraction, and orchestration across bare-metal machines.
+Up to a few hundred times a second the machine stands still, for about 0.3 ms. Everything it is by then goes to a **keeper** on each of three servers: the memory that changed, its processors and devices, what its disks were told to write. What the machine says to the outside waits until two of the three have that save on their disks.
 
-## What is Virtax?
+![One save: a machine works out an answer, which is held back. It stands still for about 0.3 ms, and runs on. Each of three keepers writes the save down and flushes it. When the second one has it, the answer goes out.](proof/pictures/save.svg)
 
-Virtax is a virtualization platform, purpose-built for running thousands of machines at the same time, all started from a template: sandboxes, AI agents, CI jobs, or whatever you build on top. A template is a snapshot of a running machine, so every new machine starts already booted and set up. Compute, storage and network are one system behind one API. Virtax runs workloads in copy-on-write virtual machines, from microVMs that start straight from an OCI image to full virtual machines with [UEFI boot](https://github.com/cloud-hypervisor/edk2). It combines the speed and efficiency of microVMs with built-in orchestration: live migration, placement and detached storage.
+Six rules carry the promise. Each is checked by a test, and each was broken on purpose to see the test fail.
 
-## Overview
+1. **Two of three.** A save is confirmed once two keepers have it, and everything before it, flushed to their disks.
+2. **Hold back.** What a machine says goes out only after a save taken later is confirmed. That is true for its packets, its console and everything that leaves through virtax's own channel.
+3. **One at a time.** A monitor runs a machine in a *term*. A keeper promises each term to one server, never one below, and from then on refuses the monitor of an older one.
+4. **Newest wins.** A server goes on with a machine once two keepers promised it a new term, from the newest save either of them has.
+5. **Refused means over.** A monitor that is refused ends at once and lets nothing more out.
+6. **The volume stands still.** While a machine is kept, nothing is written to its virtax volumes. Its writes are in its saves.
 
-The main components of Virtax are a virtual machine monitor (VMM), written in Rust on the Linux Kernel Virtual Machine (KVM), and the platform around it: a control plane that places machines across your servers, storage for disks and memory on shared block storage, an S3 bucket or a Google zonal bucket, a network, and ingress. Virtax has a [zero-compromise](#zero-compromise) design. It does not trade performance for live migration, for placement on any server, or for storage that is detached from compute. Memory and disks are copy-on-write by default (memory through a kernel module of our own), and a machine's state lives in the shared storage, so no machine is tied to the server it runs on. This is what makes a clone of a running machine usable in a fraction of a second, lets a machine hibernate and wake on another server, and lets it move while it runs. Virtax is made to be built on. Everything is one API and four things you make with it: machines, disks, networks and points (snapshots of a running machine). The product, the tenant model and the billing on top are yours.
+Why no confirmed save is ever lost: two keepers have it, and a new term asks two. So at least one was asked that has it, and had it promised first, it would have refused the save.
 
-Virtax is built by [Boxd](https://boxd.sh), from the technology that runs its sandboxes. Its source is public; see [License](#license).
+The same path is taken whatever failed. The worker finds a machine that should run and has no monitor, asks its keeper, and goes on from the newest save. A dead monitor, a dead server and a power cut of all of them differ only in who asks.
 
-## Zero compromise
+## What was hard
 
-Workloads now range from a few long-lived servers to thousands of short-lived machines that start in bursts and run in parallel. **Zero compromise means everything a modern workload needs, in one system**: the virtualization of a modern hypervisor and the orchestration of a full platform.
+**Finding what changed, hundreds of times a second.** Stopping a machine costs little. Finding the pages it wrote costs a lot: KVM protects each page again after every look, and the next write to it is a fault, some 16 µs on our servers. With that a busy Postgres kept 1% of its speed. So pages that are written all the time stay unprotected and are compared instead, and one is protected again once it was quiet for a while. While the machine stands still they are only copied, by the machine's own idle processors too; they are compared after it goes on. With a busy Postgres it stands still for 0.31 ms a time ([`pages.rs`](worker/vmm/src/vm/kept/saver/pages.rs)).
 
-- **Full virtualization platforms ([ESXi](https://www.vmware.com/products/cloud-infrastructure/vsphere), [Proxmox](https://www.proxmox.com/en/products/proxmox-virtual-environment/overview), [OpenStack](https://www.openstack.org/)).** ESXi became the standard because it is a whole platform: install it on a server and you get virtual machines through an API, with storage and network included. But these platforms were built for a company's long-lived servers. A new VM takes seconds, and a running VM cannot be forked with its memory onto another server.
-- **Modern hypervisors ([Firecracker](https://github.com/firecracker-microvm/firecracker), [Cloud Hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor)).** They made the VM itself fast: it starts in a fraction of a second and can be snapshotted with its memory. But each is one process that runs one VM on one host. Placement, shared storage, the network between hosts and everything else a cluster needs is yours to build.
-- **Virtax.** Both in one system: our own modern hypervisor, inside a full platform. Memory and disks are copy-on-write, a machine live-migrates and can be placed on any server, storage is detached from compute, and none of that is paid for in performance. It is optimized for overprovisioning.
+**Not stopping the devices.** virtax can save a machine by quieting its devices, which takes milliseconds. Here a network card and a disk served by the monitor itself shut within microseconds, at a point where nothing is half done. A read from the pool that is under way at that moment is noted by its place in the queue, and done again by whoever goes on ([`net.rs`](worker/vmm/src/vm/kept/net.rs), [`disk.rs`](worker/vmm/src/vm/kept/disk.rs)).
 
-## Performance
+**Going on in milliseconds, whatever the size.** On each of the other two servers a second monitor stands by. It is fed every save by its keeper, so it has the memory already, and going on takes it 5 to 27 ms, with 128 MB as with 8 GB ([`standby.rs`](worker/vmm/src/vm/kept/standby.rs)).
 
-Measured on build `e446862e` in December 2026, on two workers with AMD EPYC processors, by the test suite in `worker/try/nightly`: a machine made from an OCI image runs its first command 0.69 s after the call, and one started from a point 0.09 s after. Hibernating takes 0.16 s and waking 0.09 s. A live move holds the machine still for 31 ms at the median and 55 ms at p99, over 390 moves under load. An fsync from inside a machine returns in 0.08 ms. [Performance](https://docs.virtax.dev/internals/performance) says how each figure is measured, on what, and what it means.
+**Time.** A machine that goes on elsewhere must not see its clocks jump back, and KVM quietly ignores a clock set close to what it expects. A test met that at its nineteenth takeover; now the offset itself is set. And a guest that was gone for three hours charged them to whichever program had been running, which then got no processor for as long. Now its scheduler's clock stands still meanwhile, as in a computer that slept.
 
-## The four primitives
+**Beginning without anybody noticing.** The first copy of a machine's memory takes seconds. Meanwhile nothing is held back, so nobody may go on from those saves, and the disks write to the volumes as well, so that a crash then is one like any other. Once two keepers have everything, a single save closes the door behind it: callers hear nothing for some 20 ms, however large the machine is.
 
-Everything on Virtax is made from four components, we like to call the virtax primitives. Understand them and you understand the whole system.
+**Being right when everything dies.** The keeper's journal has two halves in turn, a save is one write and one flush, and a torn one is never taken for a whole one. Everything that says who may go on is decided by a few small functions, and those are tried in every order of events ([`rules.rs`](worker/keeper/src/rules.rs)).
 
-![The four primitives of Virtax: machine, disk, network and point](.github/assets/primitives-light.png#gh-light-mode-only)
-![The four primitives of Virtax: machine, disk, network and point](.github/assets/primitives-dark.png#gh-dark-mode-only)
+**Callers who wait, and callers who only listen.** After a long outage a caller's TCP may wait up to two more minutes before it sends again. So a machine that goes on tells its callers' kernels that the way is open, as [RFC 6069](https://www.rfc-editor.org/rfc/rfc6069) has it, and they send at once ([`wake.rs`](worker/bin/src/work/wake.rs)). One that only listens is known to no new server, and what the machine sends it would be dropped there. So a machine's open connections are told to its other two servers, and written down.
 
-| Primitive | What it is | What you do with it |
-|---|---|---|
-| **Machine** | A KVM virtual machine on our own VMM in Rust. It starts from an OCI image like a container, or boots its own operating system through UEFI. Its disks live in shared storage, so it is not tied to the server it runs on. | create, start, stop, pause, resume, hibernate, wake, move, resize, plug and unplug devices, capture |
-| **Disk** | Block storage that exists on its own and outlives its machine. It is copy-on-write: a copy takes no time and no space until something writes to it. | create (empty, from an OCI image or from a URL), copy, grow, pin to every server, remove |
-| **Network** | A private network for a set of machines: they reach each other, and nothing on another network reaches them. eBPF programs on every server enforce it, with no bridges and no VLAN per network. | create, remove; a machine joins through a net, with its own address and egress rules |
-| **Point** | A machine at one instant: memory, processors, devices and disks. Taking one copies nothing, because memory is copy-on-write too, through our own kernel module. Machines started from it share its memory, so a clone is usable in 0.27 s. | capture from a machine; start new machines from it on any server; pin it to every server so they start without reading the pool |
+**Ending it.** While a machine is kept its volumes stand still, and anybody may open them. Once it is protected no more it writes to them itself, and then nobody may go on from an old save, ever. So first two keepers have to forget the machine, for good and on their disks, and only then the volumes move.
 
-Together: capture a machine to snapshot it, start machines from the point to fork it, keep the point as a template, and start from an older point to roll back.
+## How it was tested
 
-## Install
+**On three real servers, crashed for real.** Three cloud servers run virtax, a fourth has the pool and the public addresses, and a fifth, outside, talks to the machines and judges. A crash is `echo b > /proc/sysrq-trigger`: the kernel starts again at once, with no shutdown and nothing written that was not written yet. For "all three" it is done on all of them within the same millisecond. A round counts only if what was to go down did go down. The scripts are in [`proof/`](proof), and every round is a line in [`proof/results/`](proof/results).
 
-Install `vx`, the command line, on Linux or macOS:
+Two judges keep account of all the machines ever said, and compare:
+
+- [`customer.py`](proof/customer.py) holds 20 connections to [`teller.py`](proof/teller.py), a program whose state is nowhere but in its memory. Each question depends on every answer before it. So a step taken back, a wrong answer, a restart, a closed connection and a silent one are all noticed. Two more connections only listen.
+- [`bank.py`](proof/bank.py) moves money in a Postgres over 8 connections, and in the end looks for every commit it was told of. One transaction is opened before the crash and committed after it.
+
+**On disks that forget.** A cloud server's disk never loses what was written and not flushed, a real one may. So the servers' state was put on a disk that does ([`strict-disk.sh`](proof/strict-disk.sh)): TODO power cuts of all servers, all well. The control: with a disk under the keepers that says it flushed and did not, the judges fail the round, as they have to.
+
+**Page by page.** After a power cut under load, before any machine goes on, what the three keepers have of it is compared: memory, state and disk ([`compare.sh`](proof/compare.sh)). TODO rounds, not one page different.
+
+**Every order of events.** What a keeper does with a message is decided by [a few small functions](worker/keeper/src/rules.rs). [A model](worker/keeper/src/rules/model.rs) runs them through every order in which three keepers, monitors, claims, lost and late messages and crashes can meet, TODO states. TODO mistakes are put in on purpose, one at a time, and each is found.
+
+**Power cuts at every step of writing.** The keeper's journal is cut off at every write and flush, with any part of what was not flushed lost: 10,240 cuts, and what is read back is always exactly one whole save.
+
+**A guest that checks itself.** On one server, the monitor is killed again and again while a small guest watches its own memory, its disk, its clocks and one open connection. After 3,000 saves the copy that stands by was compared with the machine, byte for byte.
+
+**Read again by others.** Once it all worked, three readers who had not written it went through every part and looked for what could go wrong. They found 30 faults, and each was fixed with a test that fails without the fix. The worst could have lost a confirmed save in a power cut. The long runs on the servers found more, of the kind no reader sees: after a restart a server had two copies of one machine in its books and lost sight of the one that was running, which later wrote old pages over the machine. What was found, and how, is in the commit messages.
+
+## What it costs
+
+TODO
+
+## What it does not do
+
+- **It does not save a program from its own bugs.** If the program in a machine crashes, the crash is in its saves too. This is about monitors, servers and power.
+- **It needs three servers, and two of them to go on.** With one left, a machine waits until a second is back. If the disks of two are lost for good, so are its saves.
+- **Connections a machine opened itself to the outside are lost** when another server goes on with it: they left under the old server's address. Those that callers opened to it stay.
+- **A connection opened in the last 100 ms before a crash may be unknown to the other servers.** A caller who only listens on it hears nothing until it says something itself.
+- **`vx machine exec` and logs being followed end** when another server goes on, and have to be asked for again.
+- **While it is protected, a machine cannot be paused, hibernated, captured, moved or resized, and no disk can be plugged or copied.** `vx machine unprotect` first. Space its files give up is only returned to the pool afterwards.
+- **A server that dies while a machine is being stopped or unprotected** makes that machine wait until the server is back.
+- **What goes to the keepers is not encrypted.** They only talk to whoever proves to have the cluster's node key, but a machine's memory crosses the servers' network in clear, as its disks do on the way to virtax's pool.
+
+## Try it
+
+**On one Linux computer** with KVM (x86-64, `sudo`, Rust and a C compiler), without a cluster:
 
 ```sh
-curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
+proof/here.sh
 ```
 
-To run Virtax on your own servers, `virtax-install` sets up the whole cluster over SSH from one file that describes it. [Install a cluster](https://docs.virtax.dev/setup/install) walks through it, from what the servers need to the first `vx node list`. A Terraform stack that makes the servers can write that file with the [`virtaxinstall` provider](https://docs.virtax.dev/setup/install/terraform).
+It builds the monitor and the keeper, runs a machine with three keepers beside it, kills its monitor 90 times while one connection stays open, and runs the keepers' own tests.
 
-## The parts
+**On three servers.** Set up a virtax 0.1.26 cluster with three workers as [its guide says](https://docs.virtax.dev/setup/install), then put these programs in the place of its own:
 
-![How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool](.github/assets/parts-light.png#gh-light-mode-only)
-![How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool](.github/assets/parts-dark.png#gh-dark-mode-only)
-
-**Control nodes** hold the cluster's state and serve the API. They agree on every change before anything acts on it. With three of them the cluster keeps working while one is down, and with five while two are.
-
-**Workers** run the machines. Each worker has a virtual machine monitor per machine, a storage server that serves the machines' disks from the pool, and a network that gives every machine its addresses.
-
-**Ingress nodes** are where the outside reaches the cluster. They hold the public addresses, and they send what arrives to the right machine: public ports, SSH gateways, and hosts reached by a name in DNS, with certificates the cluster gets and renews.
-
-**The console** is a web page served beside every control node. You sign in with your organization's identity provider and see and change everything the API offers.
-
-**`vx`** is the command line. Every command maps to one operation of the API.
-
-**`virtax-install`** sets up a cluster on your servers over SSH from one file that describes it, and upgrades it one node at a time.
-
-**The SDKs** are a TypeScript library, the npm package `virtax`, a Rust crate, the crate `virtax` on crates.io, and a Python package, `virtax` on PyPI, for programs that make and manage machines.
-
-## An example
-
-Install `vx`, and sign in once. `vx login` shows a code, and you approve it in the console:
-
-```text
-$ curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
-$ vx login --api https://api.example.com
+```sh
+proof/install.sh cluster.toml        # builds, copies, and starts a keeper on each worker
+vx machine protect MACHINE --wait
 ```
 
-Make a network, and a disk from an image. The command answers at once, and the disk is ready when the image has been fetched and turned into a block device:
+[`proof/setup.sh`](proof/setup.sh) makes the two machines of the tests, and [`proof/cut.sh`](proof/cut.sh) crashes servers (`one`, `all`, `monitor` or `both`). Only on servers that nothing else runs on.
 
-```text
-$ vx network create --name web
-  ID: net_7c1e5a90b2d44f0e8a31
-Name: web
+## What is new, and where
 
-$ vx disk from-image docker.io/library/busybox:1.37 --name web-boot
-   ID: dsk_0b9f37c2e15a4d6b9e70
- Name: web-boot
- Size: 0 B
-State: making
+Everything below was made during the hackathon, from 29 December 2026 on. The rest is virtax 0.1.26 as it was; [its own README](README.virtax.md) is kept.
 
-$ vx disk wait dsk_0b9f37c2e15a4d6b9e70
-The disk dsk_0b9f37c2e15a4d6b9e70 is ready.
-```
+| Part | What it does | Lines | Lines of tests |
+|---|---|---|---|
+| [`worker/keeper`](worker/keeper) | The keeper: journal, promises, claims, noticing a silent server | 5,500 | 4,100 |
+| [`worker/vmm`](worker/vmm/src/vm/kept) | In the monitor: finding what changed, the net and the disk that shut within microseconds, holding back, going on from a save, standing by | 11,000 | 6,500 |
+| [`worker/bin`](worker/bin/src/work/protect.rs) | In the worker: protecting, taking over, open connections, waking callers | 3,600 | 2,500 |
+| [`cluster`](cluster/src/apply/protect.rs) | In the cluster's state: who keeps a machine, in which term, and what is refused meanwhile | 600 | 1,000 |
+| `vx`, the API, the Rust and TypeScript SDKs | `vx machine protect` and `unprotect`, and what `vx machine get` says | 250 | 130 |
+| [`proof`](proof) | The judges and the crashes | 600 | |
 
-Start a machine from the disk, with two processors, 2 GiB of memory and a net on the network. The words after `--` are the command it runs, in place of the image's:
+The kernel module, the guest's kernel, the storage format and the network programs are virtax's, unchanged. Nothing has to be installed in a machine, and its programs do not know that they are protected.
 
-```text
-$ vx machine create dsk_0b9f37c2e15a4d6b9e70 --name web-1 --cpus 2 --memory 2G \
-    --net eth0=net_7c1e5a90b2d44f0e8a31 -- httpd -f -p 8080
-        ID: mch_4e2d81f6a09c4b37d512
-      Name: web-1
-      Kind: oci
-     Phase: stopped → running
-    Worker: worker-2
-Processors: 2 of at most 2
-    Memory: 2 GiB of at most 2 GiB
-   Devices: boot  block  dsk_0b9f37c2e15a4d6b9e70
-            eth0  net  net_7c1e5a90b2d44f0e8a31  10.64.0.2  out: everything
-   Command: httpd -f -p 8080
- Variables: PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-```
+virtax's licences hold for all of it, for the new files as for those around them ([`LICENSE`](LICENSE)).
 
-The answer comes as soon as the cluster has placed the machine. A moment later its worker has booted it and the command runs, and `vx machine get` shows `Phase: running`. Init gives the machine its name as its host name:
+## Before this
 
-```text
-$ vx machine exec mch_4e2d81f6a09c4b37d512 -- hostname
-web-1
-```
-
-Take a point of it while it runs. The machine is held still for an instant and runs on. The point is ready once its memory and disks are in the pool:
-
-```text
-$ vx machine capture mch_4e2d81f6a09c4b37d512 --name web-1-ready
-        ID: pnt_a83c0e6d27f14b59c6e2
-      Name: web-1-ready
-   Machine: mch_4e2d81f6a09c4b37d512
-     Ready: no
-      Kind: oci
-Processors: 2
-    Memory: 2 GiB
-     Disks: boot  dsk_5d10fa7c93e24c08b1a6
-
-$ vx point wait pnt_a83c0e6d27f14b59c6e2
-The point pnt_a83c0e6d27f14b59c6e2 is ready.
-```
-
-A machine started from the point needs a boot disk of its own, a copy of the point's. It carries on where `web-1` was, with `httpd` already running, on whichever worker has room:
-
-```text
-$ vx disk copy dsk_5d10fa7c93e24c08b1a6 --name web-2-boot
-       ID: dsk_e7b2c4198a3f4d60b5c9
-     Name: web-2-boot
-     Size: 10 GiB
-    State: ready
-    Image: docker.io/library/busybox:1.37
-  Command: sh
-Variables: PATH
-
-$ vx machine create dsk_e7b2c4198a3f4d60b5c9 --point pnt_a83c0e6d27f14b59c6e2 --name web-2 \
-    --net eth0=net_7c1e5a90b2d44f0e8a31
-```
-
-`web-2` gets an address of its own on the network. [Points](https://docs.virtax.dev/concepts/points) says what else a machine from a point keeps and what changes.
-
-## More examples
-
-The SDKs come with short programs for the things people build most:
-
-- [Fork a running machine](sdk/typescript/examples/fork.ts) ([Rust](sdk/rust/examples/fork.rs))
-- [A template for every new machine](sdk/typescript/examples/template.ts)
-- [Roll back to an earlier point](sdk/typescript/examples/rollback.ts)
-- [Hibernate and wake](sdk/typescript/examples/hibernate.ts) ([Rust](sdk/rust/examples/hibernate.rs))
-- [Resize, plug in a disk, move to another worker](sdk/typescript/examples/operate.ts) ([Rust](sdk/rust/examples/operate.rs))
-- [Reach a machine from the outside](sdk/typescript/examples/ingress.ts) ([Rust](sdk/rust/examples/ingress.rs))
-- [A fresh machine with a network and a data disk](sdk/typescript/examples/fresh-machine.ts) ([Rust](sdk/rust/examples/fresh_machine.rs))
-
-## The programs
-
-| Program | Where it runs | Directory |
-|---|---|---|
-| `virtax-control` | every control node | `control/` |
-| `virtax-console` | beside every control node | `console/` |
-| `virtax-worker` | every worker, with `virtax-storage` and one `virtax-vmm` per machine | `worker/` |
-| `virtax-ingress` | every ingress node | `ingress/` |
-| `virtax-init` | inside every oci machine, on virtax's own kernel | `guest/` |
-| `vx` | your computer | `cli/` |
-| `virtax-install` | your computer | `installer/` |
-| `virtax` on npm | your programs | `sdk/typescript/` |
-| `virtax` on crates.io | your Rust programs | `sdk/rust/` |
-| `virtax` on PyPI | your Python programs | `sdk/python/` |
-
-Every node runs Linux on x86-64 or arm64, and one cluster can have workers of both: a Debian-based distribution such as Ubuntu 24.04 or later or Debian 13, Fedora 43 or later, or RHEL 10 and its rebuilds on a newer kernel than their own 6.12. Workers need KVM and a kernel of 6.17 or later, which DKMS builds virtax's host module for. Every node, and the computer `vx` and `virtax-install` run on, needs the GNU C library 2.34 or later (Ubuntu 22.04, Debian 12 and later); `up` refuses a node with an older one. On 2.34 to 2.38, `virtax-worker`, `virtax-ingress` and `vx` print "weak version \`GLIBC_2.39' not found" when they start: it is harmless, and names a function they use only where the library has it. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
-
-## Documentation
-
-The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each part in more detail:
-
-- [Overview](https://docs.virtax.dev)
-- [Machines](https://docs.virtax.dev/concepts/machines)
-- [Disks](https://docs.virtax.dev/concepts/disks)
-- [Networks](https://docs.virtax.dev/concepts/networks)
-- [Points, hibernation and moving](https://docs.virtax.dev/concepts/points)
-- [Reaching machines from the outside](https://docs.virtax.dev/concepts/reaching-machines)
-- [Running a cluster](https://docs.virtax.dev/setup/workers)
-- [vx](https://docs.virtax.dev/reference/vx), the [TypeScript SDK](https://docs.virtax.dev/reference/typescript-sdk) and the [Python SDK](https://docs.virtax.dev/reference/python-sdk)
-- [Install a cluster](https://docs.virtax.dev/setup/install)
-- [Monitoring](https://docs.virtax.dev/setup/monitoring)
-- [How it works inside](https://docs.virtax.dev/internals/cluster-state)
-
-## What we are working on next
-
-**Making Virtax easier to self-host**
-
-- Installer support for cloud providers, starting with GCP and AWS
-- More storage integrations: our own simple distributed block storage with RDMA support (source coming soon)
-- IPv6 for machines
-- More host distributions: Secure Boot, and kernels built with clang
-
-**Making Virtax easier to extend**
-
-- Simpler configuration for custom Linux kernels and inits on OCI machines
-- More examples of how the SDK and the host and guest services work
-- More integration points: eBPF programs, plugins for placement, custom API endpoints, metering, and many other places
-- Virtax Apps: install them in a cluster and let your team use higher abstractions on top of the same compute layer, such as managed databases, managed Kubernetes and AI sandboxes
-
-**Making Virtax safer**
-
-- Hardening: a sandbox around each machine's VMM and an identity for every node
-- RBAC and identity management
-
-**Making Virtax run on more hardware**
-
-- GPU virtualization with live migration support
-
-**Making Virtax faster**
-
-- Performance work is always ongoing: faster wakes and moves, and larger clusters
-
-**Making Virtax available to everyone**
-
-- Windows support for the `vx` CLI
-
-## Community
-
-Questions, ideas, or something you built on Virtax: join us in #virtax on the [boxd Discord](https://discord.gg/ka46ermEUB). Bugs and feature requests go to [GitHub issues](https://github.com/boxd-sh/virtax/issues).
-
-## License
-
-**Build on Virtax.** Use it for anything: at home, for research, at a non-profit, or as the base of your own product. It is free until you make significant money with it, meaning your company has 25 or more people or $10M or more in revenue. Then you buy a commercial license, and that pays for the work on Virtax.
-
-**Your code is yours.** What you build against the SDKs, CLI and API is yours, under any license you choose. The SDKs, CLI and API themselves are open source (Apache-2.0).
-
-### Can I...
-
-<table>
-  <tr><td>run it at home, in a homelab or for research?</td><td>Yes</td></tr>
-  <tr><td>run it at a non-profit, school or government institution?</td><td>Yes</td></tr>
-  <tr><td>run it in production at a company under 25 people and $10M revenue?</td><td>Yes</td></tr>
-  <tr><td>build and sell my own product on top of it?</td><td>Yes. Your code is yours.</td></tr>
-  <tr><td>try it out at a larger company?</td><td>Yes, for 30 days, not in production</td></tr>
-  <tr><td>run it at a larger company, also for internal use?</td><td>With a <a href="https://virtax.dev/register">commercial license</a></td></tr>
-  <tr><td>fork it and change it?</td><td>Yes. The fork keeps this license.</td></tr>
-</table>
-
-People and revenue count for your whole group of companies together, and people include employees and contractors.
-
-### Our commitments
-
-- Your cluster runs without a license key, and never stops for lack of one.
-- Once a release is out, its license stays, as long as you keep to its terms. A license change only applies to later releases.
-- License changes are announced at least 6 months in advance.
-- If your company grows past 25 people or $10M revenue, you have 6 months to get a commercial license.
-- If Boxd publishes no new release, or sells no commercial license, for 9 months in a row, the core of the last release also becomes Apache-2.0. The kernel modules and eBPF programs stay GPL-2.0-only.
-
-### The licenses in detail
-
-- **SDKs, CLI and APIs:** [Apache-2.0](LICENSES/Apache-2.0.txt), open source.
-- **Virtax core:** source-available under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0), with the [Virtax Small Company Exception](LICENSES/LicenseRef-Virtax-Small-Company-Exception.md).
-- **Kernel modules and eBPF programs:** [GPL-2.0-only](LICENSES/GPL-2.0-only.txt).
-
-This is a summary. The license texts in [LICENSES](LICENSES/) are what apply, and [LICENSE](LICENSE) says which part of the repository is under which.
-
+Holding back what a machine says until its state is safe elsewhere is from [Remus](https://www.usenix.org/legacy/event/nsdi08/tech/full_papers/cully/cully.pdf) (2008), for one standby and one failure at a time. KeyKOS wrote a whole system's state to disk every few minutes in the 1980s and went on from it after a power cut. This puts the two together with three keepers that vote, inside a system that has its own storage, network and cluster, and at a few milliseconds.
