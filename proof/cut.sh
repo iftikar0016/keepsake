@@ -16,16 +16,17 @@
 # line in results.jsonl.
 set -Eeuo pipefail; trap 'echo "cut.sh stopped at line $LINENO" >&2' ERR
 cd "$(dirname "$0")"; . ~/virtax/env; . ~/proof.env; how=$1 rounds=${2:-1}
-# Any control node answers, and one of them may just be down.
-on() { local at said; while :; do for at in $CONTROLS; do said=$(VIRTAX_API=$at timeout 3 vx --json machine get "$1" 2> /dev/null | jq -r '[.. | objects | .on? // empty | strings][0] // empty') || true; [ -z "$said" ] || { echo "$said"; return; }; done; sleep 0.2; done; }
+# Where a machine runs, as the keeper with the highest term says: a control node that was just started may still tell of before.
+state() { local server; for server in "${!NODES[@]}"; do timeout 3 ssh -o ConnectTimeout=1 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null & done; wait; }
+on() { local said; while :; do said=$(state | sed -n "s/^$1  on \([^ ]*\)  term \([0-9]*\) .*/\2 \1/p" | sort -n | tail -1); [ -z "$said" ] || { echo "${said#* }"; return; }; sleep 0.1; done; }
 # At one moment on all of them: their clocks agree to well under a millisecond (Google's servers take the time from their host).
 down() { local at server; at=$(date -d '+2 seconds' +%s%N); for server in "$@"; do ssh "${NODES[$server]}" "sudo sh -c 'echo 1 > /proc/sys/kernel/sysrq; while [ \$(date +%s%N) -lt $at ]; do :; done; echo b > /proc/sysrq-trigger'" > /dev/null 2>&1 & done; sleep 2; }
 # Every keeper has both machines whole and hears their monitors.
 whole() { local server had; for _ in $(seq 360); do had=0
     for server in "${!NODES[@]}"; do had=$((had + $(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null | grep -c "save .*  connected" || true))); done
     [ $had = $((2 * ${#NODES[@]})) ] && return; sleep 0.5; done; echo "not every keeper has both machines whole after three minutes"; return 1; }
-# The monitor that has the processors of a machine; the machine's tap tells which one.
-kill_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q kvm-vcpu && echo \$p; done | head -1 | xargs -r kill -9'"; }
+# The monitor that writes what the machine's disk is told: one that only stands by for it does not.
+kill_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && kill -9 \$p; done'"; }
 for round in $(seq "$rounds"); do
   whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [ "$how" = all ] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
@@ -38,6 +39,8 @@ for round in $(seq "$rounds"); do
     both) down "$from"; for _ in $(seq 100); do [ "$(on "$MACHINE_memory")" != "$from" ] && break; sleep 0.1; done; down "$(on "$MACHINE_memory")" ;;
   esac
   failed=0; wait $memory || failed=1; wait $bank || failed=1
+  # Nobody noticed anything: then the machine was not hit, and the round says nothing.
+  if [ $failed = 0 ] && ! tail -1 said.memory | jq -e '([.longest_silence_s, .longest_deaf_s] | max) > 0.09' > /dev/null; then echo "$how $round: the machine was not hit; not counted"; continue; fi
   jq -nc --arg how "$how" --argjson round "$round" --argjson failed "$failed" --arg cut "$cut" --arg from "$from" --arg to "$(on "$MACHINE_memory")" --arg bank_from "$bank_from" --arg bank_to "$(on "$MACHINE_bank")" \
     --argjson memory "$(tail -1 said.memory | jq -c 'del(.marks)')" --argjson bank "$(tail -1 said.bank)" \
     '{how:$how,round:$round,failed:$failed,cut:$cut,from:$from,to:$to,bank_from:$bank_from,bank_to:$bank_to,memory:$memory,bank:$bank}' | tee -a results.jsonl |
