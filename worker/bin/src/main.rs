@@ -1281,7 +1281,8 @@ async fn serve<C: cluster::Cluster>(
     )
     .with_vmm_telemetry(vmm_telemetry)
     .with_showing(showing)
-    .with_keeper(flags.keeper.clone());
+    .with_keeper(flags.keeper.clone())
+    .with_node_key(nodes.common().node_key.clone());
     let worker = match speaks {
         Some(said) => {
             let (told, telling) = tokio::sync::watch::channel(None);

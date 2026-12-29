@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use virtax_keeper::proof::Key;
 use virtax_keeper::wire::{self, At, HEAD, Head, Kind, PAGE, Piece, SECTOR};
 
 use super::pages::{Memory, SLICE};
@@ -183,11 +184,13 @@ pub struct Links {
     from: u64,
     /// What each connection begins with. Its `keepers` are the three.
     open: wire::Open,
+    /// What this vmm and its keepers prove to each other to have.
+    key: Key,
     place: Mutex<Arc<Place>>,
 }
 
 impl Links {
-    pub fn new(open: wire::Open, from: At, place: Place) -> Arc<Self> {
+    pub fn new(open: wire::Open, key: Key, from: At, place: Place) -> Arc<Self> {
         let links = open
             .keepers
             .iter()
@@ -222,6 +225,7 @@ impl Links {
             begun: AtomicU64::new(from.save),
             from: from.save,
             open,
+            key,
             place: Mutex::new(Arc::new(place)),
         })
     }
@@ -423,7 +427,8 @@ impl Links {
             token: self.open.token.clone(),
             at,
         };
-        stream.write_all(&wire::says(Kind::Ask, 0, &ask))?;
+        self.key
+            .call(&mut stream, &wire::says(Kind::Ask, 0, &ask))?;
         let (head, body) = hear(&mut stream).context("no answer")?;
         if head.kind == Kind::Refused {
             self.refused(index, &body);
@@ -577,7 +582,8 @@ impl Links {
             }
             talk.links[index].stream = Some(stream.try_clone()?);
         }
-        stream.write_all(&wire::says(Kind::Open, 0, &self.open))?;
+        self.key
+            .call(&mut stream, &wire::says(Kind::Open, 0, &self.open))?;
         let (head, body) = hear(&mut stream).context("no answer")?;
         let newest = match head.kind {
             Kind::Opened => wire::said::<wire::Opened>(&body)?.newest,

@@ -11,6 +11,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .boxed(".virtax.vmm.Busy.built")
         .boxed(".virtax.vmm.HoldingAnswer.holding.busy")
         .boxed(".virtax.vmm.ChangesAnswer.holding.busy")
+        // It holds the cluster's node key: see src/lib.rs.
+        .skip_debug([".virtax.vmm.Kept"])
         .extern_path(".virtax.machine", "::virtax_machine::proto")
         .compile_fds(files)?;
     Ok(())

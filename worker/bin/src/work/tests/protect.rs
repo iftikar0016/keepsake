@@ -270,7 +270,8 @@ impl Side {
             nets: nets(),
         })
         .unwrap()
-        .with_keeper(self.keeper.clone());
+        .with_keeper(self.keeper.clone())
+        .with_node_key(toml::Value::from("a node key").try_into().unwrap());
         self.working = Some((stop.clone(), tokio::spawn(worker.work(stop))));
     }
 
@@ -476,7 +477,8 @@ impl Three {
     fn never_booted(&self) {
         for side in &self.sides {
             for kept in side.vmms("m") {
-                assert!(kept.is_some(), "the machine was booted from its volumes");
+                let kept = kept.expect("the machine was booted from its volumes");
+                assert_eq!(kept.node_key.as_deref(), Some("a node key"));
             }
         }
     }

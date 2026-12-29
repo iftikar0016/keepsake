@@ -109,6 +109,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         crate::keeper::ask(at, ask).await
     }
 
+    fn node_key(&self) -> Option<String> {
+        self.node_key.as_ref().map(|key| key.expose().to_owned())
+    }
+
     /// What is written down here of machine `id` being kept: none when it is not; whether the cluster was told of it, so
     /// that only its newest save will do.
     fn kept_here(&self, id: &MachineId) -> Option<bool> {
@@ -784,6 +788,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 scratch: self.shared.fresh_scratch(id)?,
                 goes_on: None,
                 pace: None,
+                node_key: self.shared.node_key(),
             }),
         };
         // Written down first: from here on the machine's volumes may lack what it wrote.
@@ -1027,6 +1032,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 from: from.dir.display().to_string(),
             }),
             pace: None,
+            node_key: self.shared.node_key(),
         });
         Ok(())
     }

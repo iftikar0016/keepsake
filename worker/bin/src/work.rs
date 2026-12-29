@@ -1380,6 +1380,9 @@ struct Shared<C, P> {
     look_now: Mutex<BTreeSet<MachineId>>,
     /// The socket of this server's keeper, for protected machines.
     keeper: Option<PathBuf>,
+    /// The cluster's node key, which the vmm of a protected machine proves to
+    /// the machine's keepers to have.
+    node_key: Option<virtax_cluster::configuration::NodeKey>,
     /// The sockets of the vmms whose end is watched for.
     watched: Mutex<BTreeSet<PathBuf>>,
     /// The machines kept here that run elsewhere and whose disks are
@@ -4010,6 +4013,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 try_now: Mutex::default(),
                 look_now: Mutex::default(),
                 keeper: None,
+                node_key: None,
                 watched: Mutex::default(),
                 followed_kept: Mutex::default(),
                 kept_flows: Mutex::default(),
@@ -4168,6 +4172,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// With this server's keeper, which has machines protected.
     pub fn with_keeper(mut self, at: PathBuf) -> Self {
         self.shared_mut().keeper = Some(at);
+        self
+    }
+
+    /// With the cluster's node key, for the keepers of protected machines.
+    pub fn with_node_key(mut self, key: virtax_cluster::configuration::NodeKey) -> Self {
+        self.shared_mut().node_key = Some(key);
         self
     }
 

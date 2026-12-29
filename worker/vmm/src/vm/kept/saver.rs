@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use kvm_ioctls::VmFd;
 use prost::Message;
+use virtax_keeper::proof::Key;
 use virtax_keeper::wire::{self, At, Packet, PageHead, SaveHead, Write};
 
 use super::gate::Bell;
@@ -160,9 +161,11 @@ impl Saver {
                 })
                 .collect(),
         };
+        let key = kept.node_key.as_deref().map(Key::new);
+        let key = key.transpose()?.unwrap_or_default();
         let mut saver = Self {
             bell: place.bell.clone(),
-            links: Links::new(open, from, place),
+            links: Links::new(open, key, from, place),
             from: from.save,
             pace: Pace::of(kept.pace),
             over: Arc::default(),

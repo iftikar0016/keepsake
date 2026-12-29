@@ -496,6 +496,7 @@ fn kept(term: u64, goes_on: Option<At>, keepers: &[Arc<StandIn>]) -> proto::Kept
             most_us: 20_000,
             still: 500,
         }),
+        node_key: Some(super::stand_in::KEY.into()),
         ..proto::Kept::default()
     }
 }
@@ -808,6 +809,7 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
                     ..Default::default()
                 },
                 half: 64 << 20,
+                key: virtax_keeper::proof::Key::new(super::stand_in::KEY).expect("a key"),
             };
             let client = Client::new(&options.socket);
             std::thread::spawn(move || serve(options));
@@ -837,6 +839,7 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
             save: claimed.at.save,
             ..proto::GoesOn::default()
         }),
+        node_key: Some(super::stand_in::KEY.into()),
         ..proto::Kept::default()
     };
     let claims = |on: usize, begin| clients[on].claim("mch_try", begin, 2 * SOON);

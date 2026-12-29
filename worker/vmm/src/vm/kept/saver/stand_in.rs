@@ -12,7 +12,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use virtax_keeper::proof::{Key, Unproven};
 use virtax_keeper::wire::{self, At, HEAD, Head, Kind, PAGE, Piece, SECTOR, Save};
+
+/// The cluster's node key.
+pub const KEY: &str = "a node key";
 
 /// Told of each save that a whole copy was brought up to.
 pub type Check = Box<dyn Fn(&Save<'_>, &Has) -> Result<(), String> + Send + Sync>;
@@ -116,6 +120,8 @@ impl StandIn {
                 std::thread::spawn(move || {
                     if let Err(error) = serving.serve(stream)
                         && !error.is::<std::io::Error>()
+                        // Its vmm ended just then, say.
+                        && error.downcast_ref() != Some(&Unproven::Silent)
                     {
                         eprintln!("a stand-in: {error:#}");
                         lock(&serving.has).wrong.push(format!("{error:#}"));
@@ -199,6 +205,8 @@ impl StandIn {
 
     fn serve(&self, mut stream: TcpStream) -> anyhow::Result<()> {
         stream.set_nodelay(true)?;
+        Key::new(KEY)?.ask(&mut stream)?;
+        stream.set_read_timeout(None)?;
         let (head, body) = hear(&mut stream)?;
         if head.kind == Kind::Ask {
             return self.asked(&mut stream, &wire::said(&body)?);

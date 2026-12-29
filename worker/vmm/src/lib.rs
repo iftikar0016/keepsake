@@ -6,6 +6,18 @@ pub mod proto {
     pub mod saved {
         tonic::include_proto!("virtax.vmm.saved");
     }
+
+    /// All but the token and the cluster's node key, which are never said.
+    impl std::fmt::Debug for Kept {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Kept")
+                .field("term", &self.term)
+                .field("on", &self.on)
+                .field("keepers", &self.keepers)
+                .field("goes_on", &self.goes_on)
+                .finish_non_exhaustive()
+        }
+    }
 }
 
 pub mod assets;
