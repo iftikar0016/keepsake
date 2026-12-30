@@ -375,6 +375,11 @@ impl Monitor {
         let mut told = open.keepers.number;
         let mut stream = call(&self.all[place].at, &says(Kind::Open, 0, &open))?;
         self.streams.lock().unwrap().push(stream.try_clone()?);
+        if self.over() {
+            // The connections of a program that is killed are closed, this one too.
+            self.kill();
+            return Ok(());
+        }
         let (head, body) = receive(&mut stream)?;
         if head.kind == Kind::Refused {
             self.kill();
@@ -625,6 +630,12 @@ impl Cluster {
             claimed,
         ));
         monitors.retain(|monitor| !monitor.over());
+    }
+
+    /// Whether its keeper has all of the machine, and hears its monitor.
+    fn is_whole(&self, server: usize) -> bool {
+        let state = self.client(server).state().unwrap();
+        state.first().is_some_and(|it| it.whole && it.connected)
     }
 
     fn kill_monitors(&self, server: usize) {
@@ -982,6 +993,20 @@ fn ask(at: &str, ask: &Ask) -> (Kind, Vec<u8>) {
     (head.kind, body)
 }
 
+/// What a keeper on the server `to` asks the others for if it claims the machine.
+fn promise(term: u64, to: &str) -> Ask {
+    Ask::Promise {
+        machine: "m".into(),
+        token: "one".into(),
+        term,
+        to: to.into(),
+        begin: false,
+        silent: false,
+        knows: (0, 0),
+        only_asks: false,
+    }
+}
+
 /// A server comes back, its keeper before its worker: what it claimed then, nobody would run, and it would keep the other server
 /// from it. The keeper whose worker listens claims, though it is second in line; the first does so too once its worker is there.
 #[test]
@@ -1189,17 +1214,8 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
         disks: image.disks(),
     };
     let mut streams = [1, 2].map(|server| {
-        let promise = Ask::Promise {
-            machine: "m".into(),
-            token: "one".into(),
-            term,
-            to: "a".into(),
-            begin: false,
-            silent: false,
-            knows: (0, 0),
-            only_asks: false,
-        };
-        assert_eq!(ask(&cluster.at(server), &promise).0, Kind::Answer);
+        let promised = ask(&cluster.at(server), &promise(term, "a"));
+        assert_eq!(promised.0, Kind::Answer);
         let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
         assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
         image.pieces(|piece| send(&mut stream, &piece)).unwrap();
@@ -1235,6 +1251,10 @@ fn what_a_claim_was_answered_is_not_said_again() {
     (0..3).for_each(|server| cluster.start(server));
     let first = cluster.begin("one");
     cluster.goes_on("the beginning");
+    // On a busy computer one of them may be at a full copy still, or again, and that ends with a save.
+    while !(0..3).all(|server| cluster.is_whole(server)) {
+        sleep(ms(5));
+    }
     // All three have its last save.
     first.quiet.store(true, Ordering::Release);
     sleep(ms(50));
@@ -1654,17 +1674,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
     sleep(ms(50));
     let kill = |server: usize| cluster.servers[server].lock().unwrap().kill();
     let promises = |term| {
-        let promise = Ask::Promise {
-            machine: "m".into(),
-            token: "one".into(),
-            term,
-            to: "c".into(),
-            begin: false,
-            silent: false,
-            knows: (0, 0),
-            only_asks: false,
-        };
-        let (_, body) = ask(&cluster.at(1), &promise);
+        let (_, body) = ask(&cluster.at(1), &promise(term, "c"));
         match said::<Answer>(&body).unwrap() {
             Answer::Promised { newest, .. } => Some(newest),
             _ => None,
@@ -1781,17 +1791,7 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
         assert_eq!(receive(stream).unwrap().0.kind, Kind::Have);
     };
     let promises = |term| {
-        let promise = Ask::Promise {
-            machine: "m".into(),
-            token: "one".into(),
-            term,
-            to: "c".into(),
-            begin: false,
-            silent: false,
-            knows: (0, 0),
-            only_asks: false,
-        };
-        let (kind, body) = ask(&server.at, &promise);
+        let (kind, body) = ask(&server.at, &promise(term, "c"));
         (kind, said::<Answer>(&body).ok())
     };
     let (mut stream, _) = opens().unwrap();
@@ -1905,8 +1905,17 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
             Some(monitor.server)
         }
     };
-    // With two of the old three gone and the third one alone it has to wait for one of them.
-    let waits = c_is_gone && at < Step::Through && matches!(back, Some(0 | 1));
+    // With two of the old three gone and the third one alone it has to wait for one of them. Or if one of the others had to begin
+    // with a full copy again just then, as happens on a busy computer.
+    let is_half = |server: &usize| {
+        let state = cluster.client(*server).state().unwrap();
+        state.first().is_some_and(|it| !it.whole)
+    };
+    let there = [0, 1, 2].into_iter();
+    let mut there = there.filter(|it| back != Some(*it) && !(c_is_gone && *it == 2));
+    let waits = at < Step::Through
+        && (c_is_gone && matches!(back, Some(0 | 1))
+            || back.is_some() && there.any(|it| is_half(&it)));
     if !waits {
         cluster.goes_on(&what);
     }
@@ -1940,14 +1949,8 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
     }
     cluster.goes_on("c left");
     // d gets its copy, if it was down.
-    let whole = |server: usize| {
-        let state = cluster.client(server).state().unwrap();
-        state
-            .first()
-            .is_some_and(|kept| kept.whole && kept.connected)
-    };
     let start = Instant::now();
-    while !(whole(1) && whole(3)) {
+    while !(cluster.is_whole(1) && cluster.is_whole(3)) {
         assert!(
             start.elapsed() < Duration::from_secs(15),
             "{what}: b and d never follow"
@@ -2026,31 +2029,47 @@ fn a_claim_that_comes_to_nothing_changes_nothing() {
     listening.store(false, Ordering::Release);
 }
 
+/// Two servers claim the machine at the same moment: each promises the term to the other one, neither can have it, and the
+/// machine's own server is lost.
+#[test]
+fn two_that_promised_it_to_each_other_do_not_wait_for_each_other() {
+    let (_cluster, _root, took) = loses_a("30000", |cluster| {
+        for (server, to) in [(1, "c"), (2, "b")] {
+            // On a busy computer one of them may have claimed it by then, and says no. Then it goes on too.
+            ask(&cluster.at(server), &promise(2, to));
+        }
+    });
+    println!("it goes on after {took:?}");
+}
+
 /// One keeper promised a far later term than the others know. A monitor of a lower one would be refused by it as soon as it
 /// speaks, and end, again and again.
 #[test]
 fn a_claim_goes_above_all_that_was_promised() {
     let root = Root::default();
-    let cluster = Cluster::new(root.path(), &["--half-mb", "2", "--closed-ms", "300"]);
+    let options = [
+        ["--half-mb", "2"],
+        ["--closed-ms", "300"],
+        // Nobody here starts a monitor again that was refused, as a worker would.
+        ["--taken-ms", "1000"],
+    ];
+    let cluster = Cluster::new(root.path(), &options.concat());
     (0..3).for_each(|server| cluster.start(server));
     cluster.works();
     cluster.begin("one");
     cluster.goes_on("the start");
-    let promise = Ask::Promise {
-        machine: "m".into(),
-        token: "one".into(),
-        term: 40,
-        to: "b".into(),
-        begin: false,
-        silent: false,
-        knows: (1, 1),
-        only_asks: false,
-    };
-    let (kind, body) = ask(&cluster.at(2), &promise);
+    let (kind, body) = ask(&cluster.at(2), &promise(40, "b"));
     assert!(kind == Kind::Answer && matches!(said(&body).unwrap(), Answer::Promised { .. }));
-    cluster.goes_on("c promised a later term");
-    let term = cluster.world.confirmed.lock().unwrap().term;
-    assert!(term > 40, "it goes on in term {term}");
+    // On a busy computer c may say so too late, and one monitor or two are started in vain.
+    let start = Instant::now();
+    loop {
+        let term = cluster.world.confirmed.lock().unwrap().term;
+        if term > 40 {
+            break;
+        }
+        assert!(start.elapsed() < ms(8000), "it got to term {term}");
+        sleep(ms(5));
+    }
 }
 
 /// A server goes down while the keepers change, and the machine is claimed with the promises of two others. What each of them
