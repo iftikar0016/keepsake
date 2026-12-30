@@ -2268,7 +2268,11 @@ async fn wherever_it_is_cut_off_an_attempt_is_there_whole_or_never_was() {
             }
         };
         there += u64::from(counts);
-        let is = if counts { "it is there" } else { "it never was" };
+        let is = if counts {
+            "it is there"
+        } else {
+            "it never was"
+        };
         *seen.entry(format!("{cut:?}, {word}: {is}")).or_default() += 1;
         trial.keep_up(&mut monitor, &[0, 1, 2]).await;
     }
@@ -2319,7 +2323,11 @@ async fn nobody_gets_a_save_while_an_attempt_is_under_way() {
             assert!(refused.message().contains("attempt"), "{refused}");
         }
         let now = trial.kept_by(&mut client).await;
-        assert_eq!((now.taken, now.confirmed), (taken, taken), "a save was taken");
+        assert_eq!(
+            (now.taken, now.confirmed),
+            (taken, taken),
+            "a save was taken"
+        );
         let said = asked.await.unwrap();
         assert_eq!(said.outcome(), Outcome::Counts, "{said:?}");
     }
@@ -2384,7 +2392,10 @@ async fn an_attempt_that_changes_too_much_fails_and_says_why() {
     runs(&monitor, "echo before > /n").await.unwrap();
     let writes = "for by in $(seq 200 | tr '\\n' ' '); do dd if=/dev/zero of=/dev/vda bs=$((by * 4096)) seek=1 count=$((1500 / by)) oflag=direct || exit 9; done";
     for (round, (command, why)) in [
-        ("dd if=/dev/urandom of=/big bs=1M count=1300", "more than one save"),
+        (
+            "dd if=/dev/urandom of=/big bs=1M count=1300",
+            "more than one save",
+        ),
         (writes, "more than one save"),
         ("dd if=/dev/urandom of=/big bs=1M count=100", ""),
         ("dd if=/dev/urandom of=/big bs=1M count=800", ""),
@@ -2401,7 +2412,10 @@ async fn an_attempt_that_changes_too_much_fails_and_says_why() {
             said.outcome(),
             began.elapsed(),
             said.why,
-            String::from_utf8_lossy(&said.errors).lines().last().unwrap_or_default()
+            String::from_utf8_lossy(&said.errors)
+                .lines()
+                .last()
+                .unwrap_or_default()
         );
         assert!(said.why.contains(why), "{said:?}");
         let there = if why.is_empty() {

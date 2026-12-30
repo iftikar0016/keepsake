@@ -13,7 +13,9 @@ use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
 use crate::files::Fs;
-use crate::inside::{self, Call, Env, Exec, GuestServices, INTERRUPTED, Logs, Raw, Tunnel};
+use crate::inside::{
+    self, Attempt, Call, Env, Exec, GuestServices, INTERRUPTED, Logs, Raw, Tunnel,
+};
 use crate::json::{self, Json};
 use crate::making::{self, Kind, Making, Start, described, filtered, redescribed};
 use crate::out::{self, Item, Passed, Shown, Side, Status, Table, View};
@@ -83,6 +85,11 @@ pub enum Machine {
     Console(Id),
     #[command(about = "Run a command inside a running machine")]
     Exec(Exec),
+    #[command(
+        about = "Run a command inside a protected machine, and have the machine as it was before it unless it ends with 0",
+        long_about = "Run a command inside a protected machine, and have the machine as it was before it unless it ends with 0: its memory, its disks and its programs, whatever the command did.\n\nUntil it is over nobody hears anything of the machine, so the command gets no answer from any other one, and what it writes is shown when it is over. It is one save: it may change about 1 GB, of which 512 MB on disks."
+    )]
+    Attempt(Attempt),
     #[command(about = "Show what a machine's command has written")]
     Logs(Logs),
     #[command(about = "Connect to a port inside a machine, over its own channel, without a net")]
@@ -138,6 +145,7 @@ impl Machine {
             Self::Names(command) => command.run(cx).await,
             Self::Console(id) => console(id, cx).await,
             Self::Exec(command) => command.run(cx).await,
+            Self::Attempt(command) => command.run(cx).await,
             Self::Logs(command) => command.run(cx).await,
             Self::Tunnel(command) => command.run(cx).await,
             Self::Fs(command) => command.run(cx).await,

@@ -61,6 +61,9 @@ static OLDER_WHOLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// Calls whose stream failed, or that were dropped, before they answered.
 static CALLS_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The name of the attempt init still knows.
+static KEPT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 fn tally(count: &std::sync::atomic::AtomicU32) -> u32 {
     count.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -207,6 +210,33 @@ impl Reach for Fake {
             // when its control node stops.
             return Ok(Response::new(Box::pin(tokio_stream::pending())));
         }
+        if start.method == "/virtax.vmm.Attempt/Run" {
+            let Some(call_request::Request::Chunk(first)) =
+                said.message().await?.and_then(|next| next.request)
+            else {
+                return Err(Status::invalid_argument("no attempt"));
+            };
+            let asked = virtax_machine::proto::Attempt::decode(first.bytes.as_slice())
+                .expect("the control node sends an attempt");
+            return match asked.command[0].as_str() {
+                // Its word is lost, and init knows it, or does not.
+                "kept" => {
+                    *KEPT.lock().unwrap() = asked.name;
+                    Err(Status::unavailable("the vmm is gone"))
+                }
+                "lost" => Err(Status::unavailable("the vmm is gone")),
+                "older" => Err(Status::unimplemented("init has no such service")),
+                "busy" => Err(Status::failed_precondition("an attempt is under way")),
+                _ => Ok(Response::new(Box::pin(tokio_stream::iter([Ok(Chunk {
+                    bytes: virtax_machine::proto::Attempted {
+                        outcome: virtax_machine::proto::attempted::Outcome::Counts.into(),
+                        output: format!("within {}", asked.within).into_bytes(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                })])))),
+            };
+        }
         if start.method == "/virtax.init.Init/Join" {
             let Some(call_request::Request::Chunk(first)) =
                 said.message().await?.and_then(|next| next.request)
@@ -215,7 +245,8 @@ impl Reach for Fake {
             };
             let asked = init::JoinRequest::decode(first.bytes.as_slice())
                 .expect("the control node sends a join request");
-            if asked.exec == "gone" {
+            let attempted = asked.exec.starts_with("attempt-");
+            if asked.exec == "gone" || attempted && *KEPT.lock().unwrap() != asked.exec {
                 return Err(detailed(
                     Code::NotFound,
                     "no command of that name is kept in the machine",
@@ -634,6 +665,29 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             }),
             "init's NoSuchExec passes under its own name"
         );
+        let attempt = |command: &str, within| inside::AttemptRequest {
+            machine: placed.id.clone(),
+            command: vec![command.to_owned()],
+            within,
+            ..Default::default()
+        };
+        use virtax_machine::proto::attempted::Outcome;
+        let said = inside.attempt(attempt("true", None)).await.unwrap();
+        let said = said.into_inner();
+        assert_eq!(said.outcome(), Outcome::Counts);
+        assert_eq!(said.output, b"within 30");
+        for (command, outcome) in [("kept", Outcome::Counts), ("lost", Outcome::Failed)] {
+            let said = inside.attempt(attempt(command, Some(5))).await.unwrap();
+            assert_eq!(said.into_inner().outcome(), outcome, "{command}");
+        }
+        for (command, within, says) in [
+            ("older", None, "knows no attempts"),
+            ("busy", None, "an attempt is under way"),
+            ("true", Some(121), "120 s at most"),
+        ] {
+            let refused = inside.attempt(attempt(command, within)).await.unwrap_err();
+            assert!(refused.message().contains(says), "{refused}");
+        }
         let answers = inside
             .join(tokio_stream::iter([inside::JoinRequest {
                 request: Some(inside::join_request::Request::Start(inside::JoinStart {

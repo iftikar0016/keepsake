@@ -41,12 +41,12 @@ pub async fn run(
 ) -> Result<(Attempted, Option<Attempt>), Status> {
     let mut attempt = blocking(move || attempt.begins())
         .await?
-        .map_err(|error| Status::unavailable(format!("{error:#}")))?;
+        .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
     let channel = match connect(connector).await {
         Ok(channel) => channel,
         Err(error) => {
             attempt.never_began();
-            return Err(Status::unavailable(format!(
+            return Err(Status::failed_precondition(format!(
                 "nothing in the machine takes the command, and nothing was attempted: {error}"
             )));
         }
