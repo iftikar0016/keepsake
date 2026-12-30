@@ -446,7 +446,8 @@ impl State {
             });
         };
         let Some(base) = claim.base else {
-            if broken == Break::BootAlone && says(self.has[server].newest).is_none() && may(server) {
+            if broken == Break::BootAlone && says(self.has[server].newest).is_none() && may(server)
+            {
                 let mut next = self.clone();
                 promise(&mut next, server);
                 next.claims[term][server].base = Some(0);

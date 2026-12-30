@@ -270,8 +270,7 @@ impl Settling {
         if (known.laid, known.turn) != (Some(self.at), self.turn) {
             self.files.iter().try_for_each(|file| file.sync())?;
             let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
-            self.free
-                .once_there_is_room(|| states.write(&self.state))?;
+            self.free.once_there_is_room(|| states.write(&self.state))?;
             self.free.once_there_is_room(|| {
                 self.known.change(|about| {
                     about.laid = Some(self.at);
@@ -323,7 +322,8 @@ impl Back {
                 let files = self.files.as_mut();
                 let files = files.ok_or_else(|| anyhow::anyhow!("a save came before a copy"))?;
                 let save = frame.save()?;
-                self.free.once_there_is_room(|| files.lay(frame.at, &save))?;
+                self.free
+                    .once_there_is_room(|| files.lay(frame.at, &save))?;
             }
             Order::Settle(part) => return Ok(self.settling(Then::Free(part))),
             Order::Whole(files, done) => {

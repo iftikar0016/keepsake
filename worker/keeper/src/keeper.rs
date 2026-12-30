@@ -23,7 +23,8 @@ use crate::proof::{Key, Unproven};
 use crate::rules;
 use crate::store::{About, Shape, Store, word};
 use crate::wire::{
-    Answer, Ask, At, HEAD, Head, Keeper as Name, Kept, Kind, MOST, Open, Opened, Refused, said, says,
+    Answer, Ask, At, HEAD, Head, Keeper as Name, Kept, Kind, MOST, Open, Opened, Refused, said,
+    says,
 };
 
 /// The most that is read from somebody who has not shown a machine's token.
@@ -525,7 +526,11 @@ impl Keeper {
                 if begin {
                     if let Err(why) = self.room() {
                         let why = format!("{why:#}");
-                        return Ok(stream.write_all(&says(Kind::Answer, 0, &Answer::No { why }))?);
+                        return Ok(stream.write_all(&says(
+                            Kind::Answer,
+                            0,
+                            &Answer::No { why },
+                        ))?);
                     }
                     self.begin(&machine, &token, &[], false)?;
                 }

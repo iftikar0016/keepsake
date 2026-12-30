@@ -801,7 +801,10 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
     assert!(two.is::<Nothing>(), "two do not say it: {two:#}");
 
     // Now the other two get all of it, and a save that is not open.
-    let term = cluster.client(0).state().unwrap()[0].promised.max(claimed.term) + 1;
+    let term = cluster.client(0).state().unwrap()[0]
+        .promised
+        .max(claimed.term)
+        + 1;
     restart(&[1, 2]);
     let mut dice = Dice(7);
     let mut image = Image::new(PAGES, SECTORS);
