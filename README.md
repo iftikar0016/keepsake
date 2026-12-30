@@ -121,7 +121,7 @@ Our servers are virtual machines themselves (4 processors each, a network disk),
 proof/here.sh
 ```
 
-It builds the monitor and the keeper, runs a machine with three keepers beside it, kills its monitor 90 times while one connection stays open, and runs the keepers' own tests.
+It builds the monitor and the keeper, runs a machine with three keepers beside it, kills its monitor 90 times while one connection stays open, compares the copies, and runs the keepers' own tests. On a new cloud server with Ubuntu 24.04, 12 processors and nested virtualization that took 4 minutes, building included.
 
 **On three servers.** Set up a virtax 0.1.26 cluster with three workers as [its guide says](https://docs.virtax.dev/setup/install), then put these programs in the place of its own:
 

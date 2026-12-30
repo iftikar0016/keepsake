@@ -28,4 +28,4 @@ run a_monitor_that_stands_by_goes_on_at_once "the same 60 times, with a monitor 
 run what_its_saves_say_is_what_a_full_copy_finds "two keepers that followed it for long are compared with one that lost everything and got a new copy"
 run killed_as_it_begins_to_be_protected_it_starts_anew_or_goes_on "killed 24 times just as its protection begins"
 [ -n "$only" ] || { echo; echo "the keepers: power cuts at every step of their writing, and their rules in every order of events"
-  cargo test --quiet --profile quick -p virtax-keeper 2>&1 | grep -E "^test result|FAILED|panicked" | sed 's/^/  /'; }
+  cargo test --quiet --profile quick -p virtax-keeper 2>&1 | grep -E "^test result|FAILED|panicked" | grep -v " 0 passed; 0 failed" | sed 's/^/  /'; }
