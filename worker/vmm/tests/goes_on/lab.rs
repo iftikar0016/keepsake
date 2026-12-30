@@ -254,6 +254,18 @@ fn cut(servers: &[Arc<Mutex<Held>>], mut strike: Strike, one: usize, number: u64
     for at in &which {
         all[*at].disk.as_mut().expect("it is up").stops();
     }
+    // Of a server that loses its power nothing says that all stops in the same microsecond. Its programs may outlive the disk
+    // a little, and only then is a save often on its way to it: what of it got there is for the dice.
+    if strike.dice.percent(60) {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(15)
+            && !which
+                .iter()
+                .all(|at| all[*at].disk.as_ref().is_some_and(Disk::is_in_the_middle))
+        {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
     for at in &which {
         for program in &all[*at].programs {
             // SAFETY: a plain system call, on a program of this test that nobody has waited for.
@@ -331,6 +343,7 @@ struct Tally {
     /// Those that came while the machine was going on after another.
     during: BTreeMap<String, u64>,
     forgot: u64,
+    torn: u64,
     kept: u64,
     takeovers: u64,
     stood_by: u64,
@@ -575,7 +588,8 @@ impl Lab {
                 let Stage::Off(back) = std::mem::replace(&mut self.stages[on], Stage::Up) else {
                     unreachable!();
                 };
-                let (disk, proven) = back.join().map_err(|_| "a disk went wrong")?;
+                let (mut disk, proven) = back.join().map_err(|_| "a disk went wrong")?;
+                self.tally.torn += std::mem::take(&mut disk.torn);
                 match proven.map_err(|error| format!("server {on}: {error}"))? {
                     Proven::Forgot => self.tally.forgot += 1,
                     Proven::Kept => self.tally.kept += 1,
@@ -1455,8 +1469,8 @@ impl Lab {
             tally.refused_claims
         );
         println!(
-            "virtax-try: the canaries were right each time: {} disks forgot what was not flushed, {} kept a part of it or were flushed by others; {} times all three keepers were compared; {pages} pages were looked at, whether a save misses one",
-            tally.forgot, tally.kept, tally.compared
+            "virtax-try: the canaries were right each time: {} disks forgot what was not flushed, {} kept a part of it or were flushed by others, and {} times a part of a save that was on its way was there; {} times all three keepers were compared; {pages} pages were looked at, whether a save misses one",
+            tally.forgot, tally.kept, tally.torn, tally.compared
         );
         println!(
             "virtax-try: {asked} questions answered over one connection, the longest wait {longest:.1?}; a round takes {} ms (half of them), {} ms (nine of ten)",
@@ -1464,7 +1478,7 @@ impl Lab {
             took(90)
         );
         println!(
-            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three}],\"monitors\":{},\"asked_again\":{},\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
+            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three}],\"monitors\":{},\"asked_again\":{},\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"torn\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
             self.seed,
             tally.alone,
             tally.asked_again,
@@ -1475,6 +1489,7 @@ impl Lab {
             tally.two_went,
             tally.compared,
             tally.forgot,
+            tally.torn,
             longest.as_millis(),
             failed
                 .as_ref()

@@ -96,6 +96,8 @@ struct Platter {
     flushes: u64,
     /// The power is off: nothing is answered.
     stopped: bool,
+    /// What a keeper was writing as the power went, to be on the disk at once.
+    on_the_way: Vec<(usize, Vec<u8>)>,
 }
 
 impl Platter {
@@ -209,6 +211,8 @@ pub struct Disk {
     /// one before.
     device: usize,
     at: PathBuf,
+    /// How many writes that were on their way got there in part.
+    pub torn: u64,
 }
 
 /// A block full of one number, at an address that a disk can read from by itself.
@@ -239,6 +243,7 @@ impl Disk {
             blocks: Vec::new(),
             flushes: 0,
             stopped: true,
+            on_the_way: Vec::new(),
         };
         let mut disk = Self {
             platter: Arc::new(Mutex::new(platter)),
@@ -252,6 +257,7 @@ impl Disk {
             },
             device: dice.below(16) as usize,
             at,
+            torn: 0,
         };
         let device = disk.plugs_in()?;
         let made = std::process::Command::new("mkfs.ext4")
@@ -318,6 +324,11 @@ impl Disk {
         }
     }
 
+    /// Whether it stopped in the middle of a write that was to be on it at once.
+    pub fn is_in_the_middle(&self) -> bool {
+        !lock(&self.platter).on_the_way.is_empty()
+    }
+
     /// Lets go of the device, so that who waited for it can die. They are to be killed before.
     pub fn lets_go(&mut self) {
         if let Some(plugged) = &self.plugged {
@@ -329,7 +340,16 @@ impl Disk {
     /// The power is back: what the canaries said. Everybody who used the disk is dead.
     pub fn comes_back(&mut self, lasts: Lasts, dice: &mut Dice) -> io::Result<Proven> {
         self.goes()?;
-        lock(&self.platter).forgets((lasts == Lasts::Part).then_some(dice));
+        {
+            let mut platter = lock(&self.platter);
+            platter.forgets((lasts == Lasts::Part).then_some(dice));
+            for (at, data) in std::mem::take(&mut platter.on_the_way) {
+                let there = platter.now[at..at + data.len()].chunks(SECTOR);
+                let same = there.zip(data.chunks(SECTOR)).filter(|(a, b)| a == b);
+                let same = same.count();
+                self.torn += u64::from(same > 0 && same < data.len() / SECTOR);
+            }
+        }
         // The kernel may still look for partitions on a device whose use before is just over, and have errors of that in mind:
         // then the next one is taken. The disk itself lost nothing by that.
         let mut tries = 0;
@@ -572,6 +592,9 @@ fn serve(platter: &Mutex<Platter>, mut stream: UnixStream) -> io::Result<()> {
             // It was on its way as the power went: some of it may have got there, whatever it asked for.
             if what & 0xffff == 1 {
                 platter.writes(at, &data, false);
+                if what & FUA != 0 && length > BLOCK {
+                    platter.on_the_way.push((at, data));
+                }
             }
             continue;
         }
