@@ -10,6 +10,7 @@ use kvm_ioctls::{Kvm, VcpuFd};
 use virtax_keeper::wire::{Run, SECTOR, Save, SaveHead};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
 
+use super::attempt::Counts;
 use super::stand_in::{Check, Has, StandIn};
 use super::*;
 use crate::vm::bus::{Bus, lock};
@@ -868,6 +869,94 @@ fn nothing_is_let_go_while_only_one_keeper_answers() {
     slow(0..1, 0);
     until(&|| saver.now().confirmed > after.taken + 10 && lock(&outside.heard).len() > heard);
     slow(0..2, 0);
+    drop(saver);
+    running.stops();
+    nothing_wrong(&outside);
+}
+
+/// Two of the keepers answer no save, or do again and say what they have.
+fn away(outside: &Outside, are: bool) {
+    for keeper in &outside.keepers[..2] {
+        keeper.mute.store(are, Ordering::Release);
+        if !are {
+            keeper.cut();
+        }
+    }
+}
+
+fn wait_until(saver: &Saver, what: impl Fn() -> bool) {
+    let until = Instant::now() + 6 * SOON;
+    while !what() {
+        assert!(Instant::now() < until, "{:?}", saver.now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// With two keepers away no attempt begins. The machine is as if nobody had asked: no save has to have all it does meanwhile,
+/// which may be more than one can have, and it is saved again once they are back.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn an_attempt_that_never_began_leaves_nothing_behind() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside(directory.path(), &Arc::default());
+    let (mut running, subject) = Running::with(&FILLS, None, None, &outside, 101);
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, &outside.keepers)).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    // Each keeper may still get its first copy.
+    wait_until(&saver, || saver.now().copying.is_empty());
+    away(&outside, true);
+    // No other save is taken then, and so none that could hide what is left.
+    wait_until(&saver, || saver.now().taken - saver.now().confirmed == 2);
+    let attempt = saver.tries().expect("nobody attempts anything");
+    assert!(attempt.begins().is_err(), "it began without two keepers");
+    assert!(!saver.links.is_whole(), "the next save has to have it all");
+    saver.undisturbed().expect("nothing is attempted");
+    let taken = saver.now().taken;
+    away(&outside, false);
+    wait_until(&saver, || saver.now().confirmed > taken + 10);
+    drop(saver);
+    running.stops();
+    nothing_wrong(&outside);
+}
+
+/// Until the save of an attempt is out nobody begins another one: whoever waits for the first would take what becomes of the
+/// second for its own.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn an_attempt_waits_until_the_one_before_is_out() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside(directory.path(), &Arc::default());
+    let (mut running, subject) = Running::new(None, None, &outside, 111);
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, &outside.keepers)).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    wait_until(&saver, || saver.now().copying.is_empty());
+    let first = saver.tries().and_then(attempt::Attempt::begins);
+    // Dropped after a word that is wrong it would end the tests.
+    let mut first = std::mem::ManuallyDrop::new(first.expect("it begins"));
+    let before = saver.now().taken;
+    away(&outside, true);
+    let (word, second) = std::thread::scope(|scope| {
+        let word = scope.spawn(|| first.counts(SOON));
+        wait_until(&saver, || saver.now().taken > before);
+        let second = saver.tries().map(std::mem::ManuallyDrop::new);
+        (word.join().expect("a word"), second)
+    });
+    assert_eq!(word, Counts::Unknown, "one keeper has its save");
+    assert!(second.is_err(), "another one began before it was out");
+    away(&outside, false);
+    wait_until(&saver, || saver.now().confirmed > before);
+    let until = Instant::now() + SOON;
+    let third = loop {
+        match saver.tries() {
+            Ok(third) => break third,
+            Err(error) => assert!(Instant::now() < until, "{error:#}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let mut third = third.begins().expect("it begins");
+    assert_eq!(third.counts(SOON), Counts::Yes);
     drop(saver);
     running.stops();
     nothing_wrong(&outside);
