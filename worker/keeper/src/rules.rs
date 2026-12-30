@@ -72,7 +72,10 @@ impl Set {
     #[must_use]
     pub fn changed(&self) -> Self {
         let mut before = self.before.clone();
-        let left = self.keepers.iter().filter(|keeper| !self.stays(&keeper.name));
+        let left = self
+            .keepers
+            .iter()
+            .filter(|keeper| !self.stays(&keeper.name));
         before.extend(left.map(|keeper| keeper.at.clone()));
         before.retain(|at| self.next.iter().all(|keeper| keeper.at != *at));
         before.sort_unstable();

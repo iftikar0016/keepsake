@@ -192,8 +192,8 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
         manager("daemon-reload");
         manager(&format!("start --no-block {own}-worker.service"));
         assert!(
-            until(&|| restarts() >= 1, Duration::from_secs(90)),
-            "the storage server failed and was started again"
+            until(&|| restarts() >= 1, Duration::from_secs(15)),
+            "the storage server failed and was started again, without waiting for the sockets of a program that had ended"
         );
         assert_ne!(
             state("worker"),

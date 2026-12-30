@@ -37,7 +37,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 (keeper, since)
             })
             .collect();
-        let long = away.iter().filter(|(_, since)| since.elapsed() >= self.replaced_after);
+        let long = away
+            .iter()
+            .filter(|(_, since)| since.elapsed() >= self.replaced_after);
         let long = long.map(|(keeper, _)| keeper.clone()).collect();
         if !away.is_empty() {
             all.insert(id.clone(), away);
@@ -101,14 +103,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         } else if kept.leaving.is_none() {
-            let gone = long.into_iter().find(|keeper| kept.keepers.contains(keeper));
+            let gone = long
+                .into_iter()
+                .find(|keeper| kept.keepers.contains(keeper));
             if let Some(gone) = &gone {
                 tracing::warn!(%id, keeper = %gone, "a keeper of the machine is away for too long: another worker is to take its place");
             }
             word.replace = gone;
         }
         if kept.leaving.is_some() || lock(&self.away).contains_key(id) {
-            let soon = (self.replaced_after / 8).clamp(Duration::from_millis(50), Duration::from_secs(1));
+            let soon =
+                (self.replaced_after / 8).clamp(Duration::from_millis(50), Duration::from_secs(1));
             self.shared.look_again(id, soon);
         }
         Ok(word)

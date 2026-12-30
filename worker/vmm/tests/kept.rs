@@ -244,7 +244,9 @@ impl Try {
     fn new(memory: u64) -> Self {
         let dir = tempfile::tempdir_in("/dev/shm").unwrap();
         let blocks = Served::serve(dir.path(), &tokio::runtime::Handle::current());
-        let named = (0..3).map(|number| Self::server(dir.path(), number)).collect();
+        let named = (0..3)
+            .map(|number| Self::server(dir.path(), number))
+            .collect();
         let mut trial = Self {
             archive: guest(dir.path()),
             blocks,

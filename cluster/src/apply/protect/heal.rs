@@ -2,7 +2,7 @@
 //! which one is to go (`leaving`) and which one gets the copy in its place (`coming`): only the machine's worker knows when
 //! that one counts, and says so with the machine's `keepers` as they are then.
 
-use super::{change_machine, machine_at, place, proto, protected, Machines, Phase, Refusal, State};
+use super::{Machines, Phase, Refusal, State, change_machine, machine_at, place, protected, proto};
 
 /// Whether `worker` keeps `kept`, or is about to: a copy may be there already.
 pub(crate) fn keeps(kept: &proto::Protected, worker: &str) -> bool {

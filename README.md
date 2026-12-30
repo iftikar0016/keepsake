@@ -16,9 +16,9 @@ This is a fork of [virtax](https://github.com/boxd-sh/virtax) 0.1.26 with one ne
 
 | What happened to three servers with two busy machines on them | Rounds | Callers heard nothing for | Forgotten |
 |---|---|---|---|
-| The monitor of a machine is killed with `kill -9` | TODO | TODO | 0 |
-| The server a machine runs on goes down, without a shutdown | TODO | TODO | 0 |
-| All three servers go down in the same instant | TODO | until they had booted, about 55 s | 0 |
+| The monitor of a machine is killed with `kill -9` | 12 | 0.4 s, at most 0.6 s | 0 |
+| The server a machine runs on goes down, without a shutdown | 36 | 0.45 s, at most 0.8 s | 0 |
+| All three servers go down in the same instant | 18 | until two had booted: 41 s, at most 58 s | 0 |
 
 One of the machines has its state in memory alone, the other is a Postgres with one transaction left open through it all. Two programs outside [hold them to every answer they ever gave](#how-it-was-tested). Without protection a machine survives none of the three. When its monitor is killed it stays stopped. When its server goes down it [waits until that server is back](https://docs.virtax.dev/setup/worker-failure), and starts anew from its disk: what it had in memory is gone, and so are its callers' connections.
 
@@ -63,30 +63,43 @@ The same path is taken whatever failed. The worker finds a machine that should r
 
 ## How it was tested
 
-**On three real servers, crashed for real.** Three cloud servers run virtax, a fourth has the pool and the public addresses, and a fifth, outside, talks to the machines and judges. A crash is `echo b > /proc/sysrq-trigger`: the kernel starts again at once, with no shutdown and nothing written that was not written yet. For "all three" it is done on all of them within the same millisecond. A round counts only if what was to go down did go down. The scripts are in [`proof/`](proof), and every round is a line in [`proof/results/`](proof/results).
+**On three servers, crashed for real.** Three cloud servers, virtual machines themselves, run virtax. A fourth has the pool and the public addresses, and a fifth, outside, talks to the machines and judges. A crash is `echo b > /proc/sysrq-trigger`: the kernel starts again at once, with no shutdown and nothing written that was not written yet. For "all three" it is done on all of them within the same millisecond. A round counts only if what was to go down did go down. The scripts are in [`proof/`](proof), and every round is a line in [`proof/results/`](proof/results).
 
 Two judges keep account of all the machines ever said, and compare:
 
 - [`customer.py`](proof/customer.py) holds 20 connections to [`teller.py`](proof/teller.py), a program whose state is nowhere but in its memory. Each question depends on every answer before it. So a step taken back, a wrong answer, a restart, a closed connection and a silent one are all noticed. Two more connections only listen.
 - [`bank.py`](proof/bank.py) moves money in a Postgres over 8 connections, and in the end looks for every commit it was told of. One transaction is opened before the crash and committed after it.
 
-**With other machines.** The same was done with a Debian that boots by its own firmware and knows nothing of virtax, and with a Postgres on four processors, 3 GB of memory and two disks: TODO rounds of every kind. That found the worst fault of all: a machine that wrote a gigabyte at once, as that Debian's firmware does when it starts, was silent to its keepers for a second and taken for dead, just as its protection began.
+The last build went through 84 rounds in a row, and every one went well:
 
-**On disks that forget.** A cloud server's disk never loses what was written and not flushed, a real one may. So the servers' state was put on a disk that does ([`strict-disk.sh`](proof/strict-disk.sh)): TODO power cuts of all servers, all well. The control: with a disk under the keepers that says it flushed and did not, the judges fail the round, as they have to.
+| | Rounds | Callers heard nothing for: half of the rounds | At most |
+|---|---|---|---|
+| The monitor is killed | 12 | 0.4 s | 0.55 s |
+| The monitor freezes for 4 s and wakes again | 6 | 0.39 s | 0.44 s |
+| Its server is cut off from the other two for 12 s, and lives on | 6 | 0.36 s | 0.52 s |
+| Its server goes down | 36 | 0.45 s | 0.78 s |
+| Its server goes down, and then the next one | 6 | 31 s | 42 s |
+| All three servers go down at once | 18 | 41 s | 58 s |
 
-**Page by page.** After a power cut under load, before any machine goes on, what the three keepers have of it is compared: memory, state and disk ([`compare.sh`](proof/compare.sh)). TODO rounds, not one page different.
+With two servers gone a machine waits until one of them has booted again. In these rounds the judges checked 10.2 million answers and 586,381 commits. None was forgotten, none was wrong, and no connection closed.
+
+**With other machines.** The same was done with a Debian that boots by its own firmware and knows nothing of virtax, and with a Postgres on four processors, 3 GB of memory and two disks: 19 rounds, of every kind. That found the worst fault of all: a machine that wrote a gigabyte at once, as that Debian's firmware does when it starts, was silent to its keepers for a second and taken for dead, just as its protection began.
+
+**On disks that forget.** A cloud server's disk never loses what was written and not flushed, a real one may. So the servers' state was put on a disk that does ([`strict-disk.sh`](proof/strict-disk.sh)): 24 crashes, 19 of them of all three servers at once, all well. The control: with a disk under the keepers that says it flushed and did not, the judges fail the round, as they have to.
+
+**Page by page.** After a power cut under load, before any machine goes on, what the three keepers have of it is compared: memory, state and disk ([`compare.sh`](proof/compare.sh)). 6 rounds, not one page different.
 
 **Every order of events.** What a keeper does with a message is decided by [a few small functions](worker/keeper/src/rules.rs). [A model](worker/keeper/src/rules/model.rs) runs them through every order in which three keepers, monitors, claims, lost and late messages and crashes can meet: 13.4 million states. Twelve mistakes are put in on purpose, one at a time, and each is found.
 
 **Power cuts in the middle of writing.** The keeper's files are on a simulated disk whose power goes after any number of writes. Each sector written since the last flush is then found as it was after any of those writes, or before all of them. 10,240 cuts, and what is read back is always exactly one whole save, and none that was confirmed is missing.
 
-**A guest that checks itself.** On one server, the monitor is killed again and again while a small guest watches its own memory, its disk, its clocks and one open connection. After 3,000 saves the copy that stands by was compared with the machine, byte for byte.
+**A guest that checks itself.** On one server, the monitor is killed again and again while a small guest watches its own memory, its disk, its clocks and one open connection. After 3,000 saves the copy that stands by was compared with what a keeper has, byte for byte. And a keeper that had heard every save of a running machine was compared with one that had just been given all of its memory anew: a page that the search for changes misses would show there.
 
-**Read again from the start.** Once it all worked, every part was gone through once more, only to look for what could go wrong. That found 30 faults, and each was fixed with a test that fails without the fix. The worst could have lost a confirmed save in a power cut. The long runs on the servers found more, of the kind no reader sees: after a restart a server had two copies of one machine in its books and lost sight of the one that was running, which later wrote old pages over the machine. What was found, and how, is in the commit messages.
+**Read again from the start.** Once it all worked, every part was gone through once more, only to look for what could go wrong. That found 30 faults, and each was fixed with a test that fails without the fix. The worst could have lost a confirmed save in a power cut. A review from outside then named two more ways to lose something confirmed: every server goes down in the moment protection begins, and the keepers' disks fill up. Both are closed, each with a test that fails without it. The long runs on the servers found more, of the kind no reader sees: after a restart a server had two copies of one machine in its books and lost sight of the one that was running, which later wrote old pages over the machine. What was found, and how, is in the commit messages.
 
 ## What it costs
 
-Every answer waits until two servers have it. On these servers that is 1.3 ms more, of which 0.7 are the flush of a cloud disk. Whoever asks one small question after the other pays it each time, work inside the machine hardly notices. Measured by [`cost.sh`](proof/cost.sh) from outside, through virtax's ingress; each figure is the middle one of three or four runs:
+Every answer waits until two servers have it. On these servers that is 1.3 ms more, of which 0.7 are the flush of a cloud disk. Whoever asks one small question after the other pays it each time, work inside the machine hardly notices. Measured by [`cost.sh`](proof/cost.sh) from outside, through virtax's ingress; each figure is the middle one of three or four runs. The machines have one processor and 1 GB of memory:
 
 | | Without protection | Protected |
 |---|---|---|
@@ -98,7 +111,7 @@ Every answer waits until two servers have it. On these servers that is 1.3 ms mo
 
 While Postgres vacuums its tables under that load, the longest anybody waited was 0.4 s, or 0.8 s with `vacuum full`. Without protection it is less than 0.1 s.
 
-A machine that is as busy as these takes 0.7 to 1 more processor of its server for finding what changed, and a fifth of one on each server for its keeper and its copy. It needs its memory a second time on each of the other two servers, where the copy stands by, and on each keeper's disk its memory, what it wrote, and a journal of 256 MB. So protect what has to survive, not everything.
+A machine that is as busy as these takes 0.7 to 1 more processor of its server for finding what changed, and a fifth of one on each server for its keeper and its copy. On its own server it needs up to as much memory again, for the pages it writes. It needs its memory a second time on each of the other two servers, where the copy stands by, and on each keeper's disk its memory, what it wrote, and a journal of 256 MB. So protect what has to survive, not everything.
 
 Our servers are virtual machines themselves (4 processors each, a network disk), where every fault and every exit of a guest costs several times what it does on a real computer. There it should cost less. We had none to measure it on.
 
@@ -108,9 +121,12 @@ Our servers are virtual machines themselves (4 processors each, a network disk),
 - **It needs three servers, and two of them to go on.** With one left, a machine waits until a second is back. If the disks of two are lost for good, so are its saves.
 - **Connections a machine opened itself to the outside are lost** when another server goes on with it: they left under the old server's address. Those that callers opened to it stay.
 - **A connection opened in the last 100 ms before a crash may be unknown to the other servers.** A caller who only listens on it hears nothing until it says something itself.
+- **If the server with the public addresses loses its power as well**, the machines go on, and so does everybody who asks them something. Who only listens hears nothing until it says something itself, since virtax's ingress node forgot the connection.
+- **A keeper with less than 1 GB free on its disk takes in no more.** If that happens to two of the three, callers wait until there is room. Nothing is lost.
 - **`vx machine exec` and logs being followed end** when another server goes on, and have to be asked for again.
-- **While it is protected, a machine cannot be paused, hibernated, captured, moved or resized, and no disk can be plugged or copied.** `vx machine unprotect` first. Space its files give up is only returned to the pool afterwards.
+- **While it is protected, a machine cannot be paused, hibernated, captured, moved or resized, and no disk can be plugged or copied.** `vx machine unprotect` first. Space its files give up is only returned to the pool afterwards, and memory it does not use to its server.
 - **A server that dies while a machine is being stopped or unprotected** makes that machine wait until the server is back.
+- **It was tried on x86-64 with Intel processors only.** The code for arm64 compiles, and has never run.
 - **What goes to the keepers is not encrypted.** They only talk to whoever proves to have the cluster's node key, but a machine's memory crosses the servers' network in clear, as its disks do on the way to virtax's pool.
 
 ## Try it
@@ -123,7 +139,7 @@ proof/here.sh
 
 It builds the monitor and the keeper, runs a machine with three keepers beside it, kills its monitor 90 times while one connection stays open, compares the copies, and runs the keepers' own tests. On a new cloud server with Ubuntu 24.04, 12 processors and nested virtualization that took 4 minutes, building included.
 
-**On three servers.** Set up a virtax 0.1.26 cluster with three workers as [its guide says](https://docs.virtax.dev/setup/install), then put these programs in the place of its own:
+**On three servers.** Set up a virtax 0.1.26 cluster with three workers as [its guide says](https://docs.virtax.dev/setup/install), then stop its machines and put these programs in the place of its own:
 
 ```sh
 proof/install.sh cluster.toml        # builds, copies, and starts a keeper on each worker

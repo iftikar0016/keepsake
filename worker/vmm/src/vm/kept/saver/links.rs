@@ -425,7 +425,11 @@ impl Links {
             talk.keepers.all().all(|keeper| keeper.name != coming),
             "{coming} counts as one of its keepers already"
         );
-        if talk.coming.as_ref().is_some_and(|it| it.keeper.name == coming) {
+        if talk
+            .coming
+            .as_ref()
+            .is_some_and(|it| it.keeper.name == coming)
+        {
             talk.gives_up_coming();
         }
         drop(talk);

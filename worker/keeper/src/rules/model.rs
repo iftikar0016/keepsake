@@ -51,7 +51,11 @@ static ENOUGH: LazyLock<[[bool; 1 << MOST]; 5]> = LazyLock::new(|| {
 
 /// Everybody whose word may count, one bit each.
 static ALL: LazyLock<[u8; 5]> = LazyLock::new(|| {
-    let all = |set: usize| SETS[set].all().fold(0, |all, it| all | 1 << server(&it.name));
+    let all = |set: usize| {
+        SETS[set]
+            .all()
+            .fold(0, |all, it| all | 1 << server(&it.name))
+    };
     std::array::from_fn(all)
 });
 
@@ -127,6 +131,8 @@ enum Break {
     ClaimWithAnyTwo,
     /// The keepers forget the machine by the old three alone though they change.
     ForgetByTheOld,
+    /// A server starts the machine from its volumes because its own keeper alone has nothing to go on from.
+    BootAlone,
 }
 
 /// Everything there can be is too much to try at once: this is tried with more saves, or with the end of being kept.
@@ -380,7 +386,8 @@ impl State {
             if self.claims[term].iter().filter(|claim| claim.done).count() > 1 {
                 return Some(format!("two servers run term {}", term + 1));
             }
-            // A claim that finds nothing fails, and is as wrong about what was confirmed.
+            // Then or later: a claim that finds nothing has the machine start from its volumes, and is as wrong about what was
+            // confirmed.
             let nothing = |claim: &Claim| claim.base == Some(0) && !claim.ends;
             let nothing = self.claims[term].iter().any(nothing);
             let runs = self.runs(term).map(|(_, base)| base);
@@ -512,7 +519,9 @@ impl State {
                     })
                 };
                 let have = |name: &str| match self.have[term][self::server(name)] {
-                    0 => u64::from(base(self::server(name)) || broken == Break::AloneWithoutTheBase),
+                    0 => {
+                        u64::from(base(self::server(name)) || broken == Break::AloneWithoutTheBase)
+                    }
                     own => 1 + u64::from(own),
                 };
                 let ever = match broken {
@@ -713,6 +722,13 @@ impl State {
             if asks >> server & 1 == 0 {
                 return;
             }
+            if broken == Break::BootAlone && says(self.has[server].newest).is_none() && may(server)
+            {
+                let mut next = self.clone();
+                promise(&mut next, server);
+                next.claims[term][server].base = Some(0);
+                to(next);
+            }
             for keeper in others().filter(|keeper| asks >> keeper & 1 != 0) {
                 // The question may reach a keeper long after the claim was given up.
                 if claim.promised[keeper] == 0 && may(keeper) {
@@ -732,15 +748,15 @@ impl State {
             // Any of the answers may be lost, so it decides by any of them.
             for heard in 1u8..1 << MOST {
                 let heard = |keeper: usize| heard >> keeper & 1 != 0;
-                if (0..MOST)
-                    .any(|keeper| heard(keeper) && (keeper == server || !scope.servers().contains(&keeper)))
-                {
+                if (0..MOST).any(|keeper| {
+                    heard(keeper) && (keeper == server || !scope.servers().contains(&keeper))
+                }) {
                     continue;
                 }
                 let gave = |keeper: usize| claim.promised[keeper] != 0;
-                if others().any(|keeper| {
-                    heard(keeper) && !gave(keeper) && broken != Break::OneIsEnough
-                }) {
+                if others()
+                    .any(|keeper| heard(keeper) && !gave(keeper) && broken != Break::OneIsEnough)
+                {
                     continue;
                 }
                 let mine = self.has[server];
@@ -771,7 +787,6 @@ impl State {
             }
         }
         if base == 0 {
-            // Nobody asked has anything: the claim fails.
             return;
         }
         let mine = self.has[server];
@@ -897,7 +912,8 @@ impl State {
                     // Its own keeper promised as much to another one: it comes to nothing, whoever else promises.
                     *claim = Claim::default();
                     let all = self.has.iter_mut().chain(&mut self.disk);
-                    for has in all.filter(|has| (has.term, has.to) == (wanted as u8, server as u8)) {
+                    for has in all.filter(|has| (has.term, has.to) == (wanted as u8, server as u8))
+                    {
                         has.to = NOBODY;
                     }
                 }
@@ -933,7 +949,10 @@ fn explore(scope: Scope) -> Result<[usize; 3], String> {
                     break;
                 }
                 count(&states, true);
-                count(&later, (0..scope.terms).all(|term| state.confirmed[term] > 0));
+                count(
+                    &later,
+                    (0..scope.terms).all(|term| state.confirmed[term] > 0),
+                );
                 let over = state.claims.iter().flatten().any(|claim| claim.over);
                 count(&ended, over || state.plain != [0; TERMS]);
                 state.next(scope, |next| {
@@ -966,7 +985,7 @@ fn no_order_of_events_loses_a_confirmed_save() {
 }
 
 #[test]
-fn nobody_goes_on_from_an_open_save_and_every_later_one_is_kept() {
+fn nobody_goes_on_from_an_open_save_and_none_that_counts_is_left_behind() {
     let [states, later, _] = explore(Scope::opening(Break::Nothing)).unwrap();
     println!("{states} states, in {later} of them all three terms have confirmed saves");
     assert!(later > 0);
@@ -1034,6 +1053,7 @@ fn each_broken_rule_is_noticed() {
         Scope::long(Break::TakeTheOlder),
         Scope::long(Break::HearTheOld),
         Scope::opening(Break::GoOnFromOpen),
+        Scope::opening(Break::BootAlone),
         Scope::ending(Break::ForgetForTheOld),
         Scope::ending(Break::ForgetTheNewer),
         Scope::ending(Break::OneForgot),

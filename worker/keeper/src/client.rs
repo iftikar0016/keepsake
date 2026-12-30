@@ -25,6 +25,11 @@ pub struct Client(PathBuf);
 #[error("the machine is protected no more, and everything it wrote is in its volumes")]
 pub struct Dropped;
 
+/// The error of a claim for a machine that only began to be kept: two keepers promised, and neither has a save to go on from.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("nothing was ever confirmed of the machine: {0}")]
+pub struct Nothing(pub String);
+
 /// What a machine goes on from: `Answer::Claimed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claimed {
@@ -77,6 +82,7 @@ impl Client {
                 keepers,
             }),
             Answer::Dropped => Err(Dropped.into()),
+            Answer::Nothing { why } => Err(Nothing(why).into()),
             answer => bail!("the keeper answered with {answer:?}"),
         }
     }

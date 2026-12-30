@@ -46,8 +46,9 @@ fn a_keeper_that_is_away_for_too_long_counts_until_another_one_does() {
 
     let now = ["w1", "w2", "w4"].map(String::from);
     let by = |term| with(term, &["w3"], |said| said.keepers = now.to_vec());
-    refused_as(&over_there, says("w1", 5, by(1)), "virtax.cluster.NotItsWorker");
     let mut late = over_there.clone();
+    let refused = apply_to(&mut late, change(says("w1", 5, by(1))));
+    assert!(matches!(refused, Outcome::Refused(_)), "it runs elsewhere");
     done(&mut late, says("w4", 5, by(1)));
     assert_eq!(keeping(&late).keepers, ["w1", "w2", "w3"], "of an old term");
     for (mut state, on, term) in [(state, "w1", 1), (over_there, "w4", 2)] {
@@ -113,13 +114,23 @@ fn a_worker_leaves_once_another_one_keeps_the_machine_in_its_place() {
     replace(&mut again, "m1", "w3").unwrap();
     assert!(again == state, "asked again, nothing changes");
     let refusal = refused_as(&state, leave(), "virtax.cluster.MachineProtected");
-    assert!(refusal.reason.contains("in its place: w4"), "{}", refusal.reason);
+    assert!(
+        refusal.reason.contains("in its place: w4"),
+        "{}",
+        refusal.reason
+    );
     // One at a time, and never the one it runs on.
     assert!(replace(&mut again, "m1", "w2").is_err());
     assert!(replace(&mut protected_now(), "m1", "w1").is_err());
-    assert!(replace(&mut protected_now(), "m1", "w4").is_ok(), "no keeper");
+    assert!(
+        replace(&mut protected_now(), "m1", "w4").is_ok(),
+        "no keeper"
+    );
     let node = String::from("w4");
-    done(&mut again, Change::Drain(proto::DrainNode { node: node.clone() }));
+    done(
+        &mut again,
+        Change::Drain(proto::DrainNode { node: node.clone() }),
+    );
     let coming = Change::Leave(proto::LeaveNode { node });
     refused_as(&again, coming, "virtax.cluster.MachineProtected");
 

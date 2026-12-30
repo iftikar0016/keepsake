@@ -52,7 +52,11 @@ pub(super) fn kept_by(state: &State, worker: &str) -> Option<Refusal> {
             .is_some_and(|kept| heal::keeps(kept, worker))
     })?;
     let goes = machine.protected.as_ref().and_then(|kept| {
-        let coming = || kept.coming.as_deref().unwrap_or("no other worker yet: none has room");
+        let coming = || {
+            kept.coming
+                .as_deref()
+                .unwrap_or("no other worker yet: none has room")
+        };
         (kept.leaving.as_deref() == Some(worker)).then(coming)
     });
     let mut refusal = protected(machine);

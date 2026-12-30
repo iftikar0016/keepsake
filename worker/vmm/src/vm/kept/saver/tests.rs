@@ -889,7 +889,9 @@ fn one_that_only_listens_does_not_follow_and_never_becomes_a_keeper() {
         }
     };
     until(&|now| now.follow == ["k0", "k1", "k2"]);
-    keepers[2..].iter().for_each(|it| it.mute.store(true, Ordering::Release));
+    keepers[2..]
+        .iter()
+        .for_each(|it| it.mute.store(true, Ordering::Release));
     let coming = Some(proto::Keeper {
         name: "k3".into(),
         at: keepers[3].at.clone(),
@@ -904,7 +906,10 @@ fn one_that_only_listens_does_not_follow_and_never_becomes_a_keeper() {
     std::thread::sleep(Duration::from_secs(3));
     let now = saver.now();
     assert_eq!(now.keepers, ["k0", "k1", "k2"]);
-    assert_eq!((now.coming.as_deref(), &now.follow[..]), (Some("k3"), &["k0", "k1"].map(String::from)[..]));
+    assert_eq!(
+        (now.coming.as_deref(), &now.follow[..]),
+        (Some("k3"), &["k0", "k1"].map(String::from)[..])
+    );
     // There is room again.
     keepers[3].mute.store(false, Ordering::Release);
     keepers[3].cut();
@@ -1031,6 +1036,7 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
                     ..Default::default()
                 },
                 half: 64 << 20,
+                room: 0,
                 key: virtax_keeper::proof::Key::new(super::stand_in::KEY).expect("a key"),
             };
             let client = Client::new(&options.socket);

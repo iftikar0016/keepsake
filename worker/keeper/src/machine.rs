@@ -14,12 +14,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use crate::disk::{Blocks, Place};
+use crate::disk::{Blocks, Place, is_full};
 use crate::rules::{self, Opens};
 use crate::store::{Files, Frame, Free, Journal, Known, Order, Settling, Shape, Store};
-use crate::wire::{
-    Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, Set, said, says,
-};
+use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, Set, said, says};
 
 /// The last saves stay in memory up to this size, for a keeper that is a few behind.
 const RECENT: usize = 32 << 20;
@@ -133,6 +131,8 @@ fn give_up(machine: &Weak<Machine>, free: &Free, error: &anyhow::Error) {
     // First of all nobody waits for these threads any more: who does may hold the machine.
     free.stop();
     if let Some(machine) = machine.upgrade() {
+        let mut causes = error.chain().filter_map(|cause| cause.downcast_ref());
+        machine.full.store(causes.any(is_full), Ordering::Release);
         machine.fail(&format!("its files cannot be written: {error:#}"));
     }
 }
@@ -259,6 +259,8 @@ pub struct Machine {
     why_not: Mutex<String>,
     /// When it was given up, or tried again last.
     failed: AtomicU64,
+    /// Only room was wanting.
+    full: AtomicBool,
     pace: Arc<Pace>,
     copies: AtomicU64,
     making: Mutex<()>,
@@ -328,6 +330,7 @@ impl Machine {
             not_before: AtomicU64::new(0),
             why_not: Mutex::default(),
             failed: AtomicU64::new(0),
+            full: AtomicBool::new(false),
             pace: Arc::default(),
             copies: AtomicU64::new(0),
             making: Mutex::new(()),
@@ -396,7 +399,10 @@ impl Machine {
 
     fn change(&self, held: &mut Held, change: impl FnOnce(&mut crate::store::About)) -> Result<()> {
         self.known.change(change).map_err(|error| {
-            self.fail_held(held, &format!("a promise cannot be written: {error}"));
+            // On a full disk what was promised before still stands, and is there.
+            if !is_full(&error) {
+                self.fail_held(held, &format!("a promise cannot be written: {error}"));
+            }
             anyhow!("the disk of this keeper failed: {error}")
         })
     }
@@ -674,10 +680,13 @@ impl Machine {
             let written = match written {
                 Ok(written) => written,
                 Err(error) => {
-                    self.fail_held(
-                        &mut held,
-                        &format!("its journal cannot be written: {error}"),
-                    );
+                    // A large save has a file of its own, which may find no room. All before it is there.
+                    if !is_full(&error) {
+                        self.fail_held(
+                            &mut held,
+                            &format!("its journal cannot be written: {error}"),
+                        );
+                    }
                     bail!("the disk of this keeper failed: {error}");
                 }
             };
@@ -944,6 +953,12 @@ impl Machine {
         true
     }
 
+    /// Whether it was given up for want of room alone: then nothing of what it had is lost.
+    #[must_use]
+    pub fn was_full(&self) -> bool {
+        self.full.load(Ordering::Acquire)
+    }
+
     #[must_use]
     pub fn is_given_up(&self) -> bool {
         lock(&self.held).broken.is_some()
@@ -1087,6 +1102,7 @@ impl Machine {
             bytes_each: (bytes / held.saves.len().max(1)) as u64,
             still_p50_us: still(50),
             still_p99_us: still(99),
+            full: false,
         }
     }
 }
@@ -1220,7 +1236,7 @@ impl<'a> Intake<'a> {
         Ok(have)
     }
 
-    fn speaks(&self) {
+    pub fn speaks(&self) {
         if let From::Monitor(number) = self.from {
             self.machine.spoke(number);
         }

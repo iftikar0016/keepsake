@@ -123,7 +123,7 @@ impl Keepers {
                     .get_mut(&machine)
                     .filter(|saves| !saves.never_whole)
                 else {
-                    return Answer::No {
+                    return Answer::Nothing {
                         why: String::from("no keeper has it whole"),
                     };
                 };
@@ -931,6 +931,46 @@ async fn a_machine_that_ended_before_its_keepers_had_it_whole_boots() {
     // At once, and not at a second try some seconds later: its last run's memory was not in the way.
     let taken = three.sides[0].memory.0.lock().unwrap().taken_places;
     assert_eq!(taken, 0, "made where something else was still");
+    three.end().await;
+}
+
+/// Every server lost its power just after the machine was first saved, and its own one is back before the others: its keeper has
+/// nothing yet, and they may have a save that callers were answered from. It waits for one of them, and has nobody forget it.
+#[tokio::test]
+async fn a_machine_only_its_other_keepers_may_have_whole_waits_for_one_of_them() {
+    let mut three = Three::protected().await;
+    three.sides[0].stop().await;
+    three.sides[0].vmm_dies("m");
+    three.change(|m| {
+        let kept = m.protected.as_mut().unwrap();
+        (kept.term, kept.volumes) = (0, Vec::new());
+    });
+    let held = three.sides[0].directory.join("held.json");
+    let was = std::fs::read_to_string(&held).unwrap();
+    std::fs::write(&held, was.replace("\"kept\": true", "\"kept\": false")).unwrap();
+    let keepers = three.keepers.clone();
+    let others = |away: bool| {
+        let mut has = keepers.has.lock().unwrap();
+        has.no = away.then(|| String::from("too few keepers promised"));
+        has.machines.get_mut("m").unwrap().never_whole = away;
+    };
+    others(true);
+    let claims = three.keepers.claims_of("worker-0");
+    three.sides[0].start().await;
+    let start = Instant::now();
+    while three.keepers.claims_of("worker-0") < claims + 2 {
+        assert!(start.elapsed() < Duration::from_secs(20), "it asks again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(three.sides[0].vmms("m").is_empty(), "it waits");
+    assert!(three.keepers.has("m"), "and nobody is to forget it");
+    others(false);
+    three
+        .until("it goes on from its newest save", |three| {
+            let vmms = three.sides[0].vmms("m");
+            vmms.iter().flatten().any(|kept| kept.goes_on.is_some())
+        })
+        .await;
     three.end().await;
 }
 
@@ -1982,7 +2022,10 @@ async fn a_protected_machine_whose_vmm_does_not_say_so_for_a_while_is_neither_be
 #[tokio::test]
 async fn a_keeper_away_for_too_long_is_exchanged_for_the_one_the_cluster_chooses() {
     let after = Duration::from_millis(1500);
-    let three = Three::replacing_after(Some(after)).await.is_protected().await;
+    let three = Three::replacing_after(Some(after))
+        .await
+        .is_protected()
+        .await;
     let starts = &three.sides[0].processes.starts;
     let away = |who: &[&str]| {
         *starts.away.lock().unwrap() = who.iter().map(|it| String::from(*it)).collect();
@@ -2016,7 +2059,9 @@ async fn a_keeper_away_for_too_long_is_exchanged_for_the_one_the_cluster_chooses
     let pair = |who: &str| Some((String::from("worker-2"), String::from(who)));
     comes("worker-8");
     three
-        .until("its vmm gives it a copy", |three| asked(three) == pair("worker-8"))
+        .until("its vmm gives it a copy", |three| {
+            asked(three) == pair("worker-8")
+        })
         .await;
     // That one never comes: it is given up, and the next one is asked.
     three
@@ -2026,7 +2071,9 @@ async fn a_keeper_away_for_too_long_is_exchanged_for_the_one_the_cluster_chooses
         .await;
     comes("worker-9");
     three
-        .until("its vmm gives it a copy", |three| asked(three) == pair("worker-9"))
+        .until("its vmm gives it a copy", |three| {
+            asked(three) == pair("worker-9")
+        })
         .await;
     let before = kept(&three);
     assert_eq!(before.keepers, NODES.map(NodeName::from), "until it counts");

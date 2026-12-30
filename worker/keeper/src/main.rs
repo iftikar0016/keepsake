@@ -17,6 +17,7 @@ virtax-keeper serve [OPTIONS]        keeps the saves of protected machines
   --node-key-in FILE   the node's configuration with the cluster's node key (node_key in [common]): whoever connects has to
                        prove that it has the same one. Without this, whoever reaches ADDRESS is believed
   --half-mb N          size of each half of a machine's journal (128)
+  --room-mb N          with less than this free on its disk it takes in no more (1024)
   --silence-ms N       a server is taken for dead after hearing nothing for so long (250)
   --line-ms N          and so much later by the second keeper in line (150)
   --closed-ms N        after its connection was closed without a last word (1000)
@@ -35,6 +36,7 @@ fn main() -> Result<()> {
         socket: SOCKET.into(),
         times: Times::default(),
         half: 128 << 20,
+        room: 1024 << 20,
         key: Key::default(),
     };
     let mut plain = Vec::new();
@@ -59,6 +61,7 @@ fn main() -> Result<()> {
             "--socket" => options.socket = value.into(),
             "--node-key-in" => options.key = Key::read(value.as_ref())?,
             "--half-mb" => options.half = number()?.max(1) << 20,
+            "--room-mb" => options.room = number()? << 20,
             "--silence-ms" => times.silence = Duration::from_millis(number()?),
             "--line-ms" => times.line = Duration::from_millis(number()?),
             "--closed-ms" => times.closed = Duration::from_millis(number()?),
@@ -81,7 +84,7 @@ fn main() -> Result<()> {
                     format!("save {} of term {}", at.save, at.term)
                 });
                 println!(
-                    "{}  on {}  term {}  {newest}  {}  heard {} ms ago  journal {} MB  {} saves/s of {} KB  still {} / {} us  flushes {} / {} us",
+                    "{}  on {}  term {}  {newest}  {}  heard {} ms ago  journal {} MB  {} saves/s of {} KB  still {} / {} us  flushes {} / {} us{}",
                     it.machine,
                     it.on,
                     it.promised,
@@ -98,6 +101,11 @@ fn main() -> Result<()> {
                     it.still_p99_us,
                     it.flush_p50_us,
                     it.flush_p99_us,
+                    if it.full {
+                        "  THE DISK IS NEARLY FULL: takes in no more"
+                    } else {
+                        ""
+                    },
                 );
             }
             Ok(())
