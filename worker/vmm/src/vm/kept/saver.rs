@@ -20,7 +20,7 @@ use anyhow::Context;
 use kvm_ioctls::VmFd;
 use prost::Message;
 use virtax_keeper::proof::Key;
-use virtax_keeper::wire::{self, At, Packet, PageHead, SaveHead, Write};
+use virtax_keeper::wire::{self, At, Changes, Packet, SaveHead, Write};
 
 use super::gate::Bell;
 use super::state::Help;
@@ -62,7 +62,7 @@ struct Pace {
 const IDLE_SHARE: f64 = 0.35;
 /// A save that is larger is taken sooner after the one before.
 const SMALL: usize = links::HEAVY / 2;
-/// While a save larger than this is looked through, a machine that goes on changes as much again: so for some saves after it
+/// While a save with more changes than this is looked through, a machine that goes on changes as much again: so for some saves after it
 /// the machine stands still until they are on their way.
 const HUGE: usize = 4 * links::HEAVY;
 const SOME: u32 = 20;
@@ -603,12 +603,11 @@ impl Taker {
             wiped: std::mem::take(&mut self.wiped),
             open,
         };
-        let heads: Vec<&[PageHead]> = changes.iter().map(|found| &found.heads[..]).collect();
-        let chunks: Vec<&[u8]> = changes.iter().map(|found| &found.chunks[..]).collect();
         let state = state.encode_to_vec();
-        let frame = wire::save(save, &head, &state, &heads, &chunks, &writes, &packets);
+        let frame = wire::save(save, &head, &state, &changes, &writes, &packets);
         self.bytes = frame.len();
-        self.holds = match self.bytes > HUGE {
+        let changed: usize = changes.iter().map(Changes::size).sum();
+        self.holds = match changed > HUGE {
             true => SOME,
             false => self.holds.saturating_sub(1),
         };

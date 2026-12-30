@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use kvm_ioctls::{Kvm, VcpuFd};
-use virtax_keeper::wire::{Run, SECTOR};
+use virtax_keeper::wire::{Run, SECTOR, Save, SaveHead};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
 
 use super::stand_in::{Check, Has, StandIn};
@@ -1287,11 +1287,10 @@ fn what_is_written_as_a_page_is_watched_again_is_found() {
         let held = memory_of(&machine.guest)[0][..LOOKED_AT].to_vec();
         // Compared while the machine writes on: none of that is this save's.
         stopper.go();
-        for found in finder.changes() {
-            let mut left = &found.chunks[..];
-            for head in found.heads {
-                let (chunks, rest) = left.split_at(head.chunks.count_ones() as usize * wire::CHUNK);
-                left = rest;
+        let changes = finder.changes();
+        let frame = wire::save(save, &SaveHead::default(), b"", &changes, &[], &[]);
+        for block in Save::read(&frame[wire::HEAD..]).expect("whole").blocks() {
+            for (head, chunks) in block.expect("unpacked").pages() {
                 let page = &mut copy.as_chunks_mut::<{ wire::PAGE }>().0[head.page as usize];
                 wire::lay(page, head.chunks, chunks);
             }

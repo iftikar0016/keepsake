@@ -14,7 +14,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::Context;
-use virtax_keeper::wire::{self, CHUNK, PAGE, Save};
+use virtax_keeper::wire::{self, CHUNK, PAGE, PageHead, Save};
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 
 use crate::vm::memory::GuestMemoryMmap;
@@ -204,35 +204,42 @@ impl Copy {
             self.waiting.clear();
             self.next = self.pages;
         }
-        for (head, mut data) in save.pages() {
-            let page = head.page;
-            anyhow::ensure!(
-                page < self.pages,
-                "a save has a page past the end of memory"
-            );
-            if page >= self.next {
-                let (chunks, waiting) = self
-                    .waiting
-                    .entry(page)
-                    .or_insert_with(|| (0, Box::new([0; PAGE])));
-                *chunks |= head.chunks;
-                wire::lay(waiting, head.chunks, data);
-                continue;
+        for block in save.blocks() {
+            for (head, data) in block?.pages() {
+                self.lay_page(head, data)?;
             }
-            self.write(page);
-            let at = self.at(page);
-            let mut left = head.chunks;
-            while left != 0 {
-                let first = left.trailing_zeros() as usize;
-                let count = (left >> first).trailing_ones() as usize;
-                let (run, rest) = data.split_at(count * CHUNK);
-                // SAFETY: the run lies within the page: a page has 64 chunks. Its memory is this thread's alone, as in `read`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(run.as_ptr(), at.add(first * CHUNK), run.len());
-                }
-                data = rest;
-                left &= !((u64::MAX >> (64 - count)) << first);
+        }
+        Ok(())
+    }
+
+    fn lay_page(&mut self, head: PageHead, mut data: &[u8]) -> anyhow::Result<()> {
+        let page = head.page;
+        anyhow::ensure!(
+            page < self.pages,
+            "a save has a page past the end of memory"
+        );
+        if page >= self.next {
+            let (chunks, waiting) = self
+                .waiting
+                .entry(page)
+                .or_insert_with(|| (0, Box::new([0; PAGE])));
+            *chunks |= head.chunks;
+            wire::lay(waiting, head.chunks, data);
+            return Ok(());
+        }
+        self.write(page);
+        let at = self.at(page);
+        let mut left = head.chunks;
+        while left != 0 {
+            let first = left.trailing_zeros() as usize;
+            let count = (left >> first).trailing_ones() as usize;
+            let (run, rest) = data.split_at(count * CHUNK);
+            // SAFETY: the run lies within the page: a page has 64 chunks. Its memory is this thread's alone, as in `read`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(run.as_ptr(), at.add(first * CHUNK), run.len());
             }
+            data = rest;
+            left &= !((u64::MAX >> (64 - count)) << first);
         }
         Ok(())
     }
@@ -306,7 +313,7 @@ impl Copy {
 
 #[cfg(test)]
 mod tests {
-    use virtax_keeper::wire::{At, HEAD, PageHead, SaveHead};
+    use virtax_keeper::wire::{At, Changes, HEAD, SaveHead};
     use vm_memory::{Bytes, GuestAddress};
 
     use super::*;
@@ -360,7 +367,9 @@ mod tests {
                 wiped,
                 ..SaveHead::default()
             };
-            wire::save(self.saves, &head, b"", &[&heads], &[&data], &[], &[])
+            let mut changes = Changes::new(heads, data);
+            changes.pack(0);
+            wire::save(self.saves, &head, b"", &[changes], &[], &[])
         }
     }
 

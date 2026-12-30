@@ -4,6 +4,13 @@
 //! Everything is little-endian. A frame is a head of [`HEAD`] bytes and a body. The head names the frame's kind, a number
 //! (the save's, where there is one) and the body's length, with a CRC32C of the body and one of the head itself: a frame
 //! that was cut off by a power cut is told from a whole one.
+//!
+//! What a save changes in memory comes in blocks, each of so many of its pages: a block's chunks are as they are, or packed
+//! (LZ4) where its data is shorter than what its pages have. A machine that changes a lot waits for its keepers' networks and
+//! disks above all, and what programs write is mostly a quarter as large then. Nobody makes more room for a packed block than
+//! [`BLOCK_MOST`], whatever is said of it.
+
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,10 +23,13 @@ pub const SECTOR: usize = 512;
 /// The largest body a frame may have: more is a broken frame, never memory to be made for it.
 pub const MOST: u64 = 1 << 30;
 
+/// So much is packed at a time, at most: what is not unpacked in one go needs no more room than this.
+pub const BLOCK_MOST: usize = 256 << 10;
+
 pub(crate) const MAGIC: [u8; 4] = *b"vxkp";
 /// What a keeper that asks for proof says before anything else: see `proof.rs`.
 pub(crate) const ASKS: [u8; 4] = *b"vxkn";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -477,6 +487,79 @@ pub struct PageHead {
     pub chunks: u64,
 }
 
+impl PageHead {
+    /// How many bytes its chunks have.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.chunks.count_ones() as usize * CHUNK
+    }
+}
+
+/// What changed of some pages: the chunks of all of them follow each other in the order of the heads.
+#[derive(Debug, Clone, Default)]
+pub struct Changes {
+    pub heads: Vec<PageHead>,
+    /// Once they are packed, one block's data after the other.
+    pub chunks: Vec<u8>,
+    /// How many pages and how many bytes each block has, once they are packed.
+    blocks: Vec<(u32, u32)>,
+}
+
+impl Changes {
+    #[must_use]
+    pub fn new(heads: Vec<PageHead>, chunks: Vec<u8>) -> Self {
+        Self {
+            heads,
+            chunks,
+            blocks: Vec::new(),
+        }
+    }
+
+    /// How many bytes changed, packed or not.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.heads.iter().map(PageHead::size).sum()
+    }
+
+    /// Packs the chunks, if there are `least` bytes of them or more. Once is enough.
+    pub fn pack(&mut self, least: usize) {
+        if !self.blocks.is_empty() || self.heads.is_empty() || self.chunks.len() < least {
+            return;
+        }
+        let chunks = std::mem::take(&mut self.chunks);
+        let mut left = &chunks[..];
+        let mut room = vec![0; lz4_flex::block::get_maximum_output_size(BLOCK_MOST)];
+        let (mut pages, mut size) = (0, 0);
+        let mut heads = self.heads.iter().peekable();
+        while let Some(head) = heads.next() {
+            pages += 1;
+            size += head.size();
+            if heads
+                .peek()
+                .is_some_and(|next| size + next.size() <= BLOCK_MOST)
+            {
+                continue;
+            }
+            let (block, rest) = left.split_at(size);
+            let data = match lz4_flex::block::compress_into(block, &mut room) {
+                Ok(length) if length < size - size / 8 => &room[..length],
+                // Hardly smaller: not worth unpacking it.
+                _ => block,
+            };
+            self.chunks.extend_from_slice(data);
+            self.blocks.push((pages, data.len() as u32));
+            (left, pages, size) = (rest, 0, 0);
+        }
+    }
+
+    /// How many pages and how many bytes each block has: all in one, as they are, unless they are packed.
+    fn blocks(&self) -> impl Iterator<Item = (u32, u32)> {
+        let whole = (self.blocks.is_empty() && !self.heads.is_empty())
+            .then_some((self.heads.len() as u32, self.chunks.len() as u32));
+        self.blocks.iter().copied().chain(whole)
+    }
+}
+
 /// What a disk was told to write, in whole sectors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Write {
@@ -513,21 +596,24 @@ pub struct SaveHead {
 }
 
 const SAVE_HEAD: usize = 88;
+/// Of a block of chunks: how many pages it has, and how many bytes follow.
+const BLOCK_HEAD: usize = 8;
 
-/// Puts a save's frame together. `pages` and `chunks` are lists of pieces, as several threads make them: the chunks of all
-/// pages follow each other in the order of the pages' heads.
+/// Puts a save's frame together. `changes` are as several threads found them.
 #[must_use]
 pub fn save(
     number: u64,
     head: &SaveHead,
     state: &[u8],
-    pages: &[&[PageHead]],
-    chunks: &[&[u8]],
+    changes: &[Changes],
     writes: &[Write],
     packets: &[Packet],
 ) -> Vec<u8> {
-    let count: usize = pages.iter().map(|pages| pages.len()).sum();
-    let changed: usize = chunks.iter().map(|chunks| chunks.len()).sum();
+    let count: usize = changes.iter().map(|changes| changes.heads.len()).sum();
+    let changed: usize = changes
+        .iter()
+        .map(|changes| changes.blocks().count() * BLOCK_HEAD + changes.chunks.len())
+        .sum();
     let written: usize = writes.iter().map(|write| write.data.len()).sum();
     let said: usize = packets.iter().map(|packet| packet.data.len()).sum();
     let mut out = Vec::with_capacity(
@@ -564,13 +650,20 @@ pub fn save(
         out.extend_from_slice(&value.to_le_bytes());
     }
     out.extend_from_slice(state);
-    for page in pages.iter().copied().flatten() {
+    for page in changes.iter().flat_map(|changes| &changes.heads) {
         out.extend_from_slice(&page.page.to_le_bytes());
         out.extend_from_slice(&page.chunks.to_le_bytes());
     }
-    chunks
-        .iter()
-        .for_each(|chunks| out.extend_from_slice(chunks));
+    for changes in changes {
+        let mut left = &changes.chunks[..];
+        for (pages, length) in changes.blocks() {
+            let (data, rest) = left.split_at(length as usize);
+            left = rest;
+            out.extend_from_slice(&pages.to_le_bytes());
+            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(data);
+        }
+    }
     for write in writes {
         out.extend_from_slice(&write.sector.to_le_bytes());
         out.extend_from_slice(&((write.data.len() / SECTOR) as u32).to_le_bytes());
@@ -651,10 +744,8 @@ impl<'a> Save<'a> {
             packets,
             said,
         };
-        let changed: usize = save
-            .page_heads()
-            .map(|page| page.chunks.count_ones() as usize * CHUNK)
-            .sum();
+        let (mut heads, mut blocks) = (pages, chunks);
+        while Came::next(&mut heads, &mut blocks)?.is_some() {}
         let sectors: usize = writes
             .as_chunks::<16>()
             .0
@@ -667,7 +758,7 @@ impl<'a> Save<'a> {
             .iter()
             .map(|packet| u32_at(packet, 0) as usize)
             .sum();
-        if changed != chunks.len() || sectors != written.len() || bytes != said.len() {
+        if sectors != written.len() || bytes != said.len() {
             return Err(Broken::Save(
                 "its heads name other lengths than its data has",
             ));
@@ -676,20 +767,14 @@ impl<'a> Save<'a> {
     }
 
     pub fn page_heads(&self) -> impl Iterator<Item = PageHead> + use<'a> {
-        self.pages.as_chunks::<16>().0.iter().map(|page| PageHead {
-            page: u64_at(page, 0),
-            chunks: u64_at(page, 8),
-        })
+        heads_in(self.pages)
     }
 
-    /// Each changed page with its changed chunks, one after the other.
-    pub fn pages(&self) -> impl Iterator<Item = (PageHead, &'a [u8])> + use<'a> {
-        let mut left = self.chunks;
-        self.page_heads().map(move |page| {
-            let (chunks, rest) = left.split_at(page.chunks.count_ones() as usize * CHUNK);
-            left = rest;
-            (page, chunks)
-        })
+    /// The changed pages, a block at a time. Only what does not unpack is an error: all else was looked at as this was read.
+    pub fn blocks(&self) -> impl Iterator<Item = Result<Block<'a>, Broken>> + use<'a> {
+        let (mut heads, mut blocks) = (self.pages, self.chunks);
+        std::iter::from_fn(move || Came::next(&mut heads, &mut blocks).transpose())
+            .map(|came| came?.unpacked())
     }
 
     /// Each write as disk, first sector and data, oldest first.
@@ -709,6 +794,82 @@ impl<'a> Save<'a> {
             let (data, rest) = left.split_at(u32_at(packet, 0) as usize);
             left = rest;
             (u16_at(packet, 4), data)
+        })
+    }
+}
+
+fn heads_in(bytes: &[u8]) -> impl Iterator<Item = PageHead> + use<'_> {
+    bytes.as_chunks::<16>().0.iter().map(|page| PageHead {
+        page: u64_at(page, 0),
+        chunks: u64_at(page, 8),
+    })
+}
+
+/// Some of a save's pages, and their chunks as they came: packed if they are fewer bytes than `size`.
+struct Came<'a> {
+    heads: &'a [u8],
+    data: &'a [u8],
+    size: usize,
+}
+
+impl<'a> Came<'a> {
+    /// Takes the next block off the heads and the blocks that are left. `None`: nothing is left of either.
+    fn next(heads: &mut &'a [u8], blocks: &mut &'a [u8]) -> Result<Option<Self>, Broken> {
+        if heads.is_empty() && blocks.is_empty() {
+            return Ok(None);
+        }
+        let short = Broken::Save("its changes are not as many as its pages say");
+        let taken = blocks
+            .split_at_checked(BLOCK_HEAD)
+            .and_then(|(head, rest)| {
+                let (of, others) = heads.split_at_checked(u32_at(head, 0) as usize * 16)?;
+                let (data, rest) = rest.split_at_checked(u32_at(head, 4) as usize)?;
+                Some((of, others, data, rest))
+            });
+        let Some((of, others, data, rest)) = taken else {
+            return Err(short);
+        };
+        let size = heads_in(of).map(|page| page.size()).sum();
+        if data.len() > size || data.len() < size && size > BLOCK_MOST {
+            return Err(short);
+        }
+        (*heads, *blocks) = (others, rest);
+        Ok(Some(Self {
+            heads: of,
+            data,
+            size,
+        }))
+    }
+
+    fn unpacked(self) -> Result<Block<'a>, Broken> {
+        let chunks = if self.data.len() == self.size {
+            Cow::Borrowed(self.data)
+        } else {
+            let unpacked = lz4_flex::block::decompress(self.data, self.size).ok();
+            let whole = unpacked.filter(|chunks| chunks.len() == self.size);
+            Cow::Owned(whole.ok_or(Broken::Save("its changes cannot be unpacked"))?)
+        };
+        Ok(Block {
+            heads: self.heads,
+            chunks,
+        })
+    }
+}
+
+/// Some of a save's pages with their changes, not packed.
+pub struct Block<'a> {
+    heads: &'a [u8],
+    chunks: Cow<'a, [u8]>,
+}
+
+impl Block<'_> {
+    /// Each changed page with its changed chunks, one after the other.
+    pub fn pages(&self) -> impl Iterator<Item = (PageHead, &[u8])> {
+        let mut left = &self.chunks[..];
+        heads_in(self.heads).map(move |page| {
+            let (chunks, rest) = left.split_at(page.size());
+            left = rest;
+            (page, chunks)
         })
     }
 }
@@ -786,21 +947,19 @@ mod tests {
     use super::*;
 
     fn a_save() -> Vec<u8> {
-        let first = [PageHead {
+        let first = vec![PageHead {
             page: 3,
             chunks: 0b101,
         }];
-        let second = [
+        let second = vec![
             PageHead {
                 page: 70_000,
                 chunks: 1 << 63,
             },
             PageHead { page: 9, chunks: 0 },
         ];
-        let (one, two) = (
-            [vec![1u8; CHUNK], vec![2u8; CHUNK]].concat(),
-            vec![3u8; CHUNK],
-        );
+        let one = [vec![1u8; CHUNK], vec![2u8; CHUNK]].concat();
+        let two = vec![3u8; CHUNK];
         save(
             41,
             &SaveHead {
@@ -813,8 +972,11 @@ mod tests {
                 open: true,
             },
             b"thirteen byte",
-            &[&first, &[], &second],
-            &[&one, &[], &two],
+            &[
+                Changes::new(first, one),
+                Changes::default(),
+                Changes::new(second, two),
+            ],
             &[
                 Write {
                     disk: 1,
@@ -864,7 +1026,8 @@ mod tests {
         );
         assert_eq!(read.state, b"thirteen byte");
         let mut page = [0u8; PAGE];
-        let pages: Vec<_> = read.pages().collect();
+        let blocks: Vec<_> = read.blocks().map(Result::unwrap).collect();
+        let pages: Vec<_> = blocks.iter().flat_map(Block::pages).collect();
         lay(&mut page, pages[0].0.chunks, pages[0].1);
         assert_eq!((page[0], page[64], page[128], page[192]), (1, 0, 2, 0));
         lay(&mut page, pages[1].0.chunks, pages[1].1);
@@ -921,6 +1084,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Changes of many kinds, by several threads, some of them packed: all come back, and never more than a block at a time.
+    #[test]
+    fn what_was_packed_is_read_back() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut roll = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut packed, mut whole) = (0, 0);
+        for round in 0..60 {
+            let mut all = Vec::new();
+            let mut changes = Vec::new();
+            for _ in 0..1 + roll() % 3 {
+                let (mut heads, mut chunks) = (Vec::new(), Vec::new());
+                for _ in 0..roll() % 300 {
+                    let page = PageHead {
+                        page: roll() % 1_000_000,
+                        chunks: if roll() % 3 == 0 {
+                            u64::MAX
+                        } else {
+                            roll() & roll()
+                        },
+                    };
+                    let kind = roll() % 3;
+                    let data: Vec<u8> = (0..page.size() / 8)
+                        .flat_map(|at| {
+                            match kind {
+                                0 => 0,
+                                1 => at as u64 / 5,
+                                _ => roll(),
+                            }
+                            .to_le_bytes()
+                        })
+                        .collect();
+                    chunks.extend_from_slice(&data);
+                    heads.push(page);
+                    all.push((page, data));
+                }
+                let mut some = Changes::new(heads, chunks);
+                let size = some.size();
+                some.pack([0, 100_000, usize::MAX][round % 3]);
+                if round % 3 == 0 {
+                    // Once is enough.
+                    let once = some.clone();
+                    some.pack(0);
+                    assert!(some.chunks == once.chunks && some.blocks == once.blocks);
+                }
+                assert_eq!(some.size(), size);
+                changes.push(some);
+            }
+            let bytes = save(1, &SaveHead::default(), b"", &changes, &[], &[]);
+            let read = Save::read(&bytes[HEAD..]).unwrap();
+            let mut left = all.iter();
+            for block in read.blocks() {
+                let block = block.unwrap();
+                match &block.chunks {
+                    Cow::Owned(chunks) => {
+                        assert!(chunks.len() <= BLOCK_MOST);
+                        packed += 1;
+                    }
+                    Cow::Borrowed(_) => whole += 1,
+                }
+                for (page, data) in block.pages() {
+                    let (was, chunks) = left.next().unwrap();
+                    assert_eq!((page, data), (*was, &chunks[..]));
+                }
+            }
+            assert!(left.next().is_none());
+        }
+        assert!(packed > 50 && whole > 5, "{packed} packed, {whole} not");
+    }
+
+    /// A block that says it holds more than any may, or does not unpack to what its pages have, is refused: never followed, and
+    /// never given room for.
+    #[test]
+    fn a_block_that_lies_is_refused() {
+        let pages = |count: u64| -> Vec<PageHead> {
+            (0..count)
+                .map(|page| PageHead {
+                    page,
+                    chunks: u64::MAX,
+                })
+                .collect()
+        };
+        let read = |changes: Changes| {
+            let bytes = save(1, &SaveHead::default(), b"", &[changes], &[], &[]);
+            let read = Save::read(&bytes[HEAD..]).map(|_| ());
+            let unpacked = Save::read(&bytes[HEAD..])
+                .and_then(|save| save.blocks().try_for_each(|block| block.map(drop)));
+            (read.is_ok(), unpacked.is_ok())
+        };
+        let data = lz4_flex::block::compress(&[7; 4 * PAGE]);
+        let lies = |count: u64, says: u32, data: &[u8]| Changes {
+            heads: pages(count),
+            chunks: data.to_vec(),
+            blocks: vec![(says, data.len() as u32)],
+        };
+        assert_eq!(read(lies(4, 4, &data)), (true, true));
+        assert_eq!(read(lies(5, 5, &data)), (true, false), "a page more");
+        assert_eq!(read(lies(3, 3, &data)), (true, false), "a page less");
+        assert_eq!(read(lies(4, 4, &data[1..])), (true, false), "cut off");
+        assert_eq!(
+            read(lies(4, 3, &data)),
+            (false, false),
+            "a page of no block"
+        );
+        assert_eq!(read(lies(4, 5, &data)), (false, false), "too few pages");
+        assert_eq!(read(lies(4, 4, &[0; 5 * PAGE])), (false, false), "too long");
+        let large = (BLOCK_MOST / PAGE) as u64 + 1;
+        let data = lz4_flex::block::compress(&vec![7; BLOCK_MOST + PAGE]);
+        assert_eq!(
+            read(lies(large, large as u32, &data)),
+            (false, false),
+            "too large"
+        );
     }
 
     #[test]

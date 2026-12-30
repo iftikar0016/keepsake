@@ -9,7 +9,7 @@ use std::path::Path;
 use super::*;
 use crate::disk::{Dir, File};
 use crate::store::About;
-use crate::wire::{PAGE, PageHead, Run, SaveHead, frame, save};
+use crate::wire::{Changes, PAGE, PageHead, Run, SaveHead, frame, save};
 
 /// Once it is told to, writes to the memory of the first copy take a while, and fail in this way.
 struct Failing(Dir, Arc<AtomicBool>, io::ErrorKind);
@@ -156,8 +156,8 @@ fn a_save_that(open: bool, number: u64) -> Vec<u8> {
         open,
         ..SaveHead::default()
     };
-    let page = [PageHead { page: 0, chunks: 1 }];
-    save(number, &head, b"state", &[&page], &[&[7; 64]], &[], &[])
+    let changes = Changes::new(vec![PageHead { page: 0, chunks: 1 }], vec![7; 64]);
+    save(number, &head, b"state", &[changes], &[], &[])
 }
 
 fn take(intake: &mut Intake<'_>, bytes: &[u8]) -> Result<Option<Kind>> {

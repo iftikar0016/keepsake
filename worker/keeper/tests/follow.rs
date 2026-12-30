@@ -89,9 +89,11 @@ fn lay_frame(memory: &mut [u8], body: &[u8]) {
     if save.head.wiped {
         memory.fill(0);
     }
-    for (page, data) in save.pages() {
-        let at = page.page as usize * PAGE;
-        lay(memory[at..].first_chunk_mut().unwrap(), page.chunks, data);
+    for block in save.blocks() {
+        for (page, data) in block.unwrap().pages() {
+            let at = page.page as usize * PAGE;
+            lay(memory[at..].first_chunk_mut().unwrap(), page.chunks, data);
+        }
     }
 }
 

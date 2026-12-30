@@ -22,11 +22,16 @@ pub const LARGE: usize = 2;
 pub const FIRST: [u64; 3] = [0, 1, 2];
 /// After each frame, at the end of its last block.
 const SEAL: usize = 16;
+/// A half is full too once what its saves unpack to is this many times its size, however well they were packed: it is free again
+/// only when all of that is in the files, and whoever reads it back after a power cut has to lay all of it.
+const UNPACKED: u64 = 4;
 
 /// A save as it came, in memory that can be written to the disk as it is.
 pub struct Frame {
     blocks: Blocks,
     length: usize,
+    /// How many bytes its save changes in memory.
+    unpacked: u64,
     pub at: At,
     pub after: At,
 }
@@ -41,9 +46,12 @@ impl Frame {
     /// What `blocks` begins with, if it is a whole save.
     pub fn new(blocks: Blocks) -> Result<Self, Broken> {
         let (at, save, length) = Self::read(&blocks)?;
+        // All of it, before anybody is told that it is here: it will be laid.
+        save.blocks().try_for_each(|block| block.map(drop))?;
         Ok(Self {
             at,
             after: save.head.after,
+            unpacked: save.page_heads().map(|page| page.size() as u64).sum(),
             blocks,
             length,
         })
@@ -218,6 +226,8 @@ pub struct Journal {
     size: u64,
     half: usize,
     at: u64,
+    /// What the saves in this half unpack to.
+    unpacked: u64,
     free: Arc<Free>,
 }
 
@@ -291,8 +301,15 @@ impl Journal {
             size,
             half: 0,
             at: 0,
+            unpacked: 0,
             free,
         }))
+    }
+
+    /// Whether `frame` belongs into the other half. One that has a half for itself always finds room there.
+    fn is_full_for(&self, frame: &Frame) -> bool {
+        self.at + frame.blocks.len() as u64 > self.size
+            || self.at > 0 && self.unpacked + frame.unpacked > self.size * UNPACKED
     }
 
     /// The part that has to be free before `frame` can be written.
@@ -301,7 +318,7 @@ impl Journal {
         let length = frame.blocks.len() as u64;
         let part = if length > self.size {
             LARGE
-        } else if self.at + length > self.size {
+        } else if self.is_full_for(frame) {
             1 - self.half
         } else {
             return None;
@@ -345,14 +362,15 @@ impl Journal {
             alone = Some(LARGE);
             (file, LARGE, 0)
         } else {
-            if self.at + length > self.size {
+            if self.is_full_for(frame) {
                 left = Some(self.half);
                 self.half = 1 - self.half;
-                self.at = 0;
+                (self.at, self.unpacked) = (0, 0);
                 self.begin_part(self.half);
             }
             let at = self.at;
             self.at += length;
+            self.unpacked += frame.unpacked;
             (self.halves[self.half].clone(), self.half, at)
         };
         let number = self.numbers[part];
@@ -465,8 +483,9 @@ impl Journal {
     /// How full the half is that is written now, of a thousand, and whether the other one still waits to be free.
     #[must_use]
     pub fn filled(&self) -> (u64, bool) {
+        let unpacked = self.unpacked * 1000 / (self.size * UNPACKED);
         (
-            self.at * 1000 / self.size,
+            (self.at * 1000 / self.size).max(unpacked).min(1000),
             self.free.held().held[1 - self.half],
         )
     }

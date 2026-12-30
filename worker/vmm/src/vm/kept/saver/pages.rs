@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_enable_cap, kvm_userspace_memory_region};
 use kvm_ioctls::VmFd;
-use virtax_keeper::wire::{CHUNK, PAGE, PageHead, Run};
+use virtax_keeper::wire::{CHUNK, Changes, PAGE, PageHead, Run};
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 
 use crate::vm::bus::lock;
@@ -56,6 +56,12 @@ pub const SLICE: usize = 64;
 /// How many pages of a save are copied while the machine stands still, and compared once it goes on: a page is copied in a
 /// quarter of the time it takes to compare it and to pick out what changed. What there is more is compared at once.
 pub const COPIED: usize = if cfg!(test) { 256 } else { 8192 };
+
+/// So many changed bytes that one thread found are worth packing before they go to the keepers: fewer are written to a disk about
+/// as fast as they are packed.
+const PACKED: usize = 128 << 10;
+/// So many of the processors' own threads compare at once without waiting for each other.
+const PROCESSORS: usize = 8;
 
 /// A region of the machine's memory.
 struct Slot {
@@ -197,13 +203,6 @@ fn place(item: Item) -> (usize, usize) {
         ((item & !(LOGGED | SAME)) >> 32) as usize,
         (item & 0xffff_ffff) as usize,
     )
-}
-
-/// What changed, as one thread found it: the chunks of all pages follow each other in the order of the heads.
-#[derive(Default)]
-pub struct Changes {
-    pub heads: Vec<PageHead>,
-    pub chunks: Vec<u8>,
 }
 
 /// Appends the chunks of `live` that differ from `before`, or all of them if `whole`, and brings `before` up to them. Which
@@ -378,7 +377,7 @@ impl Work {
         }
     }
 
-    /// Compares the copies until none is left.
+    /// Compares the copies until none is left, and packs what was found.
     fn compare(&self, thread: usize) {
         let mut found = lock(&self.found[thread]);
         let list = self.list.read().unwrap_or_else(PoisonError::into_inner);
@@ -392,6 +391,16 @@ impl Work {
                 unsafe { self.look(items.add(index), self.copies.page(index), &mut found) };
             }
             self.comparing.finished(taken);
+        }
+        drop(list);
+        // The saver, which may have counted all of it as done by now, waits for this lock.
+        found.pack(PACKED);
+        drop(found);
+        // What the processors' threads found while the machine stood still: whoever comes first.
+        for found in &self.found[self.found.len() - PROCESSORS..] {
+            if let Ok(mut found) = found.try_lock() {
+                found.pack(PACKED);
+            }
         }
     }
 
@@ -599,8 +608,10 @@ impl Finder {
             turn: AtomicU64::new(0),
             awake: AtomicBool::new(false),
             ended: AtomicBool::new(false),
-            // The last one is for whoever helps with the copying alone.
-            found: (0..=threads.max(1)).map(|_| Mutex::default()).collect(),
+            // The last ones are for the processors' threads, which help while the machine stands still.
+            found: (0..threads.max(1) + PROCESSORS)
+                .map(|_| Mutex::default())
+                .collect(),
         });
         log(
             &vm,
@@ -714,8 +725,11 @@ impl Finder {
     /// For the processors' own threads, which have nothing to do while the machine stands still, and what it wrote last in
     /// their caches.
     pub fn helping(&self) -> impl Fn() + Send + Sync + 'static {
-        let work = self.work.clone();
-        move || work.copy(work.found.len() - 1)
+        let (work, next) = (self.work.clone(), AtomicUsize::new(0));
+        move || {
+            let one = next.fetch_add(1, Ordering::Relaxed) % PROCESSORS;
+            work.copy(work.found.len() - 1 - one);
+        }
     }
 
     /// Helps to copy, and returns once everything is copied: the machine may go on after that.
@@ -733,7 +747,12 @@ impl Finder {
         self.work
             .found
             .iter()
-            .map(|found| std::mem::take(&mut *lock(found)))
+            .map(|found| {
+                let mut found = std::mem::take(&mut *lock(found));
+                found.pack(PACKED);
+                found
+            })
+            .filter(|found| !found.heads.is_empty())
             .collect()
     }
 

@@ -266,8 +266,11 @@ impl Image {
         for page in touched {
             let mask = (u64::MAX >> (64 - chunks)) << dice.below(65 - chunks as usize);
             let from = data.len();
+            // Every other page can be packed.
+            let word = dice.roll();
             for _ in 0..chunks as usize * CHUNK / 8 {
-                data.extend_from_slice(&dice.roll().to_le_bytes());
+                let word = if word & 1 == 0 { word } else { dice.roll() };
+                data.extend_from_slice(&word.to_le_bytes());
             }
             lay(
                 self.memory[page * PAGE..].first_chunk_mut().unwrap(),
@@ -304,15 +307,9 @@ impl Image {
             net: 0,
             data: at.save.to_le_bytes().to_vec(),
         }];
-        save(
-            at.save,
-            &head,
-            &self.state,
-            &[&heads],
-            &[&data],
-            &writes,
-            &packets,
-        )
+        let mut changes = Changes::new(heads, data);
+        changes.pack(0);
+        save(at.save, &head, &self.state, &[changes], &writes, &packets)
     }
 
     /// All of it as the runs of a full copy.

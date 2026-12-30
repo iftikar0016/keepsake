@@ -427,18 +427,19 @@ impl Files {
         if save.head.wiped {
             self.memory.wipe()?;
         }
-        for (page, data) in save.pages() {
-            self.dirty.mark(page.page * PAGE as u64, PAGE as u64);
-            let mut left = page.chunks;
-            let mut data = data;
-            while left != 0 {
-                let first = left.trailing_zeros() as usize;
-                let count = (left >> first).trailing_ones() as usize;
-                let (run, rest) = data.split_at(count * CHUNK);
-                let at = page.page * PAGE as u64 + (first * CHUNK) as u64;
-                self.memory.write_at(at, run)?;
-                data = rest;
-                left &= !((u64::MAX >> (64 - count)) << first);
+        for block in save.blocks() {
+            for (page, mut data) in block.map_err(io::Error::other)?.pages() {
+                self.dirty.mark(page.page * PAGE as u64, PAGE as u64);
+                let mut left = page.chunks;
+                while left != 0 {
+                    let first = left.trailing_zeros() as usize;
+                    let count = (left >> first).trailing_ones() as usize;
+                    let (run, rest) = data.split_at(count * CHUNK);
+                    let at = page.page * PAGE as u64 + (first * CHUNK) as u64;
+                    self.memory.write_at(at, run)?;
+                    data = rest;
+                    left &= !((u64::MAX >> (64 - count)) << first);
+                }
             }
         }
         for (disk, sector, data) in save.writes() {
@@ -490,7 +491,6 @@ impl Files {
                 ..SaveHead::default()
             },
             &self.state,
-            &[],
             &[],
             &[],
             &packets,

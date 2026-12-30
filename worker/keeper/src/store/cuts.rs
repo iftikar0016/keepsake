@@ -8,7 +8,7 @@ use std::sync::mpsc::channel;
 use super::files::All;
 use super::*;
 use crate::wire::{
-    CHUNK, Disk, PAGE, Packet, PageHead, Piece, Run, SECTOR, SaveHead, Write, lay, save,
+    CHUNK, Changes, Disk, PAGE, Packet, PageHead, Piece, Run, SECTOR, SaveHead, Write, lay, save,
 };
 
 /// Numbers that look random, the same ones again for the same seed.
@@ -389,9 +389,11 @@ impl Subject {
         let (mut heads, mut data) = (Vec::new(), Vec::new());
         for (page, chunks) in touched {
             let from = data.len();
+            // Every other page can be packed.
+            let same = dice.one_in(2).then(|| dice.roll());
             data.extend(
                 (0..chunks.count_ones() as usize * CHUNK / 8)
-                    .flat_map(|_| dice.roll().to_le_bytes()),
+                    .flat_map(|_| same.unwrap_or_else(|| dice.roll()).to_le_bytes()),
             );
             lay(
                 self.now.memory[page * PAGE..].first_chunk_mut().unwrap(),
@@ -437,12 +439,13 @@ impl Subject {
             net: 0,
             data: self.at.save.to_le_bytes().to_vec(),
         }];
+        let mut changes = Changes::new(heads, data);
+        changes.pack(if dice.one_in(4) { usize::MAX } else { 0 });
         let frame = save(
             self.at.save,
             &head,
             &self.now.state,
-            &[&heads],
-            &[&data],
+            &[changes],
             &writes,
             &packets,
         );
@@ -953,16 +956,8 @@ fn damage_is_refused_in_plain_words() {
             term: 1,
             save: subject.at.save + 1,
         };
-        let mut frame = Frame::of(&save(
-            subject.at.save,
-            &head,
-            &[7; 5000],
-            &[],
-            &[],
-            &[],
-            &[],
-        ))
-        .unwrap();
+        let mut frame =
+            Frame::of(&save(subject.at.save, &head, &[7; 5000], &[], &[], &[])).unwrap();
         journal.write(&mut frame).unwrap();
         ends.push(journal.used());
     }

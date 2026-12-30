@@ -308,14 +308,16 @@ impl StandIn {
                         has.wiped(size)?;
                     }
                     let mut page = [0; PAGE];
-                    for (changed, data) in save.pages() {
-                        let at = changed.page * PAGE as u64;
-                        anyhow::ensure!(at < size, "there is no page {}", changed.page);
-                        if changed.chunks != u64::MAX {
-                            has.memory.read_exact_at(&mut page, at)?;
+                    for block in save.blocks() {
+                        for (changed, data) in block?.pages() {
+                            let at = changed.page * PAGE as u64;
+                            anyhow::ensure!(at < size, "there is no page {}", changed.page);
+                            if changed.chunks != u64::MAX {
+                                has.memory.read_exact_at(&mut page, at)?;
+                            }
+                            wire::lay(&mut page, changed.chunks, data);
+                            has.memory.write_all_at(&page, at)?;
                         }
-                        wire::lay(&mut page, changed.chunks, data);
-                        has.memory.write_all_at(&page, at)?;
                     }
                     for (disk, sector, data) in save.writes() {
                         has.told(disk, sector, data);
