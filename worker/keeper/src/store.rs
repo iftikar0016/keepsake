@@ -260,7 +260,6 @@ pub struct Settling {
     known: Arc<Known>,
     states: Arc<Mutex<Slots>>,
     free: Arc<Free>,
-    past: Option<Arc<Bygone>>,
     files: Vec<Arc<dyn File>>,
     at: At,
     turn: u64,
@@ -284,29 +283,35 @@ impl Settling {
         let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
         if !is_known {
             self.files.iter().try_for_each(|file| file.sync())?;
-            states.write(&self.state)?;
+            self.free.once_there_is_room(|| states.write(&self.state))?;
         }
         // Nothing in it is needed by the machine that runs any more: it becomes a part of its past, and the same word that says
         // so names the file that takes its place.
-        let instead = match (&self.then, &self.past) {
+        let past = self.free.past();
+        let instead = match (&self.then, &past) {
             (Then::Free(part), Some(past)) => past.keeps(*part, known.journal[*part]),
             _ => None,
         };
         if !is_known || instead.is_some() {
-            self.known.change(|about| {
-                if let (Then::Free(part), Some(instead)) = (&self.then, &instead) {
-                    about.journal[*part] = instead.number;
-                }
-                about.laid = Some(self.at);
-                about.turn = self.turn;
-                about.shape = self.shape;
-                about.forgotten = None;
-                about.lost = false;
-                about.left.clear();
+            self.free.once_there_is_room(|| {
+                self.known.change(|about| {
+                    if let (Then::Free(part), Some(instead)) = (&self.then, &instead) {
+                        about.journal[*part] = instead.number;
+                    }
+                    about.laid = Some(self.at);
+                    about.turn = self.turn;
+                    about.shape.clone_from(&self.shape);
+                    about.forgotten = None;
+                    about.lost = false;
+                    about.left.clear();
+                })
             })?;
         }
         if !is_known {
             states.turn();
+        }
+        if let (Some(past), Some(instead)) = (past, &instead) {
+            past.has(instead);
         }
         drop(states);
         match self.then {
@@ -332,8 +337,6 @@ fn tidy(place: &dyn Place, known: &Known) -> io::Result<()> {
 }
 
 pub struct Back {
-    /// Keeps what is laid.
-    pub past: Option<Arc<Bygone>>,
     place: Arc<dyn Place>,
     known: Arc<Known>,
     states: Arc<Mutex<Slots>>,
@@ -349,7 +352,9 @@ impl Back {
             Order::Lay(frame) => {
                 let files = self.files.as_mut();
                 let files = files.ok_or_else(|| anyhow::anyhow!("a save came before a copy"))?;
-                files.lay(frame.at, &frame.save()?)?;
+                let save = frame.save()?;
+                self.free
+                    .once_there_is_room(|| files.lay(frame.at, &save))?;
             }
             Order::Settle(part) => return Ok(self.settling(Then::Free(part))),
             Order::Whole(files, done) => {
@@ -391,7 +396,6 @@ impl Back {
             known: self.known.clone(),
             states: self.states.clone(),
             free: self.free.clone(),
-            past: self.past.clone(),
             files: files.all_files(),
             at: files.at,
             turn: files.turn,
@@ -434,7 +438,6 @@ impl Store {
         let known = Arc::new(known);
         let lost = known.now().lost;
         let back = Back {
-            past: None,
             states: Arc::new(Mutex::new(Slots::open(&place, "state")?)),
             place,
             known: known.clone(),

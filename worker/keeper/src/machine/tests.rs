@@ -11,14 +11,14 @@ use crate::disk::{Dir, File};
 use crate::store::About;
 use crate::wire::{PAGE, PageHead, Run, SaveHead, frame, save};
 
-/// Once it is told to, writes to the memory of the first copy take a while, and fail.
-struct Failing(Dir, Arc<AtomicBool>);
-struct FailingFile(Arc<dyn File>, Arc<AtomicBool>);
+/// Once it is told to, writes to the memory of the first copy take a while, and fail in this way.
+struct Failing(Dir, Arc<AtomicBool>, io::ErrorKind);
+struct FailingFile(Arc<dyn File>, Arc<AtomicBool>, io::ErrorKind);
 
 impl Failing {
     fn file(&self, name: &str, file: Arc<dyn File>) -> Arc<dyn File> {
         if name == "memory.1" {
-            Arc::new(FailingFile(file, self.1.clone()))
+            Arc::new(FailingFile(file, self.1.clone(), self.2))
         } else {
             file
         }
@@ -62,7 +62,7 @@ impl File for FailingFile {
     fn write_at(&self, at: u64, data: &[u8]) -> io::Result<()> {
         if self.1.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(500));
-            return Err(io::Error::other("the disk is broken"));
+            return Err(self.2.into());
         }
         self.0.write_at(at, data)
     }
@@ -97,7 +97,15 @@ fn shape() -> Shape {
 }
 
 fn a_machine(dir: &Path, fails: &Arc<AtomicBool>) -> Arc<Machine> {
-    let place = Arc::new(Failing(Dir::new(dir.to_owned()).unwrap(), fails.clone()));
+    a_machine_that_fails(io::ErrorKind::Other, dir, fails)
+}
+
+fn a_machine_that_fails(how: io::ErrorKind, dir: &Path, fails: &Arc<AtomicBool>) -> Arc<Machine> {
+    let place = Arc::new(Failing(
+        Dir::new(dir.to_owned()).unwrap(),
+        fails.clone(),
+        how,
+    ));
     let store = Store::read(place.clone()).unwrap().unwrap_or_else(|| {
         let about = serde_json::json!({
             "machine": "m", "token": "t", "keepers": [], "term": 1, "to": "a", "ended": false,
@@ -109,6 +117,7 @@ fn a_machine(dir: &Path, fails: &Arc<AtomicBool>) -> Arc<Machine> {
     let sizes = Sizes {
         half: 1 << 20,
         past: 4 << 20,
+        room: 0,
     };
     Machine::new("m", place, store, sizes)
 }
@@ -194,6 +203,35 @@ fn a_disk_that_fails_while_a_copy_gets_whole_holds_nobody_up() {
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// A disk that is full for a while is no loss: what was saved is in the journal, and is laid once there is room.
+#[test]
+fn what_is_saved_while_the_disk_is_full_is_there_once_it_has_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = Arc::<AtomicBool>::default();
+    let machine = a_machine_that_fails(io::ErrorKind::StorageFull, dir.path(), &full);
+    let mut intake = Intake::new(&machine, open(&machine), 1, shape());
+    copy(&mut intake, 1).unwrap();
+    full.store(true, Ordering::Release);
+    for number in 2..10 {
+        let answer = take(&mut intake, &a_save(number)).unwrap();
+        assert_eq!(answer, Some(Kind::Have));
+    }
+    drop(intake);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!machine.is_given_up(), "it counts as lost");
+    let given = machine.promise(2, "b", For::Itself).ok().unwrap();
+    assert_eq!(given.newest, Some(at(9)), "and is still promised");
+    let made = full.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        made.store(false, Ordering::Release);
+    });
+    let handed = machine.hand_out(2).unwrap();
+    let memory = std::fs::read(handed.join("memory")).unwrap();
+    assert_eq!(memory[..64], [7; 64], "what was saved meanwhile");
+    assert_eq!(memory[64..4 * PAGE], [5; 4 * PAGE - 64], "and before");
 }
 
 /// What a claim fetches may be of the very save that this keeper's damaged files were laid up to.

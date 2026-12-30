@@ -229,3 +229,54 @@ fn a_keeper_without_room_for_the_past_keeps_the_machine() {
     let why = run.server.client().moment("m", None, WITHIN).unwrap_err();
     assert!(format!("{why:#}").contains("no past"), "{why:#}");
 }
+
+/// On a real file system that somebody else fills up, the past goes, and every save is taken in as before.
+#[test]
+#[ignore = "needs a file system of some 700 MB to itself, at VIRTAX_TRY_SMALL_DISK"]
+fn on_a_disk_that_fills_up_the_past_goes_and_the_machine_is_kept() {
+    let disk = std::env::var_os("VIRTAX_TRY_SMALL_DISK").expect("where it is");
+    let root = tempfile::tempdir_in(disk).unwrap();
+    let options = ["--half-mb", "8", "--past-mb", "100", "--room-mb", "64"];
+    let mut run = Runs::new(root.path(), &options);
+    let data = run.server.dir.join("data");
+    let room = || virtax_keeper::disk::room(&data).unwrap() >> 20;
+    let journals = || {
+        let names = std::fs::read_dir(data.join("m")).unwrap();
+        let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.filter(|name| name.starts_with("journal-")).count()
+    };
+    run.until_kept();
+    while journals() < 8 {
+        run.save();
+    }
+    println!("{} parts are kept, and {} MB are free", journals(), room());
+    let others = std::fs::File::create(root.path().join("others")).unwrap();
+    let mut size = 0;
+    let mut gone = None;
+    while room() > 70 {
+        // A tenth of a second of a fast disk.
+        size += 4 << 20;
+        // SAFETY: a plain system call on a file of ours.
+        let done = unsafe { libc::fallocate(std::os::fd::AsRawFd::as_raw_fd(&others), 0, 0, size) };
+        assert_eq!(done, 0);
+        for _ in 0..4 {
+            run.save();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        if gone.is_none() && run.server.client().state().unwrap()[0].past_since.is_none() {
+            gone = Some(room());
+        }
+    }
+    let state = run.server.client().state().unwrap()[0].clone();
+    println!(
+        "the past went with {gone:?} MB free; {} MB are free now",
+        room()
+    );
+    assert!(gone.is_some_and(|left| left > 90), "{gone:?}");
+    assert_eq!(
+        (state.newest, state.past_since, state.full),
+        (Some(run.at), None, false)
+    );
+    assert!(journals() <= 3, "{} parts stay", journals());
+    assert!(!data.join("m/past/memory.0").exists());
+}

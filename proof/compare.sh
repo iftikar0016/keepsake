@@ -7,8 +7,9 @@
 # Runs where cut.sh does.
 set -Eeuo pipefail; trap 'echo "compare.sh stopped at line $LINENO" >&2' ERR
 pages=$(realpath "$1") rounds=${2:-1}; cd "$(dirname "$0")"; . ~/virtax/env; . ~/proof.env; servers=("${!NODES[@]}")
-trap 'jobs -p | xargs -r kill 2> /dev/null || true' EXIT
 each() { local pids=() server; for server in "${servers[@]}"; do ssh -o ConnectTimeout=3 "${NODES[$server]}" "$1" & pids+=($!); done; wait "${pids[@]}"; }
+# However it ends, the workers take their machines up again.
+trap 'jobs -p | xargs -r kill 2> /dev/null || true; each "sudo systemctl enable -q --now virtax-worker" 2> /dev/null || true' EXIT
 until_all() { local server; for server in "${servers[@]}"; do until [ "$(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null | grep -c "$1")" = 2 ]; do sleep 0.5; done; done; }
 for server in "${servers[@]}"; do scp -q "$pages" "${NODES[$server]}:pages"; done
 for round in $(seq "$rounds"); do

@@ -458,9 +458,12 @@ pub fn point_item(point: &virtax::Point) -> View {
             ("ID", point.id.to_string().into()),
             ("Name", present(point.name.clone())),
             ("Machine", point.of.to_string().into()),
-            ("As it was at", moment(point.moment.and_then(|moment| moment.was))
+            (
+                "As it was at",
+                moment(point.moment.and_then(|moment| moment.was))
                     .map(shown::exactly)
-                    .into()),
+                    .into(),
+            ),
             (
                 "Ready",
                 shown::yes(matches!(point.state, virtax::PointState::Ready)).into(),

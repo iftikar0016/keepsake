@@ -797,10 +797,7 @@ fn protected_with_nothing_unfrozen() -> State {
         live: String::from("d1-next"),
     };
     done(&mut state, says("w1", 3, Reported::Frozen(frozen)));
-    done(
-        &mut state,
-        says("w1", 4, Reported::Whole(disk_layer(LIVE))),
-    );
+    done(&mut state, says("w1", 4, Reported::Whole(disk_layer(LIVE))));
     let Reported::Protected(mut kept) = kept(1) else {
         unreachable!()
     };
@@ -883,7 +880,9 @@ fn a_point_of_a_protected_machines_past_touches_neither_it_nor_its_volume() {
     };
     let named = |names: &[(&str, bool)]| -> Vec<(String, bool)> {
         let names = names.iter();
-        names.map(|(name, live)| (String::from(*name), *live)).collect()
+        names
+            .map(|(name, live)| (String::from(*name), *live))
+            .collect()
     };
     let wants = named(&[("d1-base", false), (LIVE, false), ("d2-written", false)]);
     assert_eq!(chain(&state, "d2"), wants);
@@ -909,12 +908,21 @@ fn a_point_of_a_protected_machines_past_touches_neither_it_nor_its_volume() {
     let state_of = proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::State(String::from("p1"))),
     };
-    done(&mut state, says("w1", 6, place(20, disk_layer("d2-written"))));
-    done(&mut state, says("w1", 7, Reported::Whole(disk_layer("d2-written"))));
+    done(
+        &mut state,
+        says("w1", 6, place(20, disk_layer("d2-written"))),
+    );
+    done(
+        &mut state,
+        says("w1", 7, Reported::Whole(disk_layer("d2-written"))),
+    );
     done(&mut state, point_taken(8));
     assert_eq!(p1(&state).moment.unwrap().was, time(90));
     done(&mut state, says("w1", 9, place(21, state_of)));
-    done(&mut state, says("w1", 10, Reported::Kept(String::from("p1"))));
+    done(
+        &mut state,
+        says("w1", 10, Reported::Kept(String::from("p1"))),
+    );
     assert!(!p1(&state).ready, "its memory is not in the pool yet");
     let memory = memory_layer("p1-memory");
     done(&mut state, says("w1", 11, place(22, memory.clone())));
@@ -936,7 +944,11 @@ fn only_a_protected_machine_has_a_past() {
     refused_as(&ending, capture(None), "virtax.cluster.MachineProtected");
     refused_as(&running(), capture(time(1)), "virtax.cluster.NotProtected");
     // Writes that are in no frozen layer would be missing in the point.
-    refused_as(&protected_now(), capture(None), "virtax.cluster.MachineProtected");
+    refused_as(
+        &protected_now(),
+        capture(None),
+        "virtax.cluster.MachineProtected",
+    );
 }
 
 #[test]

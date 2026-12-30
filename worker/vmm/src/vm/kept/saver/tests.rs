@@ -967,6 +967,7 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
                 sizes: virtax_keeper::machine::Sizes {
                     half: 64 << 20,
                     past: 0,
+                    room: 0,
                 },
                 key: virtax_keeper::proof::Key::new(super::stand_in::KEY).expect("a key"),
             };

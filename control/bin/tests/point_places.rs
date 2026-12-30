@@ -232,7 +232,7 @@ async fn a_machine_from_a_point_has_its_blocks_given_without_a_place_where_the_p
             .capture(machine::CaptureRequest {
                 machine: template.id.clone(),
                 described: None,
-    when: None,
+                when: None,
             })
             .await
             .unwrap()

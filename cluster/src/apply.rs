@@ -5033,8 +5033,7 @@ fn capture(
         });
     fresh_id(state, &change.point)?;
     let moment = protect::moment(&machine, at)?;
-    let held =
-        crate::rules::tenth(state) && kept_hibernation.is_none() && moment.is_none();
+    let held = crate::rules::tenth(state) && kept_hibernation.is_none() && moment.is_none();
     let blocks: Vec<model::BlockDevice> = blocks(machine.shape.as_ref()).cloned().collect();
     let mut new = HashSet::new();
     for block in &blocks {

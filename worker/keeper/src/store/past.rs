@@ -37,8 +37,11 @@ const REST: Duration = Duration::from_millis(20);
 /// So many files wait to take the place of a part that is kept. One more than is needed: while it takes its time to make the
 /// next, the journal goes on.
 const SPARES: usize = 2;
-/// The least room that is left on the disk, besides that for another full copy of the machine.
-const ROOM: u64 = 1 << 30;
+/// With less than this left on its disk the past makes way, where a keeper takes in no more saves with less than `room`.
+#[must_use]
+pub fn least_room(room: u64) -> u64 {
+    room.saturating_mul(2)
+}
 
 /// Lets work on the past go on, piece by piece, no faster than it has to: `done` of `all` is done. False: it is to stop.
 pub type Paced = Box<dyn Fn(u64, u64) + Send + Sync>;
@@ -86,6 +89,8 @@ struct Noted {
     /// The newest save known to be with two keepers.
     confirmed: u64,
     parts: Vec<Part>,
+    /// Those that the word on the disk still names as the journal's.
+    leaving: Vec<Part>,
     /// The parts the journal writes now, and that hold saves of the past.
     current: Vec<(u64, Arc<dyn File>)>,
     /// What takes the place of the next parts that are kept.
@@ -108,6 +113,8 @@ struct Noted {
 pub struct Instead {
     pub number: u64,
     pub file: Option<Arc<dyn File>>,
+    /// The number of the file it stands for.
+    of: u64,
 }
 
 /// The machine as it was at one save, in a directory as that of a claim. It goes with this.
@@ -130,6 +137,8 @@ pub struct Past {
     place: Arc<dyn Place>,
     /// The most that is kept, in bytes. Less than the journal itself has: no past.
     most: u64,
+    /// See [`least_room`].
+    room: u64,
     noted: Mutex<Noted>,
     news: Condvar,
     /// The copy that lags behind. Whoever has it keeps it from moving on, and the parts of the journal that are kept too.
@@ -157,7 +166,8 @@ fn time(nanos: u64) -> String {
 
 impl Noted {
     fn kept(&self) -> u64 {
-        self.parts.iter().map(|part| part.size).sum()
+        let parts = self.parts.iter().chain(&self.leaving);
+        parts.map(|part| part.size).sum()
     }
 
     fn has_work(&self, most: u64) -> bool {
@@ -176,7 +186,7 @@ impl Past {
         name: &str,
         place: &Arc<dyn Place>,
         journal: [u64; 3],
-        most: u64,
+        (most, room): (u64, u64),
         paced: Paced,
     ) -> Self {
         let cleared = place.within("past").and_then(|own| own.clear());
@@ -191,6 +201,7 @@ impl Past {
             name: name.to_owned(),
             place: place.clone(),
             most,
+            room,
             noted: Mutex::new(Noted {
                 stage: Stage::None(None),
                 turn: 0,
@@ -198,6 +209,7 @@ impl Past {
                 newest: None,
                 confirmed: 0,
                 parts: Vec::new(),
+                leaving: Vec::new(),
                 current: Vec::new(),
                 spares: Vec::new(),
                 half: 0,
@@ -273,24 +285,67 @@ impl Past {
     /// answered, and the part is not to be written again. Otherwise it will be, and the past that needs it is dropped.
     #[must_use]
     pub fn keeps(&self, part: usize, number: u64) -> Option<Instead> {
+        // One for large saves is not taken from what there is, but made: keeping it takes more of the disk.
+        let is_too_much =
+            part == LARGE && !self.has_room_for(0, &lock(&self.shape)).unwrap_or(false);
         let mut noted = lock(&self.noted);
         let at = noted.current.iter().position(|(of, _)| *of == number)?;
-        let instead = if part == LARGE {
+        if is_too_much {
+            self.drop_all(&mut noted, "the disk has little room left");
+            return None;
+        }
+        let mut instead = if part == LARGE {
             noted.next += 1;
             let number = noted.next - 1;
-            Instead { number, file: None }
+            Instead {
+                number,
+                file: None,
+                of: 0,
+            }
         } else if let Some((number, file)) = noted.spares.pop() {
-            let file = Some(file);
-            Instead { number, file }
+            Instead {
+                number,
+                file: Some(file),
+                of: 0,
+            }
         } else {
             self.drop_all(&mut noted, "the disk does not keep up with it");
             return None;
         };
         let (number, file) = noted.current.swap_remove(at);
         let size = file.size().unwrap_or(noted.half);
-        noted.parts.push(Part { number, size, file });
+        noted.leaving.push(Part { number, size, file });
+        instead.of = number;
         self.news.notify_all();
         Some(instead)
+    }
+
+    /// The word is on the disk that names `instead` as the journal's: the part it stands for is the past's alone. Not before,
+    /// since a past that is dropped takes its files with it.
+    pub fn has(&self, instead: &Instead) {
+        let mut noted = lock(&self.noted);
+        let at = noted
+            .leaving
+            .iter()
+            .position(|part| part.number == instead.of);
+        let Some(at) = at else { return };
+        let part = noted.leaving.remove(at);
+        if noted.saves.iter().any(|save| save.file == part.number) {
+            noted.parts.push(part);
+        } else {
+            // It was dropped meanwhile.
+            noted.gone.push(part.number);
+        }
+        self.news.notify_all();
+    }
+
+    /// The disk has little room left, or none.
+    pub fn makes_way(&self) {
+        let mut noted = lock(&self.noted);
+        let has_files = !noted.spares.is_empty() || !noted.parts.is_empty();
+        if has_files || matches!(noted.stage, Stage::Begins | Stage::Kept(_)) {
+            self.drop_all(&mut noted, "the disk has little room left");
+        }
     }
 
     /// The saves that come follow no save that is known here.
@@ -320,7 +375,9 @@ impl Past {
         noted.base = None;
         // What the journal has now stays its own.
         noted.current.clear();
-        let gone: Vec<u64> = noted.parts.drain(..).map(|part| part.number).collect();
+        let parts = std::mem::take(&mut noted.parts).into_iter();
+        let spares = std::mem::take(&mut noted.spares).into_iter();
+        let gone = parts.map(|part| part.number).chain(spares.map(|it| it.0));
         noted.gone.extend(gone);
         why.clone_into(&mut noted.why);
         self.news.notify_all();
@@ -439,7 +496,10 @@ impl Past {
     }
 
     fn has_room_for(&self, bytes: u64, shape: &Shape) -> io::Result<bool> {
-        Ok(self.place.room()? >= bytes.saturating_add(shape.size()).saturating_add(ROOM))
+        // Twice as much as when it makes way, and another full copy of the machine finds room too.
+        let left = least_room(self.room).saturating_mul(2);
+        let wanted = left.saturating_add(shape.size()).saturating_add(bytes);
+        Ok(self.place.room()? >= wanted)
     }
 
     /// Copies the machine's files while saves go on being laid into them. A save lays content at places, and never a difference:
@@ -529,7 +589,7 @@ impl Past {
         }
         let spare = self.another(turn)?;
         let mut noted = lock(&self.noted);
-        if noted.stopped {
+        if noted.stopped || noted.turn != turn {
             noted.gone.push(spare.0);
         } else {
             noted.spares.push(spare);
@@ -555,7 +615,7 @@ impl Past {
         let files = base.as_mut().context("it is dropped")?;
         let spare = self.lay_oldest(turn, files)?;
         let mut noted = lock(&self.noted);
-        if noted.spares.len() < SPARES {
+        if noted.turn == turn && noted.spares.len() < SPARES {
             noted.spares.push(spare);
         } else {
             noted.gone.push(spare.0);
@@ -619,7 +679,8 @@ impl Past {
             let file = {
                 let noted = lock(&self.noted);
                 ensure!(!noted.stopped && noted.turn == turn, "it was dropped");
-                let kept = noted.parts.iter().find(|part| part.number == first.file);
+                let mut parts = noted.parts.iter().chain(&noted.leaving);
+                let kept = parts.find(|part| part.number == first.file);
                 let current = noted.current.iter().find(|(of, _)| *of == first.file);
                 let kept = kept.map(|part| &part.file);
                 let file = kept.or(current.map(|(_, file)| file));
@@ -738,7 +799,10 @@ impl Past {
             dir: PathBuf::new(),
             place: place.clone(),
         };
-        let mut files = Files::copy_of(&*place, &shown, &|_, _, _| Ok(()))?;
+        let mut files = Files::copy_of(&*place, &shown, &|_, _, _| match self.is_over(turn) {
+            true => Err(io::Error::other("the machine's past was dropped")),
+            false => Ok(()),
+        })?;
         self.lay(turn, &mut files, &saves, wanted.at, false)?;
         // Nothing it was made of was written over meanwhile.
         ensure!(!self.is_over(turn), "the machine's past was dropped");

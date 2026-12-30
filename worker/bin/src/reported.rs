@@ -344,25 +344,25 @@ fn taken_here(
     taken: &crate::state::Taken,
 ) -> cluster::TakenHere {
     cluster::TakenHere {
-            point: point.0.clone(),
-            of: Some(cluster::Taken {
-                memory: taken.memory.iter().map(memory_region).collect(),
-                disks: taken
-                    .disks
-                    .iter()
-                    .map(|disk| cluster::TakenDisk {
-                        name: disk.name.0.clone(),
-                        volume: disk.volume.0.clone(),
-                        top: taken
-                            .tops
-                            .get(&disk.name)
-                            .map(|top| top.0.clone())
-                            .unwrap_or_default(),
-                    })
-                    .collect(),
-            }),
-            machine: machine.0.clone(),
-        }
+        point: point.0.clone(),
+        of: Some(cluster::Taken {
+            memory: taken.memory.iter().map(memory_region).collect(),
+            disks: taken
+                .disks
+                .iter()
+                .map(|disk| cluster::TakenDisk {
+                    name: disk.name.0.clone(),
+                    volume: disk.volume.0.clone(),
+                    top: taken
+                        .tops
+                        .get(&disk.name)
+                        .map(|top| top.0.clone())
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        }),
+        machine: machine.0.clone(),
+    }
 }
 
 #[cfg(test)]

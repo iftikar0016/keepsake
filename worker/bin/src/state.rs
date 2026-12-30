@@ -466,12 +466,22 @@ impl std::fmt::Debug for Wanted {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    Empty { size: u64 },
-    Image { image: Image, digest: ImageDigest },
-    Url { url: String },
+    Empty {
+        size: u64,
+    },
+    Image {
+        image: Image,
+        digest: ImageDigest,
+    },
+    Url {
+        url: String,
+    },
     /// What a protected machine wrote over a disk, as its keeper has it: the
     /// sectors at their places, and the map of which there are.
-    Written { data: PathBuf, map: PathBuf },
+    Written {
+        data: PathBuf,
+        map: PathBuf,
+    },
 }
 
 /// A URL said without its query, which may carry a secret.

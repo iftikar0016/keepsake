@@ -35,6 +35,8 @@ enum Break {
     OverAlone,
     /// A claim goes on from an open save.
     GoOnFromOpen,
+    /// A server starts the machine from its volumes because its own keeper alone has nothing to go on from.
+    BootAlone,
 }
 
 /// Everything there can be is too much to try at once: this is tried with more saves, or with the end of being kept.
@@ -133,6 +135,8 @@ struct Claim {
     /// Nothing goes on: this server's keeper forgot the machine, and once a second one did the worker is told.
     ends: bool,
     over: bool,
+    /// Neither of the two that promised has a save to go on from: the machine starts from its volumes.
+    boots: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -205,6 +209,21 @@ impl State {
         for term in 0..TERMS {
             if self.claims[term].iter().filter(|claim| claim.done).count() > 1 {
                 return Some(format!("two servers run term {}", term + 1));
+            }
+            // Then or later: a machine that starts from its volumes has no save that anybody was ever answered from.
+            if self.claims[term].iter().any(|claim| claim.boots) {
+                for before in 0..term {
+                    let confirmed = self.confirmed(before);
+                    if confirmed > 0
+                        && let Some(old) = self.save(before, confirmed)
+                        && !scope.is_open(Some(old))
+                    {
+                        return Some(format!(
+                            "{old:?} is confirmed, and term {} starts from the volumes",
+                            term + 1
+                        ));
+                    }
+                }
             }
             let Some((_, base)) = self.runs(term) else {
                 continue;
@@ -427,6 +446,14 @@ impl State {
             });
         };
         let Some(base) = claim.base else {
+            if broken == Break::BootAlone && says(self.has[server].newest).is_none() && may(server)
+            {
+                let mut next = self.clone();
+                promise(&mut next, server);
+                next.claims[term][server].base = Some(0);
+                next.claims[term][server].boots = true;
+                to(next);
+            }
             for keeper in (0..3).filter(|keeper| *keeper != server) {
                 // The question may reach a keeper long after the claim was given up.
                 if claim.promised[keeper] == 0 && may(keeper) {
@@ -469,6 +496,7 @@ impl State {
                     };
                     // Its monitor runs at once: one that runs later, or never, is one that nobody heard yet.
                     claim.done = claim.base != Some(0) && usize::from(claim.from) == server;
+                    claim.boots = claim.base == Some(0);
                     to(next);
                 }
             }
@@ -487,7 +515,6 @@ impl State {
             }
         }
         if base == 0 {
-            // Nobody asked has anything: the claim fails.
             return;
         }
         let mine = self.has[server];
@@ -560,7 +587,7 @@ fn no_order_of_events_loses_a_confirmed_save() {
 }
 
 #[test]
-fn nobody_goes_on_from_an_open_save_and_every_later_one_is_kept() {
+fn nobody_goes_on_from_an_open_save_and_none_that_counts_is_left_behind() {
     let [states, later, _] = explore(Scope::opening(Break::Nothing)).unwrap();
     println!("{states} states, in {later} of them all three terms have confirmed saves");
     assert!(later > 0);
@@ -595,6 +622,7 @@ fn each_broken_rule_is_noticed() {
         Scope::long(Break::TakeTheOlder),
         Scope::long(Break::HearTheOld),
         Scope::opening(Break::GoOnFromOpen),
+        Scope::opening(Break::BootAlone),
         Scope::ending(Break::ForgetForTheOld),
         Scope::ending(Break::ForgetTheNewer),
         Scope::ending(Break::OneForgot),

@@ -108,7 +108,9 @@ impl Engine {
                 if !is(first) {
                     // Most of a disk was not written: whole words of it are passed over.
                     let nothing = first.is_multiple_of(64)
-                        && written.get((first / 64) as usize).is_none_or(|word| *word == 0);
+                        && written
+                            .get((first / 64) as usize)
+                            .is_none_or(|word| *word == 0);
                     first += if nothing { 64 } else { 1 };
                     continue;
                 }

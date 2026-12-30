@@ -7,12 +7,13 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use super::Order;
-use super::past::Instead;
-use crate::disk::{BLOCK, Blocks, File, Place};
+use super::past::{Instead, Past};
+use crate::disk::{BLOCK, Blocks, File, Place, is_full};
 use crate::wire::{At, Broken, HEAD, Head, Kind, Save};
 
 /// The place in [`Free`] of the file for saves larger than a half.
@@ -101,6 +102,8 @@ struct Parts {
     /// Files that take the place of a part, from when it is written next.
     instead: [Option<Instead>; 3],
     stopped: bool,
+    /// Keeps what is laid.
+    past: Option<Arc<Past>>,
 }
 
 impl Default for Free {
@@ -109,6 +112,7 @@ impl Default for Free {
             held: [true, false, false],
             instead: [const { None }; 3],
             stopped: false,
+            past: None,
         };
         Self(Mutex::new(parts), Condvar::new())
     }
@@ -129,10 +133,44 @@ impl Free {
         self.1.notify_all();
     }
 
+    pub fn keeps_past(&self, past: Arc<Past>) {
+        self.held().past = Some(past);
+    }
+
+    #[must_use]
+    pub fn past(&self) -> Option<Arc<Past>> {
+        self.held().past.clone()
+    }
+
+    /// A write failed for want of room: nobody needs the past as much.
+    fn wants_room(&self) {
+        if let Some(past) = self.past() {
+            past.makes_way();
+        }
+    }
+
     /// Nothing will ever be free again: the disk failed, or the machine is dropped.
     pub fn stop(&self) {
         self.held().stopped = true;
         self.1.notify_all();
+    }
+
+    /// Does `what`. Where only room is wanting it does it again until there is some: until then what it would have written is
+    /// in the journal, and no part of that is freed.
+    pub fn once_there_is_room(&self, mut what: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        let mut said = false;
+        loop {
+            match what() {
+                Err(error) if is_full(&error) && !self.held().stopped => {
+                    self.wants_room();
+                    if !std::mem::replace(&mut said, true) {
+                        crate::say!("the disk is full, and what was saved stays in the journal");
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                done => return done,
+            }
+        }
     }
 
     /// Waits until `part` is free; whether it is.
@@ -280,7 +318,7 @@ impl Journal {
     fn begin_part(&mut self, part: usize) {
         let mut parts = self.free.held();
         parts.held[part] = true;
-        let Some(Instead { number, file }) = parts.instead[part].take() else {
+        let Some(Instead { number, file, .. }) = parts.instead[part].take() else {
             return;
         };
         self.numbers[part] = number;
@@ -298,7 +336,10 @@ impl Journal {
             self.begin_part(LARGE);
             let file = match &self.large {
                 Some(file) => file.clone(),
-                None => (self.place).create(&name_of(self.numbers[LARGE]), 0, true)?,
+                None => {
+                    let made = self.place.create(&name_of(self.numbers[LARGE]), 0, true);
+                    made.inspect_err(|_| self.free.free(LARGE, None))?
+                }
             };
             self.large = Some(file.clone());
             alone = Some(LARGE);
@@ -318,7 +359,16 @@ impl Journal {
         let seal = self.seal(number, offset, &frame.blocks[..HEAD]);
         let end = frame.blocks.len();
         frame.blocks[end - SEAL..].copy_from_slice(&seal);
-        file.write_through(offset, &frame.blocks)?;
+        if let Err(error) = file.write_through(offset, &frame.blocks) {
+            if part == LARGE {
+                // Nothing there counts, and nothing will be laid from it.
+                self.free.free(LARGE, None);
+            }
+            if is_full(&error) {
+                self.free.wants_room();
+            }
+            return Err(error);
+        }
         Ok(Written {
             file,
             number,

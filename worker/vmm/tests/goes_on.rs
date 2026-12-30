@@ -744,7 +744,10 @@ fn starts_from_points(answered: bool) -> Result<(), String> {
     vm.going();
     drop(vm);
     assert_eq!(left, [0, 0], "hardly anything was under way");
-    println!("virtax-try: {} points, {under_way} requests under way in them", points.len());
+    println!(
+        "virtax-try: {} points, {under_way} requests under way in them",
+        points.len()
+    );
     for (number, (state, memory, volume, before)) in points.into_iter().enumerate() {
         let point = virtax_vmm::vm::kept::past::ordinary(&state).unwrap();
         // No guest is booted there.
@@ -767,9 +770,11 @@ fn starts_from_points(answered: bool) -> Result<(), String> {
         // It begins in the middle of a line.
         trial.heard.cut_off();
         let (vm, mut ended) = trial
-            .up_in(&Backing::File(Arc::new(memory)), &trial.fittings(None), |setup| {
-                Vm::start(setup, Beginning::Carry(&state))
-            })
+            .up_in(
+                &Backing::File(Arc::new(memory)),
+                &trial.fittings(None),
+                |setup| Vm::start(setup, Beginning::Carry(&state)),
+            )
             .map_err(|error| format!("point {number}: {error:#}"))?;
         let began = Instant::now();
         loop {
@@ -778,12 +783,15 @@ fn starts_from_points(answered: bool) -> Result<(), String> {
                 return Err(format!("point {number}: {wrong}"));
             }
             let workers = trial.heard.workers.lock().unwrap().clone();
-            let on = |(name, done): (&String, &u64)| *done > before.get(name).copied().unwrap_or(0) + 3;
+            let on =
+                |(name, done): (&String, &u64)| *done > before.get(name).copied().unwrap_or(0) + 3;
             if workers.len() >= 7 && workers.iter().filter(|it| it.0 != "socket").all(on) {
                 break;
             }
             if began.elapsed() > Duration::from_secs(5) || ended.try_recv().is_ok() {
-                return Err(format!("point {number} stands still: {before:?}, {workers:?}"));
+                return Err(format!(
+                    "point {number} stands still: {before:?}, {workers:?}"
+                ));
             }
             std::thread::sleep(Duration::from_millis(5));
         }

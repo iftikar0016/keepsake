@@ -15,8 +15,8 @@ use anyhow::{Context, anyhow, bail, ensure};
 use virtax_keeper::wire::{Answer, Ask, Kept as OnKeeper};
 
 use super::{
-    Hand, Marked, SAVING, Shared, blocking, durable, fresh, give_back_unmade, lock,
-    memory_name, seen_by,
+    Hand, Marked, SAVING, Shared, blocking, durable, fresh, give_back_unmade, lock, memory_name,
+    seen_by,
 };
 use crate::cluster::Cluster;
 use crate::maker::{ClusterHooks, NotWanted, Unsettled};
@@ -362,7 +362,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// from what there is. `kept`: what this worker's keeper has.
     pub(super) fn tell_past(&self, kept: &[OnKeeper]) {
         let (state, node) = (self.parts.cluster.state(), self.node());
-        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos();
         let now = u64::try_from(now).unwrap_or(u64::MAX);
         let here: BTreeSet<&MachineId> = state.here(&node).map(|(id, _)| id).collect();
         for kept in kept {

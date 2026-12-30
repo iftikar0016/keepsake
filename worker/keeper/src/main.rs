@@ -19,6 +19,7 @@ virtax-keeper serve [OPTIONS]        keeps the saves of protected machines
   --half-mb N          size of each half of a machine's journal (128)
   --past-mb N          so much of a machine's saves is kept, for points of moments that are past (1024). It takes the size of
                        the machine's memory besides. 0 keeps none
+  --room-mb N          with less than this free on its disk it takes in no more (1024)
   --silence-ms N       a server is taken for dead after hearing nothing for so long (250)
   --line-ms N          and so much later by the second keeper in line (150)
   --closed-ms N        after its connection was closed without a last word (1000)
@@ -45,6 +46,7 @@ fn main() -> Result<()> {
         sizes: Sizes {
             half: 128 << 20,
             past: 1 << 30,
+            room: 1 << 30,
         },
         key: Key::default(),
     };
@@ -71,6 +73,7 @@ fn main() -> Result<()> {
             "--node-key-in" => options.key = Key::read(value.as_ref())?,
             "--half-mb" => options.sizes.half = number()?.max(1) << 20,
             "--past-mb" => options.sizes.past = number()? << 20,
+            "--room-mb" => options.sizes.room = number()? << 20,
             "--silence-ms" => times.silence = Duration::from_millis(number()?),
             "--line-ms" => times.line = Duration::from_millis(number()?),
             "--closed-ms" => times.closed = Duration::from_millis(number()?),
@@ -93,7 +96,7 @@ fn main() -> Result<()> {
                     format!("save {} of term {}", at.save, at.term)
                 });
                 println!(
-                    "{}  on {}  term {}  {newest}  {}  heard {} ms ago  journal {} MB  {} saves/s of {} KB  still {} / {} us  flushes {} / {} us  past {} s, {} MB",
+                    "{}  on {}  term {}  {newest}  {}  heard {} ms ago  journal {} MB  {} saves/s of {} KB  still {} / {} us  flushes {} / {} us  past {} s, {} MB{}",
                     it.machine,
                     it.on,
                     it.promised,
@@ -112,6 +115,11 @@ fn main() -> Result<()> {
                     it.flush_p99_us,
                     it.past_since.map_or(0, seconds_since),
                     it.past_bytes >> 20,
+                    if it.full {
+                        "  THE DISK IS NEARLY FULL: takes in no more"
+                    } else {
+                        ""
+                    },
                 );
             }
             Ok(())

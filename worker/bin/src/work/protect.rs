@@ -241,7 +241,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Whether this worker's keeper has machine `id` whole. One it never had whole was never protected.
+    /// Whether this worker's keeper has machine `id` whole. The other two may have it whole before that.
     async fn has_whole(&self, id: &MachineId) -> anyhow::Result<bool> {
         match self.keeper(&Ask::State).await? {
             Answer::State { machines } => Ok(machines
@@ -1318,14 +1318,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         .await?;
         let is_whole = |volume: &VolumeName| {
             let state = self.parts.cluster.state();
-            let frozen = state.volumes.get(volume).map(|volume| volume.frozen.clone());
+            let frozen = state
+                .volumes
+                .get(volume)
+                .map(|volume| volume.frozen.clone());
             let live = heard.read(|heard| heard.frozen.get(volume).cloned());
             frozen.is_some_and(|frozen| {
-                frozen
-                    .iter()
-                    .all(|layer| state.layers.get(layer).is_some_and(|layer| layer.is_whole()))
+                frozen.iter().all(|layer| {
+                    state
+                        .layers
+                        .get(layer)
+                        .is_some_and(|layer| layer.is_whole())
+                })
             }) && live.is_none_or(|live| {
-                state.volumes.get(volume).and_then(|volume| volume.live.as_ref()) == Some(&live)
+                state
+                    .volumes
+                    .get(volume)
+                    .and_then(|volume| volume.live.as_ref())
+                    == Some(&live)
             })
         };
         self.until_cluster(
@@ -1521,14 +1531,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 tracing::info!(%id, "everything that was kept of the machine is in its volumes: it boots from them");
                 return self.boots_again(id, wanted).await;
             }
-            Ok(Answer::No { why }) => why,
+            // This worker's own keeper having nothing would not be enough: the other two may have had the machine whole before it.
+            Ok(Answer::Nothing { why }) if !promised => {
+                tracing::warn!(%id, "the machine ended as it only began to be protected: it boots from its volumes, which have everything it wrote: {why}");
+                return self.boots_again(id, wanted).await;
+            }
+            Ok(Answer::No { why } | Answer::Nothing { why }) => why,
             Ok(other) => format!("its keeper has no save of it: {other:?}"),
             Err(error) => format!("{error:#}"),
         };
-        if !promised && matches!(self.shared.has_whole(id).await, Ok(false)) {
-            tracing::warn!(%id, "the machine ended as it only began to be protected: it boots from its volumes, which have everything it wrote");
-            return self.boots_again(id, wanted).await;
-        }
         self.wait_for_keepers(id, &why);
         Ok(Begins::Waits)
     }

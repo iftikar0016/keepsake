@@ -3617,7 +3617,9 @@ fn what_was_written_is_a_layer_over_another() {
     // One of a disk that was not written at all.
     let none = LayerName::from("none");
     engine.import_written(&none, &over, &[]).expect("import");
-    place.record.put("v", size, &["one", "two", "none"], Some("v-0"), None);
+    place
+        .record
+        .put("v", size, &["one", "two", "none"], Some("v-0"), None);
     let disk = place.worker("worker-1").warm(&VolumeName::from("v"));
     Model { bytes: content }.check(&disk.expect("warm"));
 }

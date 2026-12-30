@@ -95,7 +95,7 @@ pub(super) fn captured_chain(
     };
     if live.is() != Is::Live || has_segments(state, &disk_layer(&live.layer)) {
         let mut refusal = protected(machine);
-        "a disk of the protected machine has writes of its own that are in no frozen layer: unprotect it, protect it again, and then ask for a point"
+        "a disk of the protected machine has writes of its own that are in no frozen layer, and no point can be made of it: unprotect it first, and protect it again"
             .clone_into(&mut refusal.reason);
         return Err(refusal);
     }
@@ -107,8 +107,8 @@ pub(super) fn captured_chain(
 /// Its worker's word that a point of a machine's past cannot be made.
 pub(super) fn not_taken(state: &mut State, not: proto::reported::NotTaken) -> Applied {
     let point = state.table::<Points>().get(&not.point);
-    let waits = point
-        .is_some_and(|point| point.moment.is_some() && !point.ready && point.failed.is_none());
+    let waits =
+        point.is_some_and(|point| point.moment.is_some() && !point.ready && point.failed.is_none());
     if waits {
         super::fail_point(state, &not.point, not.why);
     }

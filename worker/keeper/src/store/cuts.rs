@@ -83,9 +83,28 @@ struct Inside {
     /// Works this many more times, then the power is gone.
     left: usize,
     broken: Break,
+    /// The bytes it has room for, somebody else's among them.
+    size: u64,
+    others: u64,
+    /// This past is dropped, and tidied away, just before the word on what counts is written the next time.
+    drops: Option<Arc<Bygone>>,
 }
 
 impl Inside {
+    fn room(&self) -> u64 {
+        let ours = self
+            .names
+            .values()
+            .map(|file| self.files[*file].now.len() as u64);
+        self.size.saturating_sub(self.others + ours.sum::<u64>())
+    }
+    fn takes(&self, more: usize) -> io::Result<()> {
+        if self.room() < more as u64 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    }
+
     fn step(&mut self) -> io::Result<()> {
         if self.left == 0 {
             return Err(io::Error::other("the power is gone"));
@@ -159,6 +178,7 @@ impl Place for Sim {
     fn create(&self, name: &str, size: u64, _: bool) -> io::Result<Arc<dyn File>> {
         self.with(|inside| {
             inside.step()?;
+            inside.takes(size as usize)?;
             inside.files.push(Content {
                 safe: vec![0; size as usize],
                 now: vec![0; size as usize],
@@ -175,6 +195,9 @@ impl Place for Sim {
             inside.names.remove(&format!("{}{name}", self.1));
             Ok(())
         })
+    }
+    fn room(&self) -> io::Result<u64> {
+        Ok(self.with(|inside| inside.room()))
     }
     fn names(&self) -> io::Result<Vec<String>> {
         let own = |name: &String| {
@@ -207,6 +230,8 @@ impl File for SimFile {
     fn write_at(&self, at: u64, data: &[u8]) -> io::Result<()> {
         self.0.with(|inside| {
             inside.step()?;
+            let grows = (at as usize + data.len()).saturating_sub(inside.files[self.1].now.len());
+            inside.takes(grows)?;
             let file = &mut inside.files[self.1];
             let change = Change::Data(at as usize, data.to_vec());
             apply(&mut file.now, &change, 0, usize::MAX);
@@ -216,6 +241,16 @@ impl File for SimFile {
     }
     fn write_through(&self, at: u64, data: &[u8]) -> io::Result<()> {
         assert!(at.is_multiple_of(4096) && data.len().is_multiple_of(4096));
+        let drops = self.0.with(|inside| {
+            let about =
+                |(name, file): (&String, &usize)| *file == self.1 && name.starts_with("about");
+            let is_about = inside.names.iter().any(about);
+            is_about.then(|| inside.drops.take()).flatten()
+        });
+        if let Some(past) = drops {
+            past.breaks("it is dropped as the word is written");
+            past.step(&|| anyhow::bail!("nothing is shown"));
+        }
         self.write_at(at, data)?;
         self.0.with(|inside| {
             if inside.broken == Break::AnswerBeforeFlush {
@@ -274,6 +309,9 @@ fn sim(broken: Break) -> Sim {
         files: Vec::new(),
         left: usize::MAX,
         broken,
+        size: u64::MAX,
+        others: 0,
+        drops: None,
     };
     Sim(Arc::new(Mutex::new(inside)), String::new())
 }
@@ -431,20 +469,28 @@ struct Trial {
 }
 
 const MOST: u64 = 6 * HALF;
+/// What a keeper leaves free: more than the largest save takes.
+const LEAST: u64 = 3 * HALF;
 
 /// The store, with its past.
-fn with_past(mut store: Store, broken: Break) -> Store {
+fn with_past(store: Store, broken: Break) -> Store {
     let journal = store.known.now().journal;
-    let past = Bygone::new("m", &store.back.place, journal, MOST, Box::new(|_, _| ()));
+    let past = Bygone::new(
+        "m",
+        &store.back.place,
+        journal,
+        (MOST, LEAST),
+        Box::new(|_, _| ()),
+    );
     past.leaves_out
         .store(broken == Break::LeaveOneOut, Ordering::Relaxed);
-    store.back.past = Some(Arc::new(past));
+    store.back.free.keeps_past(Arc::new(past));
     store
 }
 
 impl Trial {
-    fn past(&self) -> &Bygone {
-        self.store.back.past.as_ref().unwrap()
+    fn past(&self) -> Arc<Bygone> {
+        self.store.back.free.past().unwrap()
     }
 
     /// What the thread that keeps the past does. Nothing is laid meanwhile here.
@@ -497,6 +543,10 @@ impl Trial {
     fn back(&mut self) -> anyhow::Result<()> {
         if self.orders.is_empty() || self.dice.one_in(3) {
             if let Some(settling) = self.settling.pop_front() {
+                if self.dice.one_in(8) {
+                    let past = Some(self.past());
+                    self.disk.with(|inside| inside.drops = past);
+                }
                 settling.run()?;
             }
         } else {
@@ -639,8 +689,22 @@ impl Trial {
             self.copy()?;
         }
         loop {
+            self.goes_on()?;
+        }
+    }
+
+    /// The same without a cut: so many things happen.
+    fn run_for(&mut self, steps: usize) -> anyhow::Result<()> {
+        if self.store.newest.is_none() {
+            self.copy()?;
+        }
+        (0..steps).try_for_each(|_| self.goes_on())
+    }
+
+    fn goes_on(&mut self) -> anyhow::Result<()> {
+        {
             match self.dice.below(60) {
-                0 => self.copy()?,
+                0 if self.disk.with(|inside| inside.others) == 0 => self.copy()?,
                 1..30 => self.back()?,
                 30..36 => self.keep()?,
                 36..38 => self.look_back()?,
@@ -650,6 +714,7 @@ impl Trial {
                 }
             }
         }
+        Ok(())
     }
 
     /// Reads back what is left, and compares.
@@ -664,7 +729,8 @@ impl Trial {
             let _ = Store::read(Arc::new(self.disk.clone()));
             self.disk.cut(&mut self.dice);
         }
-        self.disk.with(|inside| inside.left = usize::MAX);
+        self.disk
+            .with(|inside| (inside.left, inside.drops) = (usize::MAX, None));
         let store = Store::read(Arc::new(self.disk.clone()));
         let store = store.map_err(|error| format!("{error:#}"))?;
         let store = store.ok_or("nothing is there")?;
@@ -707,8 +773,7 @@ impl Trial {
     }
 }
 
-fn trial(seed: u64, cuts: usize, broken: Break) -> Result<usize, String> {
-    let disk = sim(broken);
+fn new_trial(seed: u64, disk: Sim, broken: Break) -> Trial {
     let about = About {
         machine: "m".into(),
         token: "token".into(),
@@ -726,7 +791,7 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<usize, String> {
         left: Vec::new(),
         past: Vec::new(),
     };
-    let mut trial = Trial {
+    Trial {
         dice: Dice(seed * 2 + 1),
         store: with_past(Store::begin(Arc::new(disk.clone()), about).unwrap(), broken),
         disk,
@@ -739,7 +804,11 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<usize, String> {
         broken,
         turns: 0,
         moments: 0,
-    };
+    }
+}
+
+fn trial(seed: u64, cuts: usize, broken: Break) -> Result<usize, String> {
+    let mut trial = new_trial(seed, sim(broken), broken);
     for cut in 0..cuts {
         let left = trial.dice.below(1 << (4 + cut % 8));
         trial.disk.with(|inside| inside.left = left);
@@ -783,6 +852,84 @@ fn a_broken_rule_is_noticed() {
         let found = (0..20).find_map(|seed| trial(seed, 40, broken).err());
         println!("{broken:?}: {}", found.expect("nobody noticed"));
     }
+}
+
+/// Somebody else fills the disk that a machine and its past are on, until hardly more is left than a keeper needs to go on.
+/// `makes_way`: the past is told as a keeper tells it.
+fn fills_up(seed: u64, makes_way: bool) -> Result<(), String> {
+    let disk = sim(Break::Nothing);
+    let mut trial = new_trial(seed, disk.clone(), Break::Nothing);
+    let past = trial.past();
+    let files = || {
+        let names = disk.with(|inside| inside.names.keys().cloned().collect::<Vec<_>>());
+        let journals = |name: &&String| journal::number_of(name).is_some();
+        (
+            names.iter().filter(journals).count(),
+            names.iter().any(|name| name.starts_with("past/")),
+        )
+    };
+    let kept = |trial: &mut Trial| -> Result<(), String> {
+        for _ in 0..200 {
+            trial.run_for(20).map_err(|error| error.to_string())?;
+            if past.since().is_some() && files().0 > 5 {
+                return Ok(());
+            }
+        }
+        Err("no past is kept".into())
+    };
+    kept(&mut trial)?;
+    // A full copy finds no room there, and none is made.
+    let more = 8 * LEAST;
+    let taken = disk.with(|inside| inside.size - inside.room());
+    disk.with(|inside| inside.size = taken + more);
+    let (mut gone, mut most) = (false, files().0);
+    while disk.with(|inside| inside.others) < more + taken {
+        disk.with(|inside| inside.others += 4096);
+        let room = disk.with(|inside| inside.room());
+        if makes_way && room < super::past::least_room(LEAST) {
+            past.makes_way();
+            trial.keep().map_err(|error| error.to_string())?;
+            if !gone {
+                assert_eq!(
+                    files(),
+                    (3.min(files().0), false),
+                    "it left something behind"
+                );
+            }
+            gone = true;
+        }
+        if room < super::past::least_room(LEAST) && files().0 > 3 {
+            return Err(format!(
+                "{} files of the past stay with {room} bytes free",
+                files().0 - 3
+            ));
+        }
+        trial
+            .run_for(4)
+            .map_err(|error| format!("{error}, with {room} bytes free"))?;
+        if room < 4 * LEAST {
+            assert!(
+                files().0 <= most,
+                "it goes on growing with {room} bytes free"
+            );
+        }
+        most = files().0;
+        // From here on a keeper takes in no more.
+        if room < LEAST {
+            break;
+        }
+    }
+    // There is room again: another one is kept.
+    disk.with(|inside| inside.others = 0);
+    kept(&mut trial)
+}
+
+#[test]
+fn the_past_makes_way_before_the_machine_lacks_room() {
+    (0..20).for_each(|seed| fills_up(seed, true).unwrap());
+    let why = (0..20).find_map(|seed| fills_up(seed, false).err());
+    let why = why.expect("nobody noticed that the past stayed");
+    println!("where it does not make way: {why}");
 }
 
 /// Bytes that rot in the middle of the journal are said, and what is left is not used.

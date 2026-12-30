@@ -3746,7 +3746,7 @@ fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point
             Some(moment) => {
                 let asked = moment.asked.as_ref();
                 Kept::Moment(asked.map(|at| nanos_of(at.seconds, at.nanos)))
-            },
+            }
         },
         shape,
         boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),

@@ -110,7 +110,11 @@ async fn what_a_machine_wrote_is_frozen_before_its_disks_stand_still_and_never_a
     assert_ne!(now.live, before.live);
     let ends = three.m().protected.unwrap().volumes;
     assert_eq!(Some(&ends[0].1.layer), now.live.as_ref());
-    assert!(now.frozen.iter().all(|layer| state.layers[layer].is_whole()));
+    assert!(
+        now.frozen
+            .iter()
+            .all(|layer| state.layers[layer].is_whole())
+    );
     assert_eq!(three.sides[0].here.lock().unwrap().freezes, 1);
     three.end().await;
 }
@@ -119,7 +123,10 @@ async fn what_a_machine_wrote_is_frozen_before_its_disks_stand_still_and_never_a
 async fn a_point_of_the_past_is_made_while_the_machine_runs_on_and_leaves_nothing_behind() {
     let three = Three::protected().await;
     hand_out(&three);
-    let (volumes, vmm) = (three.local.state().volumes.clone(), three.sides[0].vmms("m"));
+    let (volumes, vmm) = (
+        three.local.state().volumes.clone(),
+        three.sides[0].vmms("m"),
+    );
     let orders = three.sides[0].disk_orders();
     let regions = three.sides[0].memory.0.lock().unwrap().regions.len();
     asks(&three, Some(5));
@@ -134,16 +141,28 @@ async fn a_point_of_the_past_is_made_while_the_machine_runs_on_and_leaves_nothin
     let [region] = &taken.memory[..] else {
         panic!("{:?}", taken.memory)
     };
-    assert_eq!((region.at, region.size, region.layers.len()), (0, 64 * MIB, 1));
+    assert_eq!(
+        (region.at, region.size, region.layers.len()),
+        (0, 64 * MIB, 1)
+    );
     let state = three.local.state();
     assert!(state.layers[&LayerName::from("p.written")].is_whole());
     let kept = three.sides[0].storage.kept.lock().unwrap().clone();
     let kept = virtax_vmm::saved::decode(&kept["p"]).unwrap();
     let queue = &kept.devices[0].transport.as_ref().unwrap().queues[0];
-    assert!(queue.under_way.is_empty(), "no other machine knows of those");
-    assert_eq!(queue.position.unwrap().next_avail, 65535, "two are to be taken again");
+    assert!(
+        queue.under_way.is_empty(),
+        "no other machine knows of those"
+    );
+    assert_eq!(
+        queue.position.unwrap().next_avail,
+        65535,
+        "two are to be taken again"
+    );
     let asked = three.keepers.has.lock().unwrap().asked.clone();
-    let moments = asked.iter().filter(|(_, ask)| matches!(ask, Ask::Moment { .. }));
+    let moments = asked
+        .iter()
+        .filter(|(_, ask)| matches!(ask, Ask::Moment { .. }));
     assert_eq!(moments.count(), 1);
 
     // The machine and its disk are as they were.
@@ -168,7 +187,10 @@ async fn a_moment_that_is_not_kept_fails_the_point_and_says_why() {
     three
         .until("the point failed", |three| p(three).failed)
         .await;
-    assert!(three.sides[0].vmms("m")[0].is_some(), "it runs on, protected");
+    assert!(
+        three.sides[0].vmms("m")[0].is_some(),
+        "it runs on, protected"
+    );
     three.end().await;
 }
 
@@ -177,7 +199,13 @@ async fn a_moment_that_is_not_kept_fails_the_point_and_says_why() {
 fn memory_is_laid_as_it_is() {
     let file = tempfile::tempfile().unwrap();
     let mut bytes = vec![0; 9 * MIB as usize + 4096];
-    for at in [0, 4096 * 3 + 5, 4 * MIB as usize - 1, 4 * MIB as usize, 9 * MIB as usize] {
+    for at in [
+        0,
+        4096 * 3 + 5,
+        4 * MIB as usize - 1,
+        4 * MIB as usize,
+        9 * MIB as usize,
+    ] {
         bytes[at] = 1 + (at % 200) as u8;
     }
     std::os::unix::fs::FileExt::write_all_at(&file, &bytes, 0).unwrap();

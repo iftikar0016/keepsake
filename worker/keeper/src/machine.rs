@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use crate::disk::{Blocks, Place};
+use crate::disk::{Blocks, Place, is_full};
 use crate::rules::{self, Opens};
 use crate::store::{
     Bygone, Files, Frame, Free, Journal, Known, Moment, Order, Settling, Shape, Shown, Store,
@@ -147,6 +147,8 @@ fn give_up(machine: &Weak<Machine>, free: &Free, error: &anyhow::Error) {
     // First of all nobody waits for these threads any more: who does may hold the machine.
     free.stop();
     if let Some(machine) = machine.upgrade() {
+        let mut causes = error.chain().filter_map(|cause| cause.downcast_ref());
+        machine.full.store(causes.any(is_full), Ordering::Release);
         machine.fail(&format!("its files cannot be written: {error:#}"));
     }
 }
@@ -276,6 +278,8 @@ pub struct Machine {
     why_not: Mutex<String>,
     /// When it was given up, or tried again last.
     failed: AtomicU64,
+    /// Only room was wanting.
+    full: AtomicBool,
     pace: Arc<Pace>,
     copies: AtomicU64,
     making: Mutex<()>,
@@ -289,6 +293,9 @@ pub struct Sizes {
     pub half: u64,
     /// The most of its saves that are kept once they are laid. 0: none.
     pub past: u64,
+    /// With less than this free on its disk a keeper takes in no more saves. What it has stays whole, and there is room left to
+    /// promise, to hand it out, and to lay what is in the journals. The past makes way long before: see `store/past.rs`.
+    pub room: u64,
 }
 
 /// What a keeper says with its promise.
@@ -326,10 +333,10 @@ impl Machine {
             name,
             &place,
             known.now().journal,
-            sizes.past,
+            (sizes.past, sizes.room),
             Box::new(move |done, all| gives_way.gives_way(done, all)),
         ));
-        back.past = Some(past.clone());
+        back.free.keeps_past(past.clone());
         let machine = Arc::new(Self {
             name: name.to_owned(),
             place,
@@ -362,6 +369,7 @@ impl Machine {
             not_before: AtomicU64::new(0),
             why_not: Mutex::default(),
             failed: AtomicU64::new(0),
+            full: AtomicBool::new(false),
             pace,
             copies: AtomicU64::new(0),
             making: Mutex::new(()),
@@ -436,7 +444,12 @@ impl Machine {
 
     fn change(&self, held: &mut Held, change: impl FnOnce(&mut crate::store::About)) -> Result<()> {
         self.known.change(change).map_err(|error| {
-            self.fail_held(held, &format!("a promise cannot be written: {error}"));
+            // On a full disk what was promised before still stands, and is there.
+            if is_full(&error) {
+                self.past.makes_way();
+            } else {
+                self.fail_held(held, &format!("a promise cannot be written: {error}"));
+            }
             anyhow!("the disk of this keeper failed: {error}")
         })
     }
@@ -660,10 +673,13 @@ impl Machine {
             let written = match written {
                 Ok(written) => written,
                 Err(error) => {
-                    self.fail_held(
-                        &mut held,
-                        &format!("its journal cannot be written: {error}"),
-                    );
+                    // A large save has a file of its own, which may find no room. All before it is there.
+                    if !is_full(&error) {
+                        self.fail_held(
+                            &mut held,
+                            &format!("its journal cannot be written: {error}"),
+                        );
+                    }
                     bail!("the disk of this keeper failed: {error}");
                 }
             };
@@ -785,6 +801,11 @@ impl Machine {
     /// The machine as of the newest save that two keepers have, and that was taken at `until` or before.
     pub fn moment(&self, until: Option<u64>) -> Result<Moment> {
         self.past.moment(until)
+    }
+
+    /// The disk has little room left: what is kept of its past goes.
+    pub fn makes_way(&self) {
+        self.past.makes_way();
     }
 
     /// Its monitor says that two keepers have this save.
@@ -955,6 +976,12 @@ impl Machine {
         true
     }
 
+    /// Whether it was given up for want of room alone: then nothing of what it had is lost.
+    #[must_use]
+    pub fn was_full(&self) -> bool {
+        self.full.load(Ordering::Acquire)
+    }
+
     #[must_use]
     pub fn is_given_up(&self) -> bool {
         lock(&self.held).broken.is_some()
@@ -1084,6 +1111,7 @@ impl Machine {
             still_p99_us: still(99),
             past_since: past.map(|(since, _)| since),
             past_bytes: past.map_or(0, |(_, bytes)| bytes),
+            full: false,
         }
     }
 }
@@ -1146,6 +1174,20 @@ impl<'a> Intake<'a> {
     /// Takes one frame. What is to be answered, if anything: `Have` with the number of the save up to which all is on the disk
     /// now, or `End` as it came.
     pub fn take(&mut self, head: &Head, blocks: Blocks) -> Result<Option<Kind>> {
+        let taken = self.take_in(head, blocks);
+        if let Err(error) = &taken
+            && error
+                .chain()
+                .filter_map(|cause| cause.downcast_ref())
+                .any(is_full)
+        {
+            // A full copy found no room, say. It is sent again.
+            self.machine.makes_way();
+        }
+        taken
+    }
+
+    fn take_in(&mut self, head: &Head, blocks: Blocks) -> Result<Option<Kind>> {
         let have = match head.kind {
             Kind::Save => {
                 let frame = Frame::new(blocks)?;
@@ -1212,7 +1254,7 @@ impl<'a> Intake<'a> {
         Ok(have)
     }
 
-    fn speaks(&self) {
+    pub fn speaks(&self) {
         if let From::Monitor(number) = self.from {
             self.machine.spoke(number);
         }
