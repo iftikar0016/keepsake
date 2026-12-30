@@ -52,6 +52,7 @@ held.execute("create temporary table mine as select 42 as answer")
 held.execute("insert into held values ('written before')")
 patience = int(os.environ.get("PATIENCE", 180))
 threads = [threading.Thread(target=client, args=(number,), daemon=True) for number in range(clients)]
+last = time.monotonic()  # Making the tables is no silence.
 [thread.start() for thread in threads]
 while any(thread.is_alive() for thread in threads):
     before = sum(committed)
