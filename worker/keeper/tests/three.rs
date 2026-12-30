@@ -134,6 +134,10 @@ struct Monitor {
     confirmed: AtomicU64,
     /// It gets the last server's keeper in the place of this one's.
     leaving: Mutex<Option<String>>,
+    /// The change goes no further than that both threes count.
+    stays: AtomicBool,
+    /// What one server's keeper is told of where another one is, which is wrong: it cannot reach it.
+    misled: Mutex<Option<(usize, Keeper)>>,
 }
 
 /// How far a change of the keepers is.
@@ -215,6 +219,8 @@ impl Monitor {
             // What it goes on from counts as confirmed by keepers that change once enough of them have it.
             confirmed: AtomicU64::new(claimed.at.save),
             leaving: Mutex::default(),
+            stays: AtomicBool::new(false),
+            misled: Mutex::default(),
         });
         for place in 0..4 {
             let (monitor, world, claimed, name) = (
@@ -317,7 +323,8 @@ impl Monitor {
             let wrote =
                 |name: &str| self.wrote[place(name)].load(Ordering::Acquire) > keepers.number;
             let next = if !keepers.next.is_empty() {
-                let alone = rules::may_count_alone(&keepers, wrote, have, self.confirmed());
+                let alone = !self.stays.load(Ordering::Acquire)
+                    && rules::may_count_alone(&keepers, wrote, have, self.confirmed());
                 alone.then(|| keepers.changed())
             } else {
                 let leaving = self.leaving.lock().unwrap().clone();
@@ -426,6 +433,14 @@ impl Monitor {
             let keepers = self.keepers.lock().unwrap().clone();
             if keepers.number > told {
                 told = keepers.number;
+                let mut keepers = keepers;
+                if let Some((_, wrong)) =
+                    (self.misled.lock().unwrap().as_ref()).filter(|(whom, _)| *whom == place)
+                {
+                    let all = keepers.keepers.iter_mut().chain(&mut keepers.next);
+                    all.filter(|it| it.name == wrong.name)
+                        .for_each(|it| it.clone_from(wrong));
+                }
                 send(&mut stream, &says(Kind::Set, told, &keepers))?;
             }
             let mut now = self.now.lock().unwrap();
@@ -508,6 +523,27 @@ impl Cluster {
                 }
             });
         }
+    }
+
+    /// All four servers start, each with such a worker, until nobody is listening any more.
+    fn all_work(self: &Arc<Self>) -> Arc<AtomicBool> {
+        let listening = Arc::new(AtomicBool::new(true));
+        for server in 0..4 {
+            self.start(server);
+            let (of, listening) = (self.clone(), listening.clone());
+            spawn(move || {
+                while listening.load(Ordering::Acquire) {
+                    let client = of.client(server);
+                    if let Ok(mut watch) = client.watch() {
+                        while let Ok(_gone) = watch.hear() {
+                            of.run(server);
+                        }
+                    }
+                    sleep(ms(20));
+                }
+            });
+        }
+        listening
     }
 
     /// The machine begins to be kept, and runs on the first server.
@@ -1735,22 +1771,7 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
         ["--started-ms", "1000"],
     ];
     let cluster = Cluster::new(root.path(), &options.concat());
-    let listening = Arc::new(AtomicBool::new(true));
-    for server in 0..4 {
-        cluster.start(server);
-        let (of, listening) = (cluster.clone(), listening.clone());
-        spawn(move || {
-            while listening.load(Ordering::Acquire) {
-                let client = of.client(server);
-                if let Ok(mut watch) = client.watch() {
-                    while let Ok(_gone) = watch.hear() {
-                        of.run(server);
-                    }
-                }
-                sleep(ms(20));
-            }
-        });
-    }
+    let listening = cluster.all_work();
     cluster.begin("one");
     cluster.goes_on("the start");
     let stop = |server: usize| {
@@ -1876,6 +1897,74 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
         sleep(ms(5));
     }
     listening.store(false, Ordering::Release);
+}
+
+/// A server goes down while the keepers change, and the machine is claimed with the promises of two others. What each of them
+/// promised before, for a try that failed, keeps it waiting neither where the same one asks again, nor where it never gets the
+/// other promise and somebody else would.
+#[test]
+fn what_a_failed_claim_was_promised_keeps_nobody_from_a_machine_whose_keepers_change() {
+    for out_of_reach in [false, true] {
+        let root = tempfile::tempdir_in("/dev/shm").unwrap();
+        // It would be this long, and in the second case for ever.
+        let taken = if out_of_reach { "1500" } else { "30000" };
+        let options = [
+            ["--half-mb", "2"],
+            ["--closed-ms", "300"],
+            ["--line-ms", "400"],
+            ["--taken-ms", taken],
+        ];
+        let cluster = Cluster::new(root.path(), &options.concat());
+        let listening = cluster.all_work();
+        let monitor = cluster.begin("one");
+        cluster.goes_on("the start");
+        monitor.stays.store(true, Ordering::Release);
+        if out_of_reach {
+            let nowhere = Keeper {
+                name: "c".into(),
+                at: format!("127.0.0.1:{}", free_port()),
+            };
+            *monitor.misled.lock().unwrap() = Some((1, nowhere));
+        }
+        *monitor.leaving.lock().unwrap() = Some("c".into());
+        let start = Instant::now();
+        let all_know = || {
+            monitor
+                .wrote
+                .iter()
+                .all(|it| it.load(Ordering::Acquire) > 1)
+        };
+        while !(monitor.step() == Step::Both && all_know()) {
+            assert!(start.elapsed() < ms(15_000), "the keepers never change");
+            sleep(ms(1));
+        }
+        // b is the first to claim it, and needs c and d.
+        cluster.up[0].store(false, Ordering::Release);
+        cluster.servers[0].lock().unwrap().kill();
+        cluster.kill_monitors(0);
+        let promise = Ask::Promise {
+            machine: "m".into(),
+            token: "one".into(),
+            term: 2,
+            to: "b".into(),
+            begin: false,
+            silent: true,
+            knows: (1, 1),
+        };
+        // c promises, and d is not asked. Unless b was faster.
+        while !out_of_reach {
+            let (kind, body) = ask(&cluster.at(2), &promise);
+            let waits = kind == Kind::Answer && matches!(said(&body).unwrap(), Answer::No { .. });
+            if !waits {
+                break;
+            }
+            sleep(ms(1));
+        }
+        let took = cluster.goes_on("the server was lost as the keepers changed");
+        println!("c out of b's reach: {out_of_reach}: it goes on after {took:?}");
+        assert_eq!(cluster.running(), Some(if out_of_reach { 3 } else { 1 }));
+        listening.store(false, Ordering::Release);
+    }
 }
 
 #[test]

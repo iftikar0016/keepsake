@@ -1042,9 +1042,10 @@ impl Keeper {
     }
 
     fn take_over(&self, machine: &Arc<Machine>, was: &str) {
-        let start = Instant::now();
+        let (me, times, start) = (&self.options.name, &self.options.times, Instant::now());
         let mut pause = Duration::from_millis(100);
-        // From the first promise of its own on, nobody else sees to the machine: it goes on trying until somebody does.
+        // Since when others promise it something, and too few of them do.
+        let mut in_vain: Option<Instant> = None;
         loop {
             let got = self.claim(machine, false, Some(was));
             match got.and_then(|got| match got {
@@ -1070,20 +1071,36 @@ impl Keeper {
                     if machine.is_news(&why) {
                         crate::say!("{}: {was} is silent, not claimed: {why}", machine.name);
                     }
+                    if error
+                        .downcast_ref()
+                        .is_some_and(|TooFew { some, .. }| *some)
+                    {
+                        in_vain.get_or_insert_with(Instant::now);
+                    }
                 }
             }
             if machine.is_given_up() {
                 return;
             }
             let wait = pause + some(pause);
-            pause = (pause * 2).min(Duration::from_secs(2));
-            if machine.known.now().to != self.options.name {
-                machine
-                    .not_before
-                    .store(now() + wait.as_millis() as u64, Ordering::Release);
+            if machine.known.now().to == *me {
+                // From the first promise of its own on, nobody else sees to the machine: it goes on trying until somebody does.
+                pause = (pause * 2).min(Duration::from_secs(2));
+                std::thread::sleep(wait);
+                continue;
+            }
+            if in_vain.is_some_and(|since| since.elapsed() > times.taken) {
+                // Whoever promises it something keeps the others from the machine, and one of those may reach more keepers than
+                // this one does. It is their turn.
+                let turn = times.taken + times.line * 4;
+                let until = now() + turn.as_millis() as u64;
+                machine.not_before.store(until, Ordering::Release);
                 return;
             }
             std::thread::sleep(wait);
+            if machine.silent(me, times).as_deref() != Some(was) {
+                return;
+            }
         }
     }
 
@@ -1271,7 +1288,10 @@ impl Keeper {
         }
         if !two(&keepers, &others, &promised) {
             whys.sort_unstable();
-            let error = anyhow!("too few keepers promised term {term}: {}", whys.join("; "));
+            let error = anyhow!(TooFew {
+                some: !promised.is_empty(),
+                why: format!("too few keepers promised term {term}: {}", whys.join("; ")),
+            });
             return Err(if above > 0 {
                 NotClaimed::Higher(above, error)
             } else {
@@ -1483,6 +1503,21 @@ impl Keeper {
         }
     }
 }
+
+/// Too few keepers promised a term, and whether any did.
+#[derive(Debug)]
+struct TooFew {
+    some: bool,
+    why: String,
+}
+
+impl std::fmt::Display for TooFew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for TooFew {}
 
 /// How a claim ended.
 enum Got {

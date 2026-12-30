@@ -667,7 +667,10 @@ impl Machine {
             {
                 return no("its monitor is heard here".into());
             }
+            // One that asks again got nowhere with what it was promised. While the keepers change it takes the promises of two
+            // others, and each of them would keep it waiting for having promised before the other did.
             if let Since::Promised(at) = held.since
+                && about.to != to
                 && since(at) < times.taken
                 && held.gone().is_none_or(|at| since(at) < times.silence)
             {
