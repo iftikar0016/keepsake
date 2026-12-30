@@ -96,7 +96,7 @@ Every answer waits until two servers have it. On these servers that is 1.2 ms mo
 
 While Postgres vacuums its tables under that load, the longest anybody waited was 0.4 s, or 0.8 s with `vacuum full`. Without protection it is less than 0.1 s.
 
-A protected machine also needs its memory a second time on each of the other two servers, where a copy stands by, and on each keeper's disk its memory, what it wrote, and a journal of 256 MB. So protect what has to survive, not everything.
+A machine that is as busy as these takes 0.7 to 1 more processor of its server for finding what changed, and a fifth of one on each server for its keeper and its copy. It needs its memory a second time on each of the other two servers, where the copy stands by, and on each keeper's disk its memory, what it wrote, and a journal of 256 MB. So protect what has to survive, not everything.
 
 Our servers are virtual machines themselves (4 processors each, a network disk), where every fault and every exit of a guest costs several times what it does on a real computer. There it should cost less. We had none to measure it on.
 
