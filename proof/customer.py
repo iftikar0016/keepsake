@@ -4,7 +4,7 @@
     customer.py HOST PORT [SECONDS] [CONNECTIONS] [BYTES] [LISTENERS]
 
 Each connection is opened once and never again. It sends a step, waits for the answer, checks it against what it worked out
-itself, and sends the next. Of the listeners, two unless said otherwise, each says one word at the start and then only
+itself, and sends the next, PAUSE seconds later if that variable of the environment says so. Of the listeners, two unless said otherwise, each says one word at the start and then only
 listens: it is told something every 50 ms, and nothing it does itself ever wakes its connection. Whatever goes wrong is said at once and counted:
     broken      a connection was closed or reset, or nothing came for PATIENCE seconds (180, a variable of the environment)
     forgotten   the machine stands before a step it had answered
@@ -16,7 +16,7 @@ import asyncio, hashlib, json, os, sys, time
 
 host, port = sys.argv[1], int(sys.argv[2])
 seconds, connections, size, listeners = (int(sys.argv[i]) if len(sys.argv) > i else d for i, d in ((3, 60), (4, 20), (5, 100), (6, 2)))
-patience = int(os.environ.get("PATIENCE", 180))
+patience, pause = int(os.environ.get("PATIENCE", 180)), float(os.environ.get("PAUSE", 0))
 wrongs = {"broken": 0, "forgotten": 0, "wrong": 0, "reborn": 0}
 waits, answers, last, longest, born, marks = [], 0, time.monotonic(), (0.0, 0.0), None, []
 heard, deaf = 0, 0.0
@@ -64,6 +64,8 @@ async def customer(number):
         if now - last > longest[0]:
             longest = (now - last, last - begun)
         last = now
+        if pause:
+            await asyncio.sleep(pause)
     writer.close()
 
 
