@@ -1,6 +1,7 @@
 //! How long a save takes from its last byte to its `Have`, on a real disk: `cargo test --test speed -- --ignored --nocapture`
 //! VIRTAX_TRY_PAST_MB: with so much of a past, 1024 unless said otherwise. VIRTAX_TRY_ONLY: only what has this in its name.
 //! VIRTAX_TRY_DISK: a directory on another disk. VIRTAX_TRY_SECONDS: how long each lasts, 15 unless said otherwise.
+//! VIRTAX_TRY_MACHINE_MB: how much memory the machine has, 1024 unless said otherwise.
 
 #![allow(clippy::unwrap_used)]
 
@@ -46,7 +47,9 @@ fn a_save_of_300_kb() {
     );
     server.start();
     server.wait();
-    let pages = (1 << 30) / PAGE;
+    let memory: usize =
+        std::env::var("VIRTAX_TRY_MACHINE_MB").map_or(1024, |of| of.parse().unwrap());
+    let pages = (memory << 20) / PAGE;
     let mut image = Image::new(pages, 1 << 16);
     let mut dice = Dice(7);
     let keepers = vec![Keeper {
@@ -78,7 +81,7 @@ fn a_save_of_300_kb() {
     send(&mut stream, &frame(Kind::Whole, 1, &[])).unwrap();
     assert_eq!(receive(&mut stream).unwrap().0.number, 1);
     println!(
-        "a full copy of 1 GiB: {:.1} s",
+        "a full copy of {memory} MiB: {:.1} s",
         start.elapsed().as_secs_f64()
     );
 
@@ -134,7 +137,7 @@ fn a_save_of_300_kb() {
     let start = Instant::now();
     if let Ok((at, ..)) = server.client().moment("m", None, Duration::from_secs(60)) {
         println!(
-            "the machine of 1 GiB as of save {at:?}, from {kept} MB of past: {} ms",
+            "the machine of {memory} MiB as of save {at:?}, from {kept} MB of past: {} ms",
             start.elapsed().as_millis()
         );
     }

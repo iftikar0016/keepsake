@@ -43,8 +43,8 @@ const HALF_TAKES: [Duration; 2] = match cfg!(test) {
 };
 /// So many bytes a second a machine is supposed to be saved with, until it is known.
 const SUPPOSED: f64 = (64 << 20) as f64;
-/// The first copy of the machine takes no more of the disk than this, in bytes a second: the disk is the machine's first of all.
-/// Unless so much is saved meanwhile that it would never be through.
+/// The first copy of the machine takes no more of the disk than this, in bytes a second, or than half of what the machine is
+/// saved with: the disk is the machine's first of all. Unless so much is saved meanwhile that it would never be through.
 const COPYING: u64 = 24 << 20;
 /// So many files wait to take the place of a part that is kept. One more than is needed: while it takes its time to make the
 /// next, the journal goes on.
@@ -480,10 +480,13 @@ impl Past {
     }
 
     /// Returns when `done` of `all` is what is to be done by now of work that began then and may take so long. At once if
-    /// somebody waits for a moment of the past.
+    /// somebody waits for a moment of the past, or the journal has nothing left to go on with once its next part is full.
     fn paces(&self, (began, within): (Instant, Duration), done: u64, all: u64) {
         if self.asked.load(Ordering::Acquire) == 0 {
             (self.gives_way)();
+            if lock(&self.noted).spares.is_empty() {
+                return;
+            }
             let due = within.mul_f64(done as f64 / all.max(1) as f64);
             std::thread::sleep(due.saturating_sub(began.elapsed()));
         }
@@ -569,15 +572,24 @@ impl Past {
             file.ahead(at, length)?;
             let mut copied = lock(&copied);
             copied.1 += length;
-            let due = Duration::from_secs_f64(copied.1 as f64 / COPYING as f64);
-            // As much of it is to be there as there is of what may be kept meanwhile.
-            let kept = lock(&self.noted).kept() as f64 / self.most as f64;
-            if copied.1 as f64 / size as f64 > kept {
-                std::thread::sleep(due.saturating_sub(copied.0.elapsed()));
-            }
-            // The journal goes on meanwhile.
+            // The journal goes on meanwhile, and needs its next files more than this needs to be through.
             self.grows(turn, 2 * self.most, &first.shape, self.within() / 2)
                 .map_err(io::Error::other)?;
+            let (kept, rests, saved) = {
+                let noted = lock(&self.noted);
+                let takes = noted.takes.max(HALF_TAKES[0]).as_secs_f64();
+                let saved = match noted.takes {
+                    Duration::ZERO => 0.0,
+                    _ => noted.half as f64 / takes,
+                };
+                (noted.kept(), noted.spares.len() >= SPARES, saved)
+            };
+            // As much of it is to be there as there is of what may be kept meanwhile.
+            if rests && copied.1 as f64 / size as f64 > kept as f64 / self.most as f64 {
+                let due = copied.1 as f64 / (saved / 2.0).max(COPYING as f64);
+                let due = Duration::from_secs_f64(due);
+                std::thread::sleep(due.saturating_sub(copied.0.elapsed()));
+            }
             if self.is_over(turn) {
                 return Err(io::Error::other("it was dropped"));
             }
@@ -599,7 +611,19 @@ impl Past {
                 && saves.last().map_or(first.at, |save| save.at) == last.at,
             "a save was missed as it began"
         );
-        self.lay(turn, &mut files, &saves, last.at, false)?;
+        // The journal goes on meanwhile here too.
+        let mut rest = &saves[..];
+        while !rest.is_empty() {
+            let mut size = 0;
+            let some = rest.iter().take_while(|save| {
+                size += save.length;
+                size <= half / 4
+            });
+            let (some, later) = rest.split_at(some.count().max(1));
+            self.lay(turn, &mut files, some, last.at, false)?;
+            self.grows(turn, 2 * self.most, &first.shape, self.within() / 2)?;
+            rest = later;
+        }
         let base = (files.at, files.taken);
         lock(&self.shape).clone_from(&files.shape);
         *lock(&self.base) = Some(files);
@@ -642,7 +666,14 @@ impl Past {
     fn makes_room(&self, turn: u64) -> Result<()> {
         let shape = self.shape.lock().map(|shape| shape.clone());
         let shape = shape.unwrap_or_else(|held| held.into_inner().clone());
-        self.grows(turn, self.most, &shape, self.within())?;
+        // With nothing left for the journal to go on with, the oldest saves could not be laid in time. Until they are, the past
+        // may take more than it should: rather that than all of it dropped because the disk was slow for a moment.
+        let has_none = lock(&self.noted).spares.is_empty();
+        let most = match has_none {
+            true => 2 * self.most,
+            false => self.most,
+        };
+        self.grows(turn, most, &shape, self.within())?;
         // While somebody makes a moment of it the past stays as it is. It may take more room then than it should for long.
         let mut base = match self.base.try_lock() {
             _ if !lock(&self.noted).has_work(self.most) => return Ok(()),

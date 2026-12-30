@@ -238,6 +238,8 @@ struct Try {
     fill: u64,
     /// The keepers claim the machine by themselves, too.
     watched: bool,
+    /// Only the first keeper keeps a past.
+    one_past: bool,
 }
 
 impl Try {
@@ -264,6 +266,7 @@ impl Try {
             memory,
             fill: 0,
             watched: false,
+            one_past: false,
             dir,
             net: Net::new(),
         };
@@ -308,7 +311,11 @@ impl Try {
         } else {
             arguments.len()
         };
-        Program(start(&keeper, &arguments[..given], &home.join("log")))
+        let mut arguments = arguments[..given].to_vec();
+        if self.one_past && number > 0 {
+            arguments.extend(["--past-mb", "0"].map(str::to_owned));
+        }
+        Program(start(&keeper, &arguments, &home.join("log")))
     }
 
     /// Has the keepers claim the machine as on servers, as soon as they do not hear from it: a worker listens on each. As long
@@ -1471,14 +1478,32 @@ async fn machines_start_from_moments_of_its_past_and_say_what_it_said_then() {
     const MOMENTS: u64 = 12;
     let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64;
     let mut trial = Try::new(128 << 20);
+    // On servers each has a disk and processors of its own for it. Here three would be in each other's way.
+    trial.one_past = true;
+    trial.keepers.clear();
+    trial.keepers = (0..3).map(|number| trial.start_keeper(number)).collect();
+    (0..3).for_each(|number| trial.keeper_is_up(number));
     let mut monitor = trial.up(None).await;
     trial.goes_on("its boot").await;
-    trial.protect(&mut monitor, 0).await;
+    // As fast as it goes this guest is saved with half a gigabyte a second, which no copy that lags behind keeps up with while
+    // one moment after the other is made of it.
+    let pace = Pace {
+        least_us: 20_000,
+        most_us: 20_000,
+        still: 1000,
+    };
+    trial.protect_at(&mut monitor, 0, Some(pace)).await;
     let connection = Connection::open();
     let began = Instant::now();
     let past_since = |trial: &Try| trial.keeper(0).state().unwrap()[0].past_since;
+    let said =
+        |trial: &Try| std::fs::read_to_string(trial.dir.path().join("server-0/log")).unwrap();
     while past_since(&trial).is_none() {
-        assert!(began.elapsed() < WITHIN, "no past is kept");
+        assert!(
+            began.elapsed() < WITHIN,
+            "no past is kept: {}",
+            said(&trial)
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     // Which number was heard last at each moment.
@@ -1497,7 +1522,8 @@ async fn machines_start_from_moments_of_its_past_and_say_what_it_said_then() {
         }
         chance = chance.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
         // Not the oldest of it, which goes as others come.
-        let from = past_since(&trial).unwrap();
+        let from = past_since(&trial);
+        let from = from.unwrap_or_else(|| panic!("there is none any more: {}", said(&trial)));
         let half = (now() - from) / 2;
         let asked = from + half + (chance >> 16) % half;
         let (keeper, log) = (trial.keeper(0), trial.dir.path().join("server-0/log"));

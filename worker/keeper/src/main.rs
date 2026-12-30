@@ -17,8 +17,9 @@ virtax-keeper serve [OPTIONS]        keeps the saves of protected machines
   --node-key-in FILE   the node's configuration with the cluster's node key (node_key in [common]): whoever connects has to
                        prove that it has the same one. Without this, whoever reaches ADDRESS is believed
   --half-mb N          size of each half of a machine's journal (128)
-  --past-mb N          so much of a machine's saves is kept, for points of moments that are past (1024). It takes the size of
-                       the machine's memory besides. 0 keeps none
+  --past-mb N          so much of a machine's saves is kept, for points of moments that are past (1024), and up to twice as
+                       much while its disk is busy or a point is made. It takes the size of the machine's memory besides. 0
+                       keeps none
   --room-mb N          with less than this free on its disk it takes in no more (1024)
   --silence-ms N       a server is taken for dead after hearing nothing for so long (250)
   --line-ms N          and so much later by the second keeper in line (150)
