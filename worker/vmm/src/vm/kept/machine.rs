@@ -230,6 +230,15 @@ impl Built {
     }
 }
 
+/// See `Vm::is_silent`.
+pub struct Silent(tokio::sync::watch::Sender<bool>);
+
+impl Drop for Silent {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
+
 impl Vm {
     /// Builds the machine as the claim has it. It is held: what it does next is to be saved (`Vm::keep`), and so nothing runs
     /// before its saver does.
@@ -375,9 +384,10 @@ impl Vm {
             .map_or(Ok(()), Saver::undisturbed)
     }
 
-    /// Says whether what the machine says is held back for long: whoever waits for init to answer is to go on waiting.
-    pub fn is_silent(&self, silent: bool) {
-        self.paused.send_replace(silent);
+    /// What the machine says is held back for long: whoever waits for init to answer goes on waiting until this is dropped.
+    pub fn is_silent(&self) -> Silent {
+        self.paused.send_replace(true);
+        Silent(self.paused.clone())
     }
 
     /// The machine's devices as its saver sees them, for what is done with them while the machine goes on.

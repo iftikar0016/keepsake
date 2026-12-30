@@ -2359,7 +2359,11 @@ async fn nobody_gets_a_save_while_an_attempt_is_under_way() {
         trial.keeper_is_up(2);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let now = trial.kept_by(&mut client).await;
-        assert_eq!(now.copying, [trial.named[2].name.clone()], "it waits for one");
+        assert_eq!(
+            now.copying,
+            [trial.named[2].name.clone()],
+            "it waits for one"
+        );
         // A copy that has only begun is in its files already.
         let took = Command::new("du").arg("-sk").arg(&home).output().unwrap();
         let took = String::from_utf8(took.stdout).unwrap();

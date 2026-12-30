@@ -246,7 +246,9 @@ impl Reach for Fake {
             let asked = init::JoinRequest::decode(first.bytes.as_slice())
                 .expect("the control node sends a join request");
             let attempted = asked.exec.starts_with("attempt-");
-            if asked.exec == "gone" || attempted && *KEPT.lock().expect("nobody panics with it") != asked.exec {
+            if asked.exec == "gone"
+                || attempted && *KEPT.lock().expect("nobody panics with it") != asked.exec
+            {
                 return Err(detailed(
                     Code::NotFound,
                     "no command of that name is kept in the machine",

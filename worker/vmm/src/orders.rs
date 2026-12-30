@@ -788,7 +788,7 @@ impl Orders {
         let said = first.said.unwrap_or_default().bytes;
         let asked = <virtax_machine::proto::Attempt as prost::Message>::decode(said.as_slice())
             .map_err(|error| Status::invalid_argument(format!("no attempt: {error}")))?;
-        let (run, attempt, connector) = self
+        let (silent, attempt, connector) = self
             .blocking(|shared| {
                 let holding = lock(&shared.holding);
                 let Holding::Busy(held) = &*holding else {
@@ -804,28 +804,15 @@ impl Orders {
                     .attempts()
                     .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
                 // Init's other connections hear nothing meanwhile, and are no worse for it.
-                vm.is_silent(true);
-                Ok((held.run, attempt, vm.connector()))
+                Ok((vm.is_silent(), attempt, vm.connector()))
             })
             .await?;
         let ran = crate::attempt::run(attempt, &connector, asked).await;
-        if !matches!(ran, Ok((_, Some(_)))) {
-            self.blocking(move |shared| {
-                if let Holding::Busy(held) = &*lock(&shared.holding)
-                    && held.run == run
-                    && let Some(vm) = &held.vm
-                {
-                    vm.is_silent(false);
-                }
-                Ok(())
-            })
-            .await?;
-        }
         let (said, failed) = ran?;
         let bytes = prost::Message::encode_to_vec(&said);
         let answer = tokio_stream::once(Ok(proto::Characters { bytes })).map(move |said| {
-            // The machine goes back once this is said and dropped.
-            let _until = &failed;
+            // The machine goes back once this is said and dropped, and until then nobody hears of it.
+            let _until = (&failed, &silent);
             said
         });
         Ok(Response::new(Box::pin(answer)))
