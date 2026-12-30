@@ -238,11 +238,7 @@ impl Monitor {
         let wrote = |name: &str| word(place(name)) > keepers.number;
         let new = keepers.keepers.iter().any(|keeper| keeper.name == "d");
         let comes = self.leaving.lock().unwrap().is_some();
-        match (
-            new,
-            keepers.next.is_empty(),
-            comes,
-        ) {
+        match (new, keepers.next.is_empty(), comes) {
             (true, ..) if rules::enough(&keepers, wrote) => Step::Through,
             (true, ..) => Step::Alone,
             (_, false, _) => Step::Both,

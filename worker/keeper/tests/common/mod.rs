@@ -26,10 +26,17 @@ impl Dice {
     }
 }
 
-/// A port that nobody listens on: others test on the same computer.
+/// A port that nobody listens on: others test on the same computer. Not one that a connection may get as its own: whoever tries
+/// to reach a keeper that is down would take its port from it.
 pub fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 12_000 + ((std::process::id() * 61 + next) % 20_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// The cluster's node key, as the keepers find it in their servers' configuration.
