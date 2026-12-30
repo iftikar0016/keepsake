@@ -1218,6 +1218,25 @@ mod tests {
         );
     }
 
+    /// No fewer heads get there: each says less than 2^41 bytes.
+    #[test]
+    fn writes_that_add_up_past_the_end_of_all_numbers_are_none() {
+        let sectors = |all: u64| {
+            let heads = all.div_ceil(u64::from(u32::MAX)) as usize;
+            let mut body = vec![0; SAVE_HEAD + heads * 16];
+            body[52..56].copy_from_slice(&(heads as u32).to_le_bytes());
+            let mut left = all;
+            for head in body[SAVE_HEAD..].as_chunks_mut::<16>().0 {
+                let some = left.min(u64::from(u32::MAX)) as u32;
+                head[8..12].copy_from_slice(&some.to_le_bytes());
+                left -= u64::from(some);
+            }
+            Save::read(&body).is_ok()
+        };
+        assert!(sectors(0), "a save without any");
+        assert!(!sectors(1 << (64 - SECTOR.ilog2())), "2^64 bytes are none");
+    }
+
     #[test]
     fn a_run_of_a_full_copy_is_read_back() {
         let data = vec![7u8; 2 * PAGE];
