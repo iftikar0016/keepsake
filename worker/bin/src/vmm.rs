@@ -220,6 +220,12 @@ pub trait Processes: Send + Sync + 'static {
         let _ = (machine, count);
     }
 
+    /// What a stand-in's network would know of the machines' connections.
+    #[cfg(test)]
+    fn connections(&self) -> Option<crate::proto::Connections> {
+        None
+    }
+
     fn make_tap(&self, tap: &str) -> anyhow::Result<()>;
 
     fn remove_tap(&self, tap: &str);

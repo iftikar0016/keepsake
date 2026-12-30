@@ -465,6 +465,11 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    /// The ingress node with the address `at`.
+    fn ingress(&self, _at: std::net::Ipv4Addr) -> Option<crate::peers::Ingress> {
+        None
+    }
+
     /// Whether `worker` runs `machine`, as it answers (Reach.Runs): none
     /// when it cannot tell or does not answer.
     fn runs_there(
@@ -955,6 +960,17 @@ impl Cluster for Local {
     #[cfg(test)]
     fn worker_at(&self, _: &NodeName) -> Option<std::net::Ipv4Addr> {
         Some(std::net::Ipv4Addr::LOCALHOST)
+    }
+
+    /// A stand-in listens at a socket beside the record, or nobody does.
+    #[cfg(test)]
+    fn ingress(&self, at: std::net::Ipv4Addr) -> Option<crate::peers::Ingress> {
+        Some(
+            crate::proto::entrances_client::EntrancesClient::with_interceptor(
+                virtax_program::unix_channel(self.path.with_file_name(at.to_string())),
+                virtax_cluster::proof::NodeProof::default().carry(),
+            ),
+        )
     }
 
     #[cfg(test)]

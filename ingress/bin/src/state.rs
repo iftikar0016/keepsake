@@ -240,6 +240,9 @@ pub struct Machine {
     /// them, why a wake failed and is tried again.
     #[serde(default)]
     pub waiting: Option<String>,
+    /// It goes on from its newest save wherever its server fails.
+    #[serde(default)]
+    pub protected: bool,
     #[serde(default)]
     pub nets: Vec<Net>,
 }

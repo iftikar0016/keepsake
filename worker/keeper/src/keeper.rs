@@ -23,7 +23,7 @@ use crate::proof::{Key, Unproven};
 use crate::rules;
 use crate::store::{About, Shape, Store, word};
 use crate::wire::{
-    Answer, Ask, At, HEAD, Head, Keeper as Name, Kind, MOST, Open, Opened, Refused, said, says,
+    Answer, Ask, At, HEAD, Head, Keeper as Name, Kept, Kind, MOST, Open, Opened, Refused, said, says,
 };
 
 /// The most that is read from somebody who has not shown a machine's token.
@@ -51,6 +51,9 @@ pub struct Options {
     pub times: Times,
     /// The size of each half of a machine's journal.
     pub half: u64,
+    /// With less than this free on its disk a keeper takes in no more saves. What it has stays whole, and there is room left to
+    /// promise, to hand it out, and to lay what is in the journals.
+    pub room: u64,
     /// The cluster's node key, which whoever connects has to have.
     pub key: Key,
 }
@@ -418,7 +421,7 @@ impl Keeper {
             memory: open.memory.clone(),
             disks: open.disks.clone(),
         };
-        let result = Self::take_in(&machine, &mut stream, number, open.term, shape, &opened);
+        let result = self.take_in(&machine, &mut stream, number, open.term, shape, &opened);
         machine.closed(number);
         if let Err(error) = &result {
             crate::say!(
@@ -431,7 +434,7 @@ impl Keeper {
     }
 
     /// The machine, or if it was given up since its files failed, what can be read back of it: its promise. It says that the
-    /// rest is lost until its monitor sent a full copy, into new files.
+    /// rest is lost until its monitor sent a full copy, into new files. Unless only room was wanting: then it is all there.
     fn again(&self, machine: Arc<Machine>) -> Result<Arc<Machine>> {
         if !machine.is_given_up() {
             return Ok(machine);
@@ -443,7 +446,11 @@ impl Keeper {
             return Ok(there);
         }
         let place = Arc::new(Dir::new(self.dir(name)?)?);
-        let store = match Store::read_lost(place.clone()) {
+        let read = match machine.was_full() {
+            true => Store::read(place.clone()).and_then(|it| it.context("nothing is known of it")),
+            false => Store::read_lost(place.clone()),
+        };
+        let store = match read {
             Ok(store) => store,
             Err(error) => {
                 crate::say!("{name}: its files still fail: {error:#}");
@@ -455,7 +462,19 @@ impl Keeper {
         Ok(machine)
     }
 
+    fn room(&self) -> Result<()> {
+        let free = crate::disk::room(&self.options.data)?;
+        ensure!(
+            free >= self.options.room,
+            "only {} MB are free on the disk of the keeper on {}",
+            free >> 20,
+            self.options.name
+        );
+        Ok(())
+    }
+
     fn take_in(
+        &self,
         machine: &Machine,
         stream: &mut TcpStream,
         number: u64,
@@ -466,8 +485,24 @@ impl Keeper {
         stream.write_all(&says(Kind::Opened, 0, opened))?;
         stream.set_read_timeout(Some(MUTE))?;
         let mut intake = Intake::new(machine, From::Monitor(number), term, shape);
+        let mut full = false;
         loop {
             let (head, blocks) = read(stream, MOST, || machine.hears())?;
+            // On a disk that is nearly full nothing is written down, and nothing answered. But the monitor is heard, or its
+            // server would be taken for dead. Once there is room again it is asked for all that was missed.
+            if full || matches!(head.kind, Kind::Save | Kind::Pages | Kind::Blocks) {
+                match self.room() {
+                    Ok(()) if full => bail!("there is room again on this keeper's disk"),
+                    Ok(()) => {}
+                    Err(why) => {
+                        if !std::mem::replace(&mut full, true) {
+                            crate::say!("{}: takes in no more: {why}", machine.name);
+                        }
+                        intake.speaks();
+                        continue;
+                    }
+                }
+            }
             machine.works(true);
             let taken = intake.take(&head, blocks);
             machine.works(false);
@@ -492,6 +527,10 @@ impl Keeper {
                 silent,
             } => {
                 if begin {
+                    if let Err(why) = self.room() {
+                        let why = format!("{why:#}");
+                        return Ok(stream.write_all(&says(Kind::Answer, 0, &Answer::No { why }))?);
+                    }
                     self.begin(&machine, &token, &[], false)?;
                 }
                 let found = self.machine(&machine);
@@ -518,9 +557,12 @@ impl Keeper {
                             "{machine}: promised term {term} to {to}, newest save here {:?}",
                             given.newest
                         );
+                        let made_of = found.known.now().said;
                         Answer::Promised {
                             newest: given.newest,
                             forgotten: given.forgotten,
+                            memory: made_of.memory,
+                            disks: made_of.disks,
                         }
                     }
                     Err(NotPromised::Promised(refused)) => {
@@ -539,6 +581,8 @@ impl Keeper {
                     Answer::Promised {
                         newest: found.newest(),
                         forgotten: None,
+                        memory: Vec::new(),
+                        disks: Vec::new(),
                     }
                 }
                 None => Answer::No {
@@ -749,6 +793,7 @@ impl Keeper {
                 let begins = begin.is_some();
                 let found = match begin {
                     Some(begin) => {
+                        self.room()?;
                         ensure!(
                             begin.keepers.len() == 3
                                 && begin.keepers.iter().any(|it| it.name == self.options.name),
@@ -774,8 +819,10 @@ impl Keeper {
                         .machine(&machine)
                         .context("this keeper has nothing of that machine")?,
                 };
-                let Some(claimed) = self.claim(&found, begins, None)? else {
-                    return Ok(Answer::Dropped);
+                let claimed = match self.claim(&found, begins, None)? {
+                    Got::Claimed(claimed) => claimed,
+                    Got::Over => return Ok(Answer::Dropped),
+                    Got::Nothing(why) => return Ok(Answer::Nothing { why }),
                 };
                 let about = found.known.now();
                 Answer::Claimed {
@@ -796,7 +843,10 @@ impl Keeper {
                 let mut machines: Vec<_> = machines
                     .iter()
                     .filter(|it| it.known.now().forgotten.is_none() || it.is_connected())
-                    .map(|machine| machine.state())
+                    .map(|machine| Kept {
+                        full: self.room().is_err(),
+                        ..machine.state()
+                    })
                     .collect();
                 machines.sort_by(|a, b| a.machine.cmp(&b.machine));
                 Answer::State { machines }
@@ -873,9 +923,12 @@ impl Keeper {
         let mut pause = Duration::from_millis(100);
         // From the first promise of its own on, nobody else sees to the machine: it goes on trying until somebody does.
         loop {
-            match self.claim(machine, false, Some(was)) {
-                Ok(None) => return,
-                Ok(Some(claimed)) => {
+            let got = self.claim(machine, false, Some(was));
+            match got.and_then(|got| match got {
+                Got::Nothing(why) => Err(anyhow!(why)),
+                got => Ok(got),
+            }) {
+                Ok(Got::Claimed(claimed)) => {
                     crate::say!(
                         "{}: {was} fell silent, claimed for this server in term {} from save {:?} in {} ms",
                         machine.name,
@@ -888,6 +941,7 @@ impl Keeper {
                     }
                     return;
                 }
+                Ok(_) => return,
                 Err(error) => {
                     let why = format!("{error:#}");
                     if machine.is_news(&why) {
@@ -912,24 +966,18 @@ impl Keeper {
 
     // Claims: rule 4.
 
-    /// `was`: the server that fell silent, if this keeper claims by itself for that. `None` is the answer for a machine that is
-    /// kept no more.
-    fn claim(
-        &self,
-        machine: &Arc<Machine>,
-        begin: bool,
-        was: Option<&str>,
-    ) -> Result<Option<Claimed>> {
+    /// `was`: the server that fell silent, if this keeper claims by itself for that.
+    fn claim(&self, machine: &Arc<Machine>, begin: bool, was: Option<&str>) -> Result<Got> {
         let _one = lock(&machine.claim);
         if let Some(claimed) = machine.claimed() {
-            return Ok(Some(claimed));
+            return Ok(Got::Claimed(claimed));
         }
         if machine.known.now().forgotten == Some(FOR_GOOD) {
             if self.two_forgot(&machine.name).is_err() {
                 self.tell_forgotten(Some(&machine.name));
                 self.two_forgot(&machine.name)?;
             }
-            return Ok(None);
+            return Ok(Got::Over);
         }
         let me = &self.options.name;
         let before = machine.known.now();
@@ -957,7 +1005,7 @@ impl Keeper {
             let term = above.max(about.term) + 1;
             let was = was.map(str::to_owned);
             match self.try_claim(machine, term, &others, begin, silent, was) {
-                Ok(claimed) => return Ok(Some(claimed)),
+                Ok(claimed) => return Ok(Got::Claimed(claimed)),
                 Err(NotClaimed::Higher(there, error)) => {
                     above = above.max(there);
                     why = error;
@@ -965,8 +1013,9 @@ impl Keeper {
                 Err(NotClaimed::Over(at)) => {
                     self.end(machine, at)?;
                     self.two_forgot(&machine.name)?;
-                    return Ok(None);
+                    return Ok(Got::Over);
                 }
+                Err(NotClaimed::Nothing(why)) => return Ok(Got::Nothing(why)),
                 Err(NotClaimed::Crossed(error)) => {
                     silent = false;
                     why = error;
@@ -1012,6 +1061,7 @@ impl Keeper {
         let needed = if machine.is_damaged() { 2 } else { 1 };
         let mut promised = Vec::new();
         let mut forgotten = Vec::new();
+        let mut made_of = None;
         let mut above = 0;
         let mut whys = Vec::new();
         for (place, reply) in &answers {
@@ -1021,7 +1071,12 @@ impl Keeper {
                 Ok(Reply::Said(Answer::Promised {
                     newest,
                     forgotten: at,
+                    memory,
+                    disks,
                 })) => {
+                    if !memory.is_empty() {
+                        made_of = Some(Shape { memory, disks });
+                    }
                     promised.push((place, newest));
                     forgotten.push((newest, at));
                     if promised.len() == needed {
@@ -1084,6 +1139,15 @@ impl Keeper {
             rules::From::Mine(at) => at,
             rules::From::Theirs(place, at) => {
                 let start = Instant::now();
+                // Its monitor may never have spoken to this keeper.
+                if let Some(made_of) = made_of
+                    && machine.known.now().said.memory.is_empty()
+                {
+                    machine
+                        .known
+                        .change(|about| about.said = made_of)
+                        .map_err(|error| NotClaimed::No(error.into()))?;
+                }
                 self.fetch(machine, term, &token, &others[place])
                     .with_context(|| {
                         format!(
@@ -1105,7 +1169,7 @@ impl Keeper {
             return Err(NotClaimed::No(anyhow!("what was fetched is not {base:?}")));
         }
         if base.is_none() && !begin {
-            return Err(NotClaimed::No(anyhow!(
+            return Err(NotClaimed::Nothing(format!(
                 "neither this keeper nor {} has a save to go on from; {}",
                 others[promised[0].0].name,
                 whys.join("; ")
@@ -1238,6 +1302,15 @@ impl Keeper {
     }
 }
 
+/// How a claim ended.
+enum Got {
+    Claimed(Claimed),
+    /// The machine is kept no more.
+    Over,
+    /// Two keepers promised, and neither has a save to go on from.
+    Nothing(String),
+}
+
 enum NotClaimed {
     /// Somebody promised this higher term.
     Higher(u64, anyhow::Error),
@@ -1245,6 +1318,8 @@ enum NotClaimed {
     Crossed(anyhow::Error),
     /// The machine is kept no more, and everything up to this save is in its volumes.
     Over(At),
+    /// Two promised, and neither has a save to go on from.
+    Nothing(String),
     No(anyhow::Error),
 }
 

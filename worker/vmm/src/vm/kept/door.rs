@@ -1,6 +1,7 @@
 //! The door between a device's thread and the machine: the thread goes in for each request and comes out again, and a save
 //! shuts it. What a device takes from a queue and answers within one stay inside is, in every save, either not done or done.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use virtio_queue::Queue;
@@ -15,6 +16,7 @@ use crate::vm::virtio::{Active, Position, Positions};
 pub struct Door {
     turn: Mutex<()>,
     inside: Mutex<Positions>,
+    saved: AtomicBool,
 }
 
 /// Being inside: only then does the device touch the machine's memory or its queues, or raise an interrupt.
@@ -39,6 +41,11 @@ impl Door {
             inside: lock(&self.inside),
             _turn: turn,
         }
+    }
+
+    /// Whether the machine is being saved to its keepers.
+    pub fn is_saved(&self) -> bool {
+        self.saved.load(Ordering::Acquire)
     }
 
     /// The device starts, on `queues`.
@@ -73,7 +80,14 @@ impl Shut for Closed<'_> {
 /// A device that says nothing to the outside and answers each request within one stay.
 impl Kept for Door {
     fn shut(&self) -> Box<dyn Shut + '_> {
+        self.saved.store(true, Ordering::Release);
         Box::new(self.close())
+    }
+
+    fn hold(&self, on: bool) {
+        if !on {
+            self.saved.store(false, Ordering::Release);
+        }
     }
 }
 

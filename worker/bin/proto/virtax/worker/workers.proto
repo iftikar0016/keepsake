@@ -3,6 +3,7 @@ syntax = "proto3";
 package virtax.worker;
 
 import "virtax/vmm/vmm.proto";
+import "virtax/worker/entrances.proto";
 
 service Workers {
   rpc Expect(ExpectRequest) returns (ExpectAnswer);
@@ -149,19 +150,6 @@ message Run {
   uint64 at = 1;
   uint64 len = 2;
   bool zeros = 3;
-}
-
-enum Transport {
-  TRANSPORT_TCP = 0;
-  TRANSPORT_UDP = 1;
-}
-
-message Flow {
-  string machine = 1;
-  uint32 machine_port = 2;
-  string other = 3;
-  uint32 other_port = 4;
-  Transport transport = 5;
 }
 
 message PublicFlow {

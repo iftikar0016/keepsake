@@ -103,6 +103,8 @@ impl Server {
             command.arg("serve");
         }
         let child = command
+            // However little there is where the tests run, unless a test says otherwise.
+            .args(["--room-mb", "0"])
             .args(["--name", &self.name, "--listen", &self.at, "--data"])
             .arg(self.dir.join("data"))
             .arg("--socket")

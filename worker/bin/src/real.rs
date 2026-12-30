@@ -3060,6 +3060,24 @@ impl Cluster for Real {
         )
     }
 
+    fn ingress(&self, at: std::net::Ipv4Addr) -> Option<crate::peers::Ingress> {
+        let at = at.to_string();
+        let merged = self.cluster.repository().merged();
+        let members = merged.table::<virtax_cluster::state::Members>();
+        members.scan(..).find(|member| {
+            let kind = member.node.as_ref().and_then(|node| node.kind.as_ref());
+            matches!(kind, Some(cluster::learner::Kind::Ingress(found)) if found.at == at)
+        })?;
+        let channel =
+            virtax_program::watched_tcp_channel(&at, virtax_cluster::ports::REPLICA).ok()?;
+        Some(
+            crate::proto::entrances_client::EntrancesClient::with_interceptor(
+                channel,
+                self.proof.carry(),
+            ),
+        )
+    }
+
     async fn runs_there(&self, worker: &NodeName, machine: &MachineId) -> Option<bool> {
         let at = self.worker_at(worker)?;
         let channel =

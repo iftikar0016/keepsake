@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Puts the programs of this repository in the place of virtax 0.1.26's on every server of a cluster that virtax-install set up,
-# and starts a keeper on each worker. The machines have to be stopped first. They keep everything: only programs change.
+# and starts a keeper on each worker. The machines have to be stopped first, and while one runs nothing is touched. They keep
+# everything: only programs change.
 #
 #   proof/install.sh cluster.toml       the file the cluster was set up from: names, addresses, and how ssh reaches each server
 #
@@ -26,6 +27,8 @@ for ssh, (name, at) in servers.items():
     print(ssh, name, at)
 P
 )
+runs=$(while read -r ssh name _; do [ "$name" = - ] || ssh -n -o BatchMode=yes "$ssh" "pgrep -x virtax-vmm > /dev/null && echo $name || true"; done <<< "$servers")
+[ -z "$runs" ] || { echo "machines run on $(paste -sd' ' <<< "$runs"): stop them first (vx machine stop), and start them again afterwards" >&2; exit 1; }
 there() { # there NAME AT: on a server, in the directory with the programs. Only what is installed already is replaced.
   set -Eeuo pipefail; local program units=()
   for program in control worker storage ingress; do systemctl cat "virtax-$program" > /dev/null 2>&1 && units+=("virtax-$program"); done
@@ -43,6 +46,11 @@ there() { # there NAME AT: on a server, in the directory with the programs. Only
     sudo systemctl daemon-reload; sudo systemctl restart virtax-console
   fi
   if [ "$1" != - ]; then
+    # After a power cut of everything the pool may come back later than this server. virtax's storage server ends then, to be
+    # started again, but its unit went on waiting for its sockets for 30 s. installer/node/systemd has the same line now.
+    sudo mkdir -p /etc/systemd/system/virtax-storage.service.d
+    printf '[Service]\nExecStartPost=\n%s\n' "$(systemctl cat virtax-storage | grep '^ExecStartPost=.' | tail -n 1 | sed '/MAINPID/!s#; sleep 0.1; done#; kill -0 $MAINPID 2>/dev/null || break&#')" \
+      | sudo tee /etc/systemd/system/virtax-storage.service.d/ended.conf > /dev/null
     sudo install -m 755 virtax-keeper /usr/local/bin/; sudo install -m 644 virtax-keeper.service /etc/systemd/system/
     echo "KEEPER_ARGS=--name $1 --listen $2:7410 --node-key-in /etc/virtax/worker.toml" | sudo tee /etc/virtax/keeper.env > /dev/null
     sudo systemctl daemon-reload; sudo systemctl enable -q virtax-keeper; sudo systemctl restart virtax-keeper; units+=(virtax-keeper)

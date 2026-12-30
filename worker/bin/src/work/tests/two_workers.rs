@@ -2216,6 +2216,10 @@ mod slowed {
             self.0.peer(worker)
         }
 
+        fn ingress(&self, at: std::net::Ipv4Addr) -> Option<crate::peers::Ingress> {
+            self.0.ingress(at)
+        }
+
         fn runs_there(
             &self,
             worker: &NodeName,

@@ -899,3 +899,104 @@ fn what_a_moved_machine_sends_from_the_worker_it_left_reaches_none_of_its_hosts_
         );
     });
 }
+
+/// A power cut empties what the edge learned of its callers: what a machine elsewhere says to one who only listens is
+/// dropped, until the edge is told of the connection. What it learned itself, it keeps.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_answer_to_a_caller_who_only_listens_leaves_once_the_edge_is_told_of_the_connection() {
+    const ACK: u8 = 0x10;
+    const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(10, 1, 2, 4);
+    const PUBLIC: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
+    isolated("geneve-told", |mut settings| {
+        // As on every ingress node: the kernel gives no way out else.
+        sh("echo 1 > /proc/sys/net/ipv4/conf/all/forwarding");
+        let name = tap("vx-card-t");
+        system::make_tap(&name).expect("a card");
+        let card = system::queue(&name).expect("a queue of the card");
+        let index = system::index(name.as_str()).expect("the card");
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink.set(index, Change::Up).expect("the card up");
+        netlink.without_arp(index).expect("no ARP on the card");
+        netlink
+            .add_address(index, PUBLIC)
+            .expect("the public address");
+        netlink
+            .add_route(index, CALLER, PUBLIC)
+            .expect("a way back to the caller");
+        settings.edges = vec![crate::Edge {
+            card: name.as_str().parse().expect("a device name"),
+        }];
+        let mut network = with_the_machine_here(settings, &[OTHER]);
+        let mut given = routes(&tap("vx-geneve"));
+        given.public = [7001, 7002]
+            .map(|port| crate::PublicRoute {
+                address: PUBLIC,
+                port,
+                protocol: Transport::Tcp,
+                to: crate::Target {
+                    address: ELSEWHERE,
+                    port: 80,
+                },
+                from: None,
+            })
+            .to_vec();
+        network.apply(&given).expect("apply");
+
+        // Under which public port the machine's segment to the caller's port leaves the card, if it does.
+        let leaves = |caller: u16, tries: usize| {
+            (0..tries).find_map(|_| {
+                let said = inner_of(&tcp_frame((ELSEWHERE, 80), (CALLER, caller), ACK));
+                send(OTHER, &geneve(maps::wrapped::PUBLIC, None, &said));
+                let until = std::time::Instant::now() + Duration::from_millis(200);
+                let mut frame = vec![0; 65_536];
+                while std::time::Instant::now() < until {
+                    let mut wait = libc::pollfd {
+                        fd: std::os::fd::AsRawFd::as_raw_fd(&card),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: poll reads and writes one pollfd, which lives across the call.
+                    if unsafe { libc::poll(&raw mut wait, 1, 50) } <= 0 {
+                        continue;
+                    }
+                    let read = std::io::Read::read(&mut &card, &mut frame).expect("a frame");
+                    if let Some(seen) = tcp_answer(&frame[..read])
+                        && seen.to == (CALLER, caller)
+                    {
+                        assert_eq!(seen.from.0, PUBLIC);
+                        return Some(seen.from.1);
+                    }
+                }
+                None
+            })
+        };
+        let flow = |other_port| crate::Flow {
+            machine: ELSEWHERE,
+            machine_port: 80,
+            other: CALLER,
+            other_port,
+            transport: Transport::Tcp,
+        };
+        let by = |port| SocketAddrV4::new(PUBLIC, port);
+
+        assert_eq!(leaves(40000, 3), None, "nobody was heard from there");
+        assert_eq!(network.drops_since().dropped, [("no-route", 3)]);
+        assert_eq!(network.enter(&[(flow(40000), by(7002))]).expect("told"), 1);
+        let left = leaves(40000, 15);
+        assert_eq!(left, Some(7002), "{:?}", network.drops_since().dropped);
+        assert_eq!(
+            network.enter(&[(flow(40000), by(7001))]).expect("told"),
+            0,
+            "what is there stays"
+        );
+        assert_eq!(leaves(40000, 15), Some(7002));
+
+        let many: Vec<_> = (0..10_000).map(|port| (flow(port), by(7001))).collect();
+        for new in [10_000, 0] {
+            let began = std::time::Instant::now();
+            assert_eq!(network.enter(&many).expect("told"), new);
+            println!("10,000 told, {new} new: {:?}", began.elapsed());
+        }
+    });
+}

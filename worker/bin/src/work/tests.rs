@@ -1322,6 +1322,8 @@ impl States {
 /// and how many starts they were asked for.
 #[derive(Default)]
 struct StartsOf {
+    /// What this server's network would know.
+    connections: Mutex<Option<crate::proto::Connections>>,
     refusing: std::sync::atomic::AtomicBool,
     refusing_resume: std::sync::atomic::AtomicBool,
     /// The vmms' machines end as they start, before they run, with this
@@ -2412,6 +2414,10 @@ impl FakeProcesses {
 }
 
 impl Processes for FakeProcesses {
+    fn connections(&self) -> Option<crate::proto::Connections> {
+        self.starts.connections.lock().unwrap().clone()
+    }
+
     fn connections_known(&self, machine: &str, count: usize) {
         let mut events = self.starts.events.lock().unwrap();
         events.push(format!("{machine}: {count} connections known"));
