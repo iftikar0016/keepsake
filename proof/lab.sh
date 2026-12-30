@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Three servers on one Linux computer (x86-64 with KVM, root through sudo, a C compiler, Rust, the kernel's module nbd), and
-# again and again every program of one, two or all three is killed at one instant, on disks that forget what was not flushed:
-# at any moment of an ordinary run, and while the machine is going on after the cut before.
+# Four servers on one Linux computer (x86-64 with KVM, root through sudo, a C compiler, Rust, the kernel's module nbd). Three of
+# them keep the machine, and the fourth takes the place of one now and then. Again and again every program of one or more is
+# killed at one instant, on disks that forget what was not flushed: at any moment of an ordinary run, while the machine is going
+# on after the cut before, and at each step to other keepers.
 #
 #   proof/lab.sh [CUTS] [SEED]       200 cuts, and any seed; it stops at the first fault, and keeps all there is to see of it
 #   proof/lab.sh mistake [NAME]      the same with a mistake put back in, in a copy of the tree: proof/mistakes/NAME.patch
+#
+# If the computer itself goes down (a kernel's nbd may crash), the same command goes on from the record of the rounds that ended,
+# target/lab/SEED.record, with other dice. Once a run came to its end, or with other programs, the same command begins anew.
 #
 # SECONDS_LONG=21600: so long instead. FIRST=N: from the N-th round of that seed on. SAYS=1: writes down each step. What came out is in proof/results/lab.jsonl.
 set -Eeuo pipefail; trap 'echo "lab.sh stopped at line $LINENO" >&2' ERR; cd "$(dirname "$0")/.."; tree=$PWD
@@ -32,13 +36,17 @@ keeper=$(cargo build --quiet --profile quick -p virtax-keeper --message-format=j
 kept=$(cargo test --quiet --profile quick -p virtax-vmm --test kept --no-run --message-format=json | grep '"kind":\["test"\]' | program)
 echo "${mistake:+with the mistake $mistake: }$([ -n "${SECONDS_LONG:-}" ] && echo "for $SECONDS_LONG s" || echo "$cuts cuts"), seed $seed"
 keep=$tree/target/lab/$mistake$seed; said=$keep.said; mkdir -p "${keep%/*}"
-came=0; sudo env VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_KEEPER="$keeper" VIRTAX_TRY_KEEP="$keep" VIRTAX_TRY_SEED="$seed" \
+# Only cuts of the same programs are counted together.
+programs=$(cat "$keeper" "${keeper%/*}/virtax-vmm" "$kept" | sha256sum)
+[ "$programs" = "$(cat "$keep.programs" 2> /dev/null)" ] || { [ ! -e "$keep.record" ] || sudo mv "$keep.record" "$keep.record.other"; echo "$programs" > "$keep.programs"; }
+came=0; sudo env VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_KEEPER="$keeper" VIRTAX_TRY_KEEP="$keep" VIRTAX_TRY_RECORD="$keep.record" VIRTAX_TRY_SEED="$seed" \
   ${SAYS:+VIRTAX_TRY_SAYS=1} VIRTAX_TRY_CUTS="$cuts" ${SECONDS_LONG:+VIRTAX_TRY_SECONDS="$SECONDS_LONG"} ${FIRST:+VIRTAX_TRY_FIRST="$FIRST"} \
   "$kept" --ignored --nocapture --exact "$test" > "$said" 2>&1 || came=$?
 sed -n 's/^virtax-try: /  /p' "$said"
 commit=${COMMIT:-$(git -C "$tree" rev-parse --short HEAD 2> /dev/null || echo unknown)}
 line=$(sed -n "s/^virtax-lab: {/{\"date\":\"$(date -u +%FT%TZ)\",\"commit\":\"$commit\",\"mistake\":\"$mistake\",/p" "$said")
 [ -z "$line" ] || echo "$line" >> "$tree/proof/results/lab.jsonl"
+grep -q "^seed.*the lab is wrong" "$said" && { echo "  THE LAB ITSELF FAILED, which says nothing of the product: $(grep -m 1 "^seed" "$said")"; exit 1; }
 if [ -n "$mistake" ]; then
   [ "$came" != 0 ] && [ -n "$line" ] && { echo "  NOTICED: $(grep -m 1 "^seed" "$said")"; exit; }
   echo "  NOT NOTICED (or it did not run: see $said)"; exit

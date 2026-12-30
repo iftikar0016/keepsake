@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ pub const SIZE: usize = 768 << 20;
 const SET_SOCK: libc::c_ulong = 0xab00;
 const SET_BLKSIZE: libc::c_ulong = 0xab01;
 const DO_IT: libc::c_ulong = 0xab03;
+const DISCONNECT: libc::c_ulong = 0xab08;
 const CLEAR_SOCK: libc::c_ulong = 0xab04;
 const SET_SIZE_BLOCKS: libc::c_ulong = 0xab07;
 const SET_FLAGS: libc::c_ulong = 0xab0a;
@@ -32,6 +34,9 @@ const HAS_FLAGS_FLUSH_AND_FUA: libc::c_ulong = 1 | 4 | 8;
 const ASKED: u32 = 0x2560_9513;
 const ANSWERED: u32 = 0x6744_6698;
 const FUA: u32 = 1 << 16;
+const GOODBYE: u32 = 2;
+const EIO: u32 = 5;
+const EINVAL: u32 = 22;
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -96,6 +101,10 @@ struct Platter {
     flushes: u64,
     /// The power is off: nothing is answered.
     stopped: bool,
+    /// What was asked since, by the kernel's numbers.
+    unanswered: Vec<[u8; 8]>,
+    /// Whoever used it is killed: all that is asked is refused, and nothing gets on the disk any more.
+    refuses: bool,
     /// What a keeper was writing as the power went, to be on the disk at once.
     on_the_way: Vec<(usize, Vec<u8>)>,
 }
@@ -204,6 +213,8 @@ struct Expected {
 
 pub struct Disk {
     platter: Arc<Mutex<Platter>>,
+    /// How many bytes it takes in a second. 0: as many as come.
+    speed: Arc<AtomicU64>,
     plugged: Option<Plugged>,
     canary: Option<Canary>,
     expected: Expected,
@@ -243,10 +254,13 @@ impl Disk {
             blocks: Vec::new(),
             flushes: 0,
             stopped: true,
+            unanswered: Vec::new(),
+            refuses: false,
             on_the_way: Vec::new(),
         };
         let mut disk = Self {
             platter: Arc::new(Mutex::new(platter)),
+            speed: Arc::default(),
             plugged: None,
             canary: None,
             expected: Expected {
@@ -259,7 +273,16 @@ impl Disk {
             at,
             torn: 0,
         };
-        let device = disk.plugs_in()?;
+        let mut tries = 0;
+        let device = loop {
+            match disk.plugs_in() {
+                Err(error) if tries < 5 && error.kind() == io::ErrorKind::TimedOut => {
+                    tries += 1;
+                    disk.goes()?;
+                }
+                plugged => break plugged?,
+            }
+        };
         let made = std::process::Command::new("mkfs.ext4")
             .args(["-q", "-F", "-m", "0", "-J", "size=16", "-N", "4096", "-E"])
             .arg("nodiscard,lazy_itable_init=0,lazy_journal_init=0")
@@ -290,8 +313,15 @@ impl Disk {
         Ok(())
     }
 
+    /// From now on it takes in only so many bytes a second, or as many as come with 0.
+    pub fn takes_in(&self, speed: u64) {
+        self.speed.store(speed, Ordering::Relaxed);
+    }
+
     /// Writes the canaries: right before the power goes.
     pub fn last_words(&mut self, number: u64) -> io::Result<()> {
+        // They would have to wait for all that a slow disk was given.
+        self.takes_in(0);
         // One that is not mounted yet still has those of the cut before.
         let Some(canary) = &self.canary else {
             return Ok(());
@@ -329,10 +359,19 @@ impl Disk {
         !lock(&self.platter).on_the_way.is_empty()
     }
 
-    /// Lets go of the device, so that who waited for it can die. They are to be killed before.
+    /// Refuses all that was asked and will be, so that who waited for the disk can die. They are to be killed before.
+    ///
+    /// The device itself stays until nobody uses it: a kernel whose device is gone with requests on their way may crash.
     pub fn lets_go(&mut self) {
         if let Some(plugged) = &self.plugged {
-            let _ = plugged.ours.shutdown(std::net::Shutdown::Both);
+            // Held, so that no answer gets into the middle of another one.
+            let mut platter = lock(&self.platter);
+            platter.refuses = true;
+            for number in std::mem::take(&mut platter.unanswered) {
+                if (&plugged.ours).write_all(&answers(number, EIO)).is_err() {
+                    let _ = plugged.ours.shutdown(std::net::Shutdown::Both);
+                }
+            }
         }
         self.canary = None;
     }
@@ -354,10 +393,14 @@ impl Disk {
         // then the next one is taken. The disk itself lost nothing by that.
         let mut tries = 0;
         loop {
-            let device = self.plugs_in()?;
-            match self.mounts(&device) {
+            let mounted = self.plugs_in().and_then(|device| self.mounts(&device));
+            match mounted {
                 Ok(()) => break,
-                Err(error) if tries < 5 && error.raw_os_error() == Some(libc::EIO) => {
+                Err(error)
+                    if tries < 5
+                        && (error.raw_os_error() == Some(libc::EIO)
+                            || error.kind() == io::ErrorKind::TimedOut) =>
+                {
                     tries += 1;
                     self.goes()?;
                 }
@@ -434,9 +477,17 @@ impl Disk {
             };
         }
         let (platter, stream) = (self.platter.clone(), ours.try_clone()?);
-        lock(&platter).stopped = false;
+        self.takes_in(0);
+        let speed = self.speed.clone();
+        {
+            let mut platter = lock(&platter);
+            platter.stopped = false;
+            platter.refuses = false;
+            platter.unanswered.clear();
+        }
         let serves = std::thread::spawn(move || {
-            let _ = serve(&platter, stream);
+            let _ = serve(&platter, &speed, &stream);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
         });
         // Who sets a device up is the one that has it, by thread.
         let (says, hears) = std::sync::mpsc::channel();
@@ -458,8 +509,13 @@ impl Disk {
             about.join("pid").exists() && size.trim() == (SIZE / SECTOR).to_string()
         };
         while !is_there() {
-            if began.elapsed() > Duration::from_secs(10) {
-                return Err(io::Error::other("the device does not begin"));
+            let is_over = self
+                .plugged
+                .as_ref()
+                .is_some_and(|it| it.does.is_finished());
+            if is_over || began.elapsed() > Duration::from_secs(5) {
+                let why = format!("the device does not begin, given up by the kernel: {is_over}");
+                return Err(io::Error::new(io::ErrorKind::TimedOut, why));
             }
             std::thread::sleep(Duration::from_micros(200));
         }
@@ -493,7 +549,6 @@ impl Disk {
         let Some(plugged) = self.plugged.take() else {
             return Ok(());
         };
-        let _ = plugged.serves.join();
         let at = std::ffi::CString::new(self.at.as_os_str().as_bytes()).unwrap();
         let began = Instant::now();
         // SAFETY: a string that ends with a zero and lives across the call.
@@ -509,6 +564,15 @@ impl Disk {
                 _ => return Err(error),
             }
         }
+        // Nothing is on its way now. The kernel says goodbye to `serve`, which ends the connection.
+        let device = File::open(format!("/dev/nbd{}", self.device));
+        // SAFETY: it takes nothing.
+        let is_told =
+            device.is_ok_and(|it| unsafe { libc::ioctl(it.as_raw_fd(), DISCONNECT) } == 0);
+        if !is_told {
+            let _ = plugged.ours.shutdown(std::net::Shutdown::Both);
+        }
+        let _ = plugged.serves.join();
         let _ = plugged.does.join();
         Ok(())
     }
@@ -569,8 +633,16 @@ fn does(after: usize, theirs: OwnedFd, says: &std::sync::mpsc::Sender<io::Result
     let _ = ioctl(&device, CLEAR_SOCK, 0);
 }
 
-/// Answers what the kernel asks, one after the other, until the power is off.
-fn serve(platter: &Mutex<Platter>, mut stream: UnixStream) -> io::Result<()> {
+fn answers(number: [u8; 8], error: u32) -> [u8; 16] {
+    let mut answer = [0; 16];
+    answer[..4].copy_from_slice(&ANSWERED.to_be_bytes());
+    answer[4..8].copy_from_slice(&error.to_be_bytes());
+    answer[8..].copy_from_slice(&number);
+    answer
+}
+
+/// Answers what the kernel asks, one after the other, until it says goodbye.
+fn serve(platter: &Mutex<Platter>, speed: &AtomicU64, mut stream: &UnixStream) -> io::Result<()> {
     let mut asked = [0; 28];
     loop {
         stream.read_exact(&mut asked)?;
@@ -582,13 +654,28 @@ fn serve(platter: &Mutex<Platter>, mut stream: UnixStream) -> io::Result<()> {
         }
         let mut data = vec![0; if what & 0xffff == 1 { length } else { 0 }];
         stream.read_exact(&mut data)?;
-        let mut answer = [0; 16];
-        answer[..4].copy_from_slice(&ANSWERED.to_be_bytes());
-        answer[8..].copy_from_slice(&asked[8..16]);
+        if what & 0xffff == GOODBYE {
+            return Ok(());
+        }
+        let name = *asked[8..].first_chunk().unwrap();
+
+        // A little at a time: it may be a fast one again meanwhile.
+        let mut left = data.len() as u64;
+        while left > 0 && speed.load(Ordering::Relaxed) > 0 {
+            let part = left.min(4096);
+            let speed = speed.load(Ordering::Relaxed).max(1);
+            std::thread::sleep(Duration::from_micros(part * 1_000_000 / speed));
+            left -= part;
+        }
 
         // Held until it is answered: a disk that stopped has answered everything it took in.
         let mut platter = lock(platter);
+        if platter.refuses {
+            stream.write_all(&answers(name, EIO))?;
+            continue;
+        }
         if platter.stopped {
+            platter.unanswered.push(name);
             // It was on its way as the power went: some of it may have got there, whatever it asked for.
             if what & 0xffff == 1 {
                 platter.writes(at, &data, false);
@@ -600,14 +687,17 @@ fn serve(platter: &Mutex<Platter>, mut stream: UnixStream) -> io::Result<()> {
         }
         match what & 0xffff {
             0 => {
-                stream.write_all(&answer)?;
+                stream.write_all(&answers(name, 0))?;
                 stream.write_all(&platter.now[at..at + length])?;
                 continue;
             }
             1 => platter.writes(at, &data, what & FUA != 0),
             3 => platter.flushes(),
-            _ => answer[4..8].copy_from_slice(&22u32.to_be_bytes()),
+            _ => {
+                stream.write_all(&answers(name, EINVAL))?;
+                continue;
+            }
         }
-        stream.write_all(&answer)?;
+        stream.write_all(&answers(name, 0))?;
     }
 }
