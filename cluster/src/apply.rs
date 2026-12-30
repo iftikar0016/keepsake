@@ -1388,6 +1388,15 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
                 .collect(),
             false => Vec::new(),
         };
+        // It may wait for nothing but another keeper: then that says more.
+        if member.membership() == proto::Membership::Draining
+            && let holding = held_back(state, &change.node)
+            && holding.disks.is_empty()
+            && !holding.arriving.is_empty()
+            && let Some(machine) = protect::kept_by(state, &change.node)
+        {
+            return Err(machine);
+        }
         return Err(proto::NotDrained {
             node: change.node,
             disks,
@@ -1537,8 +1546,9 @@ pub fn holding(state: &State, worker: &str) -> Option<proto::Holding> {
 /// What `worker` has still to let go: the disks it holds, but one it said
 /// lost, which it can never let go and which does not hold its drain; and
 /// the machines that moved from it and are still on their way (until such
-/// a machine runs where it went, its move may be undone back to it). Each in
-/// id order. What a draining worker says it holds, and what its drain waits
+/// a machine runs where it went, its move may be undone back to it), with
+/// the protected ones whose copy goes from it to another worker. Each in id
+/// order. What a draining worker says it holds, and what its drain waits
 /// for: the one reckoning of both.
 fn held_back(state: &State, worker: &str) -> proto::Holding {
     let worker = String::from(worker);
@@ -1559,9 +1569,11 @@ fn held_back(state: &State, worker: &str) -> proto::Holding {
                 .is_some_and(|arriving| arriving.from == worker)
         })
         .chain(protect::handed_over_by(state, &worker))
+        .chain(protect::heal::leaving(state, &worker))
         .map(|machine| machine.id.clone())
         .collect();
     arriving.sort();
+    arriving.dedup();
     proto::Holding { disks, arriving }
 }
 

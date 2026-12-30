@@ -48,7 +48,8 @@ pub struct Times {
     pub line: Duration,
     /// The connection was closed without a last word: the machine's own server may start its monitor again.
     pub closed: Duration,
-    /// The machine was promised to a server whose monitor has not spoken yet.
+    /// The machine was promised to a server whose monitor has not spoken yet. If that server cannot be reached any more, it is
+    /// taken for dead after `silence`, as any other.
     pub taken: Duration,
     /// This keeper just started, and the others may have too: a monitor that lives is back with them long before that. If all
     /// servers were down, whichever is back goes on with the machine: its own may take longer.
@@ -212,12 +213,34 @@ struct Held {
     /// This server's worker was answered with that one.
     given: bool,
     since: Since,
+    /// Since when the server whose monitor has not spoken yet cannot be reached, and how often that was tried.
+    missed: Option<(u64, u32)>,
     damaged: Option<String>,
     /// The disk failed, or the machine is dropped: nothing more is said for it.
     broken: Option<String>,
     flushes: VecDeque<u32>,
     /// Of the last thousand saves: when each was taken, how long the machine stood still for it, and its bytes.
     saves: VecDeque<(u64, u32, usize)>,
+}
+
+impl Held {
+    /// Since when this waits for the first word of a monitor, which was `heard` last as it opened the machine.
+    fn waits(&self, heard: u64) -> Option<u64> {
+        match self.since {
+            Since::Promised(at) => Some(at),
+            Since::Hearing => {
+                let spoke = self.connection.as_ref().is_some_and(|it| it.spoke);
+                (!spoke).then_some(heard)
+            }
+            Since::Started(_) | Since::Closed(_) => None,
+        }
+    }
+
+    /// Since when that monitor's server is gone, as far as one can tell from here. One try that failed says nothing yet.
+    fn gone(&self) -> Option<u64> {
+        let (since, tries) = self.missed?;
+        (tries > 1 && self.waits(0).is_some()).then_some(since)
+    }
 }
 
 /// Why a promise is wanted.
@@ -273,6 +296,8 @@ pub struct Machine {
     /// One claim at a time.
     pub claim: Mutex<()>,
     pub claiming: AtomicBool,
+    /// Somebody looks whether the server that it was promised to is still there.
+    pub looking: AtomicBool,
     /// No claim for silence before this time: the last one failed.
     pub not_before: AtomicU64,
     /// Why it did, or why its monitor is not heard, as it was said last.
@@ -324,7 +349,7 @@ impl Machine {
             settle: parts,
             damaged,
         } = store;
-        if let Some(why) = &damaged {
+        if let Some(why) = damaged.as_ref().filter(|_| !known.now().out) {
             crate::say!(
                 "{name}: DAMAGED, nothing goes on from here until a monitor sends a full copy: {why}"
             );
@@ -360,6 +385,7 @@ impl Machine {
                 claimed: None,
                 given: false,
                 since: Since::Started(now()),
+                missed: None,
                 damaged,
                 broken: None,
                 flushes: VecDeque::new(),
@@ -369,6 +395,7 @@ impl Machine {
             working: AtomicBool::new(false),
             claim: Mutex::new(()),
             claiming: AtomicBool::new(false),
+            looking: AtomicBool::new(false),
             not_before: AtomicU64::new(0),
             why_not: Mutex::default(),
             failed: AtomicU64::new(0),
@@ -536,6 +563,7 @@ impl Machine {
         });
         held.claimed = None;
         held.since = Since::Hearing;
+        held.missed = None;
         self.works(false);
         let newest = held.newest.filter(|_| same);
         Ok((number, Opened { newest }))
@@ -641,6 +669,7 @@ impl Machine {
             }
             if let Since::Promised(at) = held.since
                 && since(at) < times.taken
+                && held.gone().is_none_or(|at| since(at) < times.silence)
             {
                 return no(format!("it was just promised to {}", about.to));
             }
@@ -672,6 +701,7 @@ impl Machine {
         }
         held.claimed = None;
         held.since = Since::Promised(now());
+        held.missed = None;
         // Somebody goes on from what is here, soon.
         self.pace.hurry(Duration::from_secs(1));
         Ok(Given {
@@ -983,6 +1013,34 @@ impl Machine {
         Ok(())
     }
 
+    /// The server that this machine was promised to, if its monitor takes longer than usual to say its first word. Somebody
+    /// looks then whether it is still there.
+    #[must_use]
+    pub fn awaited(&self, me: &str, times: &Times) -> Option<crate::wire::Keeper> {
+        let held = self.held.try_lock().ok()?;
+        let about = self.known.now();
+        let over = held.broken.is_some() || about.forgotten.is_some() || about.ended;
+        // Without a save nobody claims it, however long that server takes.
+        if over || held.newest.is_none() || about.to == me {
+            return None;
+        }
+        let since = held.waits(self.heard.load(Ordering::Acquire))?;
+        if now() < since + times.silence.as_millis() as u64 {
+            return None;
+        }
+        let server = about.keepers.all().find(|it| it.name == about.to);
+        server.cloned()
+    }
+
+    /// Somebody tried to reach that `server`, from `start` on.
+    pub fn looked(&self, server: &str, start: u64, is_there: bool) {
+        let mut held = lock(&self.held);
+        if self.known.now().to == server {
+            let (since, tries) = held.missed.unwrap_or((start, 0));
+            held.missed = (!is_there).then_some((since, tries + 1));
+        }
+    }
+
     /// The server this machine runs on, if it is silent for so long that this keeper, on the server `me`, takes it for dead.
     #[must_use]
     pub fn silent(&self, me: &str, times: &Times) -> Option<String> {
@@ -1015,7 +1073,12 @@ impl Machine {
                 (self.heard.load(Ordering::Acquire), wait)
             }
         };
-        let until = since + (wait + times.line * line as u32).as_millis() as u64;
+        let after =
+            |at: u64, wait: Duration| at + (wait + times.line * line as u32).as_millis() as u64;
+        let mut until = after(since, wait);
+        if let Some(gone) = held.gone() {
+            until = until.min(after(gone, times.silence));
+        }
         (now() >= until.max(self.not_before.load(Ordering::Acquire))).then_some(about.to)
     }
 

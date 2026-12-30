@@ -810,7 +810,8 @@ async fn killed_as_it_begins_to_be_protected_it_starts_anew_or_goes_on() {
 }
 
 /// Two keepers have what a machine's saves said since before it went on elsewhere, the third lost everything and got a full
-/// copy of it as it ran: they have the same, page by page. Whatever changes the machine's memory is in a save.
+/// copy of it as it ran: they have the same, page by page. A change that no save has is not seen here: a full copy has what the
+/// next save is compared with (`Memory::slice`), so all three would lack it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "as the others"]
 async fn what_its_saves_say_is_what_a_full_copy_finds() {

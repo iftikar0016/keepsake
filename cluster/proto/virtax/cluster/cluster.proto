@@ -106,7 +106,9 @@ message Member {
 message Holding {
   // The disks the worker holds and has not let go, but one it said lost.
   repeated string disks = 1;
-  // The machines moved from it that are still on their way.
+  // The machines moved from it that are still on their way. From rules 16
+  // also the protected ones whose copy it still has, while another worker
+  // gets one in its place.
   repeated string arriving = 2;
 }
 

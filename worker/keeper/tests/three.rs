@@ -921,6 +921,61 @@ fn a_keeper_claims_only_while_its_worker_listens() {
     assert!(cluster.client(0).watch().is_ok());
 }
 
+/// A server goes down just as it goes on with a machine, before its monitor says a word: with `opened`, one did open the machine,
+/// and nobody closed its connection. The others don't wait for it as long as for a server that is getting the machine ready.
+fn goes_down_before_it_speaks(opened: bool) {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let options = ["--half-mb", "2", "--started-ms", "0"];
+    let cluster = Cluster::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let monitor = cluster.begin("one");
+    cluster.goes_on("the beginning");
+    let mut watch = cluster.client(2).watch().unwrap();
+    monitor.kill();
+    let claimed = cluster.client(1).claim("m", None, ms(5000)).unwrap();
+    let image = Image::new(PAGES, SECTORS);
+    let open = Open {
+        machine: "m".into(),
+        token: "one".into(),
+        term: claimed.term,
+        on: "b".into(),
+        keepers: Set::of(&cluster.keepers()),
+        memory: image.memory_runs(),
+        disks: image.disks(),
+    };
+    let _streams = opened.then(|| {
+        [0, 2].map(|server| {
+            let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
+            assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
+            stream
+        })
+    });
+    let promised = |server: usize| {
+        let state = &cluster.client(server).state().unwrap()[0];
+        (state.promised, state.promised_to.clone())
+    };
+    sleep(ms(2500));
+    for server in 0..3 {
+        assert_eq!(promised(server), (2, "b".into()), "it is still there");
+    }
+    let start = Instant::now();
+    cluster.servers[1].lock().unwrap().kill();
+    let gone = watch.hear().unwrap();
+    assert_eq!((gone.machine.as_str(), gone.term), ("m", 3));
+    assert!(start.elapsed() < ms(3000), "{:?}", start.elapsed());
+    assert_eq!(promised(0), (3, "c".into()));
+}
+
+#[test]
+fn a_server_that_goes_down_as_it_takes_a_machine_is_not_waited_for() {
+    goes_down_before_it_speaks(false);
+}
+
+#[test]
+fn nor_is_one_whose_monitor_opened_it() {
+    goes_down_before_it_speaks(true);
+}
+
 /// A machine begins to be protected, and its monitor says nothing for long while the first copy of it is under way. No keeper
 /// has anything to go on from yet: none claims it, and its monitor is not turned away for that.
 #[test]
