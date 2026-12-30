@@ -59,8 +59,8 @@ pub enum Machine {
     #[command(about = "Move a running machine to another worker without stopping it")]
     Move(Move),
     #[command(
-        about = "Protect a machine: it is saved to three workers up to a hundred times a second, and goes on on another one when its own dies",
-        long_about = "Protect a machine: it is saved to three workers up to a hundred times a second, and goes on on another one when its own dies.\n\nA copy of it stands by on each of the other two workers, so that going on takes no longer for a large machine than for a small one. Each copy takes as much memory there as the machine has: protecting one is refused while no two other workers have that much room. A protected machine moves to one of those two in a moment. To pause, hibernate or resize it, or to plug, copy or grow its disks, its protection is lifted for a while, and is there again by itself. It is captured while it stays protected, as it is now or as it was a moment ago."
+        about = "Protect a machine: it is saved to three workers some hundred times a second, and goes on on another one when its own dies",
+        long_about = "Protect a machine: it is saved to three workers some hundred times a second, and goes on on another one when its own dies.\n\nA copy of it stands by on each of the other two workers, so that going on takes no longer for a large machine than for a small one. Each copy takes as much memory there as the machine has: protecting one is refused while no two other workers have that much room. A protected machine moves to one of those two in a moment. To pause, hibernate or resize it, or to plug, copy or grow its disks, its protection is lifted for a while, and is there again by itself. It is captured while it stays protected, as it is now or as it was a moment ago."
     )]
     Protect(Lifecycled),
     #[command(about = "Protect a machine no more; it goes on running")]

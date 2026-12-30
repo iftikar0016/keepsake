@@ -1,5 +1,5 @@
 //! What of a protected machine is not memory, read at every save without stopping a device. It is the state any save of a
-//! machine has (`Vm::save`), but for zeros that are left out, as it goes over the network a hundred times a second.
+//! machine has (`Vm::save`), but for zeros that are left out, as it goes over the network some hundred times a second.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

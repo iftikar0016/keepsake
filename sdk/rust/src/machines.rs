@@ -493,7 +493,7 @@ impl MachineHandle {
         }
     }
 
-    /// Protects a machine: up to a hundred times a second it is saved to three workers, and one of them goes on with it,
+    /// Protects a machine: some hundred times a second it is saved to three workers, and one of them goes on with it,
     /// in the middle of what it did, when the one it is on dies. The answer comes at once;
     /// [`Machine::protected`](crate::Machine::protected) says once it is.
     pub fn protect(&self) -> Protect {
