@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Puts the programs of this repository in the place of virtax 0.1.26's on every server of a cluster that virtax-install set up,
+# Puts the programs of this repository in the place of virtax 0.1.27's on every server of a cluster that virtax-install set up,
 # and starts a keeper on each worker. The machines have to be stopped first, and while one runs nothing is touched. They keep
 # everything: only programs change.
 #
