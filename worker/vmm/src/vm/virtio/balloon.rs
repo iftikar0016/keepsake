@@ -258,7 +258,7 @@ impl Serving {
                                     Some((start, so_far + length))
                                 }
                                 Some((start, so_far)) => {
-                                    let bytes = give_back(memory, giver, start, so_far);
+                                    let bytes = give_back(door, memory, giver, start, so_far);
                                     given.0.fetch_add(bytes, Ordering::Relaxed);
                                     Some((at, length))
                                 }
@@ -273,7 +273,7 @@ impl Serving {
                             return Ok(false);
                         }
                         if let Some((start, length)) = run {
-                            let bytes = give_back(memory, giver, start, length);
+                            let bytes = give_back(door, memory, giver, start, length);
                             given.0.fetch_add(bytes, Ordering::Relaxed);
                         }
                     }
@@ -311,8 +311,19 @@ impl Serving {
 }
 
 /// Gives the host back the machine's memory from `at` on for `length`
-/// bytes, region by region: what was given back.
-fn give_back(memory: &GuestMemoryMmap, giver: &Giver, at: GuestAddress, length: u64) -> u64 {
+/// bytes, region by region: what was given back. Nothing while the machine is
+/// saved to its keepers: a page given back reads as something else from then
+/// on, though nobody wrote it, and their copies would not know.
+fn give_back(
+    door: &Door,
+    memory: &GuestMemoryMmap,
+    giver: &Giver,
+    at: GuestAddress,
+    length: u64,
+) -> u64 {
+    if door.is_saved() {
+        return 0;
+    }
     let (mut at, mut left, mut given) = (at, length, 0);
     while left > 0 {
         let Some(region) = memory.find_region(at) else {
@@ -344,6 +355,30 @@ mod tests {
         let balloon = Balloon::new(Arc::default(), Arc::new(Giver::Punch(file)));
         assert_ne!(balloon.features() & REPORTING, 0);
         assert_eq!(balloon.features() & PAGE_POISON, 0);
+    }
+
+    /// What the guest says is free stays as it is while the machine is saved,
+    /// and is given back again once it is protected no more.
+    #[test]
+    fn a_machine_that_is_saved_keeps_the_memory_it_says_is_free() {
+        use vm_memory::{Bytes, FileOffset};
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(8 * 4096).unwrap();
+        let giver = Giver::Punch(Arc::new(file.try_clone().unwrap()));
+        let at = GuestAddress(0);
+        let range = (at, 8 * 4096, Some(FileOffset::new(file, 0)));
+        let memory = GuestMemoryMmap::from_ranges_with_files([range]).unwrap();
+        let door = Door::default();
+        let reads = |page: u64| -> u8 { memory.read_obj(GuestAddress(page * 4096)).unwrap() };
+        memory.write_slice(&[7; 8 * 4096], at).unwrap();
+        assert_eq!(give_back(&door, &memory, &giver, at, 4096), 4096);
+        assert_eq!((reads(0), reads(1)), (0, 7));
+        drop(door.shut());
+        assert_eq!(give_back(&door, &memory, &giver, at, 4 * 4096), 0);
+        assert_eq!((reads(1), reads(3)), (7, 7), "nobody wrote it");
+        door.hold(false);
+        assert_eq!(give_back(&door, &memory, &giver, at, 4 * 4096), 4 * 4096);
+        assert_eq!((reads(1), reads(3), reads(4)), (0, 0, 7));
     }
 
     /// A range given back that does not begin or end on a page gives back
