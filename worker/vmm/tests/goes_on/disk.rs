@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -212,6 +213,8 @@ struct Expected {
 
 pub struct Disk {
     platter: Arc<Mutex<Platter>>,
+    /// How many bytes it takes in a second. 0: as many as come.
+    speed: Arc<AtomicU64>,
     plugged: Option<Plugged>,
     canary: Option<Canary>,
     expected: Expected,
@@ -257,6 +260,7 @@ impl Disk {
         };
         let mut disk = Self {
             platter: Arc::new(Mutex::new(platter)),
+            speed: Arc::default(),
             plugged: None,
             canary: None,
             expected: Expected {
@@ -309,8 +313,15 @@ impl Disk {
         Ok(())
     }
 
+    /// From now on it takes in only so many bytes a second, or as many as come with 0.
+    pub fn takes_in(&self, speed: u64) {
+        self.speed.store(speed, Ordering::Relaxed);
+    }
+
     /// Writes the canaries: right before the power goes.
     pub fn last_words(&mut self, number: u64) -> io::Result<()> {
+        // They would have to wait for all that a slow disk was given.
+        self.takes_in(0);
         // One that is not mounted yet still has those of the cut before.
         let Some(canary) = &self.canary else {
             return Ok(());
@@ -466,6 +477,8 @@ impl Disk {
             };
         }
         let (platter, stream) = (self.platter.clone(), ours.try_clone()?);
+        self.takes_in(0);
+        let speed = self.speed.clone();
         {
             let mut platter = lock(&platter);
             platter.stopped = false;
@@ -473,7 +486,7 @@ impl Disk {
             platter.unanswered.clear();
         }
         let serves = std::thread::spawn(move || {
-            let _ = serve(&platter, &stream);
+            let _ = serve(&platter, &speed, &stream);
             let _ = stream.shutdown(std::net::Shutdown::Both);
         });
         // Who sets a device up is the one that has it, by thread.
@@ -629,7 +642,7 @@ fn answers(number: [u8; 8], error: u32) -> [u8; 16] {
 }
 
 /// Answers what the kernel asks, one after the other, until it says goodbye.
-fn serve(platter: &Mutex<Platter>, mut stream: &UnixStream) -> io::Result<()> {
+fn serve(platter: &Mutex<Platter>, speed: &AtomicU64, mut stream: &UnixStream) -> io::Result<()> {
     let mut asked = [0; 28];
     loop {
         stream.read_exact(&mut asked)?;
@@ -645,6 +658,15 @@ fn serve(platter: &Mutex<Platter>, mut stream: &UnixStream) -> io::Result<()> {
             return Ok(());
         }
         let name = *asked[8..].first_chunk().unwrap();
+
+        // A little at a time: it may be a fast one again meanwhile.
+        let mut left = data.len() as u64;
+        while left > 0 && speed.load(Ordering::Relaxed) > 0 {
+            let part = left.min(4096);
+            let speed = speed.load(Ordering::Relaxed).max(1);
+            std::thread::sleep(Duration::from_micros(part * 1_000_000 / speed));
+            left -= part;
+        }
 
         // Held until it is answered: a disk that stopped has answered everything it took in.
         let mut platter = lock(platter);

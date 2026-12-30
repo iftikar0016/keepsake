@@ -21,6 +21,8 @@ use super::*;
 const HEARD_WITHIN: Duration = Duration::from_secs(30);
 /// A monitor that is refused ends within this time.
 const ENDS_WITHIN: Duration = Duration::from_secs(5);
+/// Slow disks are as fast as the others again after this: a keeper whose disk stays slow may never have all of the machine.
+const SLOW_FOR: Duration = Duration::from_secs(4);
 const REFUSED: i32 = 86;
 const SERVERS: usize = TAPS.len();
 /// The server that ran the machine is back, and nobody claimed it: its worker does so after this time at the latest.
@@ -154,6 +156,9 @@ struct Round {
     /// That server does so as soon as it is there.
     itself: bool,
     exchange: Option<Exchange>,
+    /// The disks of the keeper that comes and of the other one that stays take in only so many bytes a second from when it
+    /// follows. So the word that others count overtakes saves that the other two have, and these two not yet.
+    slow: Option<u64>,
     /// One of the servers that are cut stays away until the machine went on, if the others are enough for that.
     stays_away: bool,
     /// Those two go on at the same time too, each with what it was given.
@@ -180,7 +185,7 @@ impl Round {
             55..85 => 2,
             _ => 3,
         };
-        let exchange = dice.percent(35).then(|| Exchange {
+        let mut exchange = dice.percent(35).then(|| Exchange {
             lost: dice.percent(40),
             gives_up: dice.percent(15).then(|| dice.up_to(ms(1600))),
             dice: Dice(dice.next()),
@@ -236,6 +241,18 @@ impl Round {
                 dice: Dice(dice.next()),
             });
         }
+        let slow = steps && dice.percent(30);
+        let slow = slow.then(|| (1 << 20) * [1, 2, 3, 4, 6, 8, 12, 16][dice.below(8) as usize]);
+        // Mostly the machine's server is cut then, as soon as the new three count alone: what it had confirmed is to be there.
+        let aims = slow.is_some() && dice.percent(70);
+        if let (Some(_), Some(exchange)) = (slow, &mut exchange) {
+            (exchange.lost, exchange.gives_up) = (false, None);
+        }
+        if let (true, Some(first)) = (aims, strikes.front_mut()) {
+            first.at = Event::Alone;
+            first.after = dice.up_to(ms(20));
+            (first.servers, first.whom, first.alone) = (1, Whom::TheOne, false);
+        }
         let mut order = [0, 1, 2, 3];
         for at in 1..SERVERS {
             order.swap(at, dice.below(at as u64 + 1) as usize);
@@ -265,7 +282,8 @@ impl Round {
             silent: dice.percent(35),
             itself: dice.percent(50),
             exchange,
-            stays_away: dice.percent(30),
+            slow,
+            stays_away: aims || dice.percent(30),
             two_claim: dice.percent(20),
             two_go: dice.percent(60),
             asks_again: dice.percent(12),
@@ -459,6 +477,8 @@ struct Tally {
     of_both: u64,
     /// A server stayed away until the others went on.
     away: u64,
+    /// Two of the new three had slow disks as keepers changed.
+    slow: u64,
     /// Claims of keepers for silence.
     silent: u64,
     /// Saves that were looked at in the keepers' journals, and how many of them were packed.
@@ -481,6 +501,8 @@ struct Lab {
     three: [usize; 3],
     change: Option<Change>,
     away: Option<usize>,
+    /// Two disks are slow until then.
+    slow_until: Option<Instant>,
     /// Whether the keeper of each server has all of the machine, or could have it again after a cut. Not with a new disk, nor
     /// before a full copy is whole.
     has_it: [bool; SERVERS],
@@ -615,6 +637,7 @@ impl Lab {
             three: [0, 1, 2],
             change: None,
             away: None,
+            slow_until: None,
             has_it: [true, true, true, false],
             both: None,
             leaves: Vec::new(),
@@ -795,6 +818,9 @@ impl Lab {
                 }
             }
             self.reaches(Event::Any);
+        }
+        if self.slow_until.is_some_and(|until| Instant::now() > until) {
+            self.are_fast_again();
         }
         if self.away.is_some_and(|on| !self.can_do_without(on))
             || self.away.is_some() && self.runs().is_some() && self.is_heard()
@@ -1307,6 +1333,26 @@ impl Lab {
         for on in self.numbers(kept.follow.iter().cloned()) {
             self.has_it[on] = matches!(self.stages[on], Stage::Up) || self.has_it[on];
         }
+        if let (Some(speed), Some(change)) = (self.round.slow, &self.change)
+            && kept.copying.is_empty()
+            && self
+                .numbers(kept.follow.iter().cloned())
+                .contains(&change.coming)
+        {
+            let slow = self.next(change).into_iter().filter(|on| *on != one);
+            let slow: Vec<usize> = slow.collect();
+            self.round.slow = None;
+            self.slow_until = Some(Instant::now() + SLOW_FOR);
+            self.tally.slow += 1;
+            self.says(format_args!(
+                "the disks of {slow:?} take in {speed} bytes a second"
+            ));
+            for on in slow {
+                if let Some(disk) = &lock(&self.held[on]).disk {
+                    disk.takes_in(speed);
+                }
+            }
+        }
         let now = self.numbers(kept.keepers.iter().cloned());
         let next = self.change.as_ref().map(|it| self.next(it));
         if now != BTreeSet::from(self.three) {
@@ -1798,7 +1844,17 @@ impl Lab {
         Ok(())
     }
 
+    fn are_fast_again(&mut self) {
+        self.slow_until = None;
+        for held in &self.held {
+            if let Some(disk) = &lock(held).disk {
+                disk.takes_in(0);
+            }
+        }
+    }
+
     async fn round(&mut self, number: u64) -> Outcome {
+        self.are_fast_again();
         self.round = Round::new(self.seed, number);
         self.says(format!("round {number}: {:?}", self.round));
         if self.round.settled {
@@ -2310,8 +2366,8 @@ impl Lab {
             tally.exchanged_lost, tally.exchanged_alive, tally.given_up, tally.of_both, tally.steps
         );
         println!(
-            "virtax-try: {} claims of keepers for silence, {} times a server stayed away until the others went on; {} of {} saves in the journals were packed",
-            tally.silent, tally.away, tally.packed, tally.saves
+            "virtax-try: {} claims of keepers for silence, {} times a server stayed away until the others went on, {} times two of the new three had slow disks; {} of {} saves in the journals were packed",
+            tally.silent, tally.away, tally.slow, tally.packed, tally.saves
         );
         println!(
             "virtax-try: the canaries were right each time: {} disks forgot what was not flushed, {} kept a part of it or were flushed by others, and {} times a part of a save that was on its way was there; {} times all three keepers were compared; {pages} pages were looked at, whether a save misses one",
@@ -2323,7 +2379,7 @@ impl Lab {
             took(90)
         );
         println!(
-            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three},{four}],\"exchanged\":[{},{},{}],\"of_both\":{},\"silent\":{},\"away\":{},\"saves\":{},\"packed\":{},\"monitors\":{},\"asked_again\":{},\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"torn\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"all\":{},\"parts_before\":{},\"before\":{{\"rounds\":{},\"all\":{},\"cuts\":{:?},\"exchanged\":{:?},\"seconds\":{}}},\"failed\":{}}}",
+            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three},{four}],\"exchanged\":[{},{},{}],\"of_both\":{},\"silent\":{},\"away\":{},\"slow\":{},\"saves\":{},\"packed\":{},\"monitors\":{},\"asked_again\":{},\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"torn\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"all\":{},\"parts_before\":{},\"before\":{{\"rounds\":{},\"all\":{},\"cuts\":{:?},\"exchanged\":{:?},\"seconds\":{}}},\"failed\":{}}}",
             self.seed,
             tally.exchanged_lost,
             tally.exchanged_alive,
@@ -2331,6 +2387,7 @@ impl Lab {
             tally.of_both,
             tally.silent,
             tally.away,
+            tally.slow,
             tally.saves,
             tally.packed,
             tally.alone,
