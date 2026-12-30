@@ -292,6 +292,7 @@ async fn a_system_manager_runs_as_the_command() {
                 file: wanted("VIRTAX_TRY_BOOT"),
             }],
             state: None,
+            kept: None,
         }),
     })
     .await

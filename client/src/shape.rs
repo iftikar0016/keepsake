@@ -1237,6 +1237,7 @@ mod tests {
             tags: Vec::new(),
             made: Some(at()),
             held_still_at_most: None,
+            protected: None,
         }
     }
 

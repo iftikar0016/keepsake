@@ -455,6 +455,7 @@ impl Worker {
                     state: state.map(|saved| vmm::Saved {
                         bytes: saved.0.clone(),
                     }),
+                    kept: None,
                 }),
             })
             .await;
