@@ -43,6 +43,11 @@ there() { # there NAME AT: on a server, in the directory with the programs. Only
     sudo systemctl daemon-reload; sudo systemctl restart virtax-console
   fi
   if [ "$1" != - ]; then
+    # After a power cut of everything the pool may come back later than this server. virtax's storage server ends then, to be
+    # started again, but its unit went on waiting for its sockets for 30 s. installer/node/systemd has the same line now.
+    sudo mkdir -p /etc/systemd/system/virtax-storage.service.d
+    printf '[Service]\nExecStartPost=\n%s\n' "$(systemctl cat virtax-storage | grep '^ExecStartPost=.' | tail -n 1 | sed '/MAINPID/!s#; sleep 0.1; done#; kill -0 $MAINPID 2>/dev/null || break&#')" \
+      | sudo tee /etc/systemd/system/virtax-storage.service.d/ended.conf > /dev/null
     sudo install -m 755 virtax-keeper /usr/local/bin/; sudo install -m 644 virtax-keeper.service /etc/systemd/system/
     echo "KEEPER_ARGS=--name $1 --listen $2:7410 --node-key-in /etc/virtax/worker.toml" | sudo tee /etc/virtax/keeper.env > /dev/null
     sudo systemctl daemon-reload; sudo systemctl enable -q virtax-keeper; sudo systemctl restart virtax-keeper; units+=(virtax-keeper)

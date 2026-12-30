@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|monitor|both|split|freeze [ROUNDS]
+#   cut.sh one|all|everything|monitor|both|split|freeze [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
 #
 # one      the server "memory" runs on goes down at once: no shutdown, and nothing is written that was not written yet
 # all      all three do, in the same instant
+# everything  all three do, and the server that has the pool and the public addresses with them
 # monitor  only the monitor of "memory" is killed
 # both     the server "memory" runs on, and the one it runs on then, a moment after it went on there
 # split    the server "memory" runs on is cut off from the other two for 12 seconds, and lives on: callers still reach it
 # freeze   the monitor of "memory" is stopped for 4 seconds, and then goes on as if nothing had been
 #
 # Runs on a computer outside the cluster (README.md). setup.sh writes ~/proof.env: NODES names the three servers as ssh reaches
-# them, CONTROLS the addresses of the control nodes, MACHINE_memory and MACHINE_bank the machines, PORT_memory and PORT_bank their public ports at EDGE. Each round is a
+# them, EDGE_NODE the one with the pool and the public addresses, CONTROLS the addresses of the control nodes, MACHINE_memory and MACHINE_bank the machines, PORT_memory and PORT_bank their public ports at EDGE. Each round is a
 # line in results.jsonl.
 set -Eeuo pipefail; trap 'echo "cut.sh stopped at line $LINENO" >&2' ERR
 trap 'jobs -p | xargs -r kill 2> /dev/null || true' EXIT # Judges of a round that broke off would disturb the next one's.
@@ -22,10 +23,11 @@ cd "$(dirname "$0")"; . ~/virtax/env; . ~/proof.env; how=$1 rounds=${2:-1}
 # Where a machine runs, as the keeper with the highest term says: a control node that was just started may still tell of before.
 state() { local server; for server in "${!NODES[@]}"; do timeout 3 ssh -o ConnectTimeout=1 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null & done; wait; }
 on() { local said; while :; do said=$(state | sed -n "s/^$1  on \([^ ]*\)  term \([0-9]*\) .*/\2 \1/p" | sort -n | tail -1); [ -z "$said" ] || { echo "${said#* }"; return; }; sleep 0.1; done; }
+reach() { [ "$1" = edge ] && echo "$EDGE_NODE" || echo "${NODES[$1]}"; }
 # At one moment on all of them: their clocks agree to well under a millisecond (Google's servers take the time from their host).
-down() { local at server; at=$(date -d '+2 seconds' +%s%N); for server in "$@"; do ssh "${NODES[$server]}" "sudo sh -c 'echo 1 > /proc/sys/kernel/sysrq; while [ \$(date +%s%N) -lt $at ]; do :; done; echo b > /proc/sysrq-trigger'" > /dev/null 2>&1 & done; sleep 2; }
+down() { local at server; at=$(date -d '+2 seconds' +%s%N); for server in "$@"; do ssh "$(reach "$server")" "sudo sh -c 'echo 1 > /proc/sys/kernel/sysrq; while [ \$(date +%s%N) -lt $at ]; do :; done; echo b > /proc/sysrq-trigger'" > /dev/null 2>&1 & done; sleep 2; }
 # Which start of each server this is: another one after a crash. Whether every server named went down since $boots was noted.
-boot() { ssh -o ConnectTimeout=2 "${NODES[$1]}" cat /proc/sys/kernel/random/boot_id 2> /dev/null || true; }
+boot() { ssh -o ConnectTimeout=2 "$(reach "$1")" cat /proc/sys/kernel/random/boot_id 2> /dev/null || true; }
 went_down() { local server now; for server in "$@"; do now=
     for _ in $(seq 360); do now=$(boot "$server"); [ -z "$now" ] || break; sleep 0.5; done
     [ -n "$now" ] && [ "$now" != "${boots[$server]}" ] || return 1; done; }
@@ -55,8 +57,8 @@ table ip cut_off {
 RULES
 }
 for round in $(seq "$rounds"); do
-  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [ "$how" = all ] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30
-  declare -A boots=(); for server in "${!NODES[@]}"; do boots[$server]=$(boot "$server"); [ -n "${boots[$server]}" ]; done; hit=1
+  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30
+  declare -A boots=(); for server in "${!NODES[@]}" ${EDGE_NODE:+edge}; do boots[$server]=$(boot "$server"); [ -n "${boots[$server]}" ]; done; hit=1
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
   python3 bank.py "$EDGE" "$PORT_bank" "$seconds" 8 < /dev/null > said.bank 2>&1 & bank=$!
   sleep "$((5 + RANDOM % 3)).$((RANDOM % 1000))"; cut=$(date +%s.%N)
@@ -66,6 +68,7 @@ for round in $(seq "$rounds"); do
     split) split "$from" ;;
     one) down "$from" ;;
     all) down "${!NODES[@]}" ;;
+    everything) down "${!NODES[@]}" edge ;;
     both) down "$from"; second=$from; for _ in $(seq 100); do second=$(on "$MACHINE_memory"); [ "$second" != "$from" ] && break; sleep 0.1; done
       if [ "$second" != "$from" ]; then down "$second"; else hit=0; fi ;;
   esac
@@ -74,6 +77,7 @@ for round in $(seq "$rounds"); do
   case $how in
     one) went_down "$from" || hit=0 ;;
     all) went_down "${!NODES[@]}" || hit=0 ;;
+    everything) went_down "${!NODES[@]}" edge || hit=0 ;;
     both) [ $hit = 0 ] || went_down "$from" "$second" || hit=0 ;;
   esac
   said_memory=$(last said.memory) said_bank=$(last said.bank)
