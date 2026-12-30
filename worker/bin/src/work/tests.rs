@@ -537,6 +537,9 @@ struct Module {
     /// The memory each region is mapped into; removing the region takes the
     /// pages written there with it.
     mapped: BTreeMap<RegionName, String>,
+    /// The region last mapped at each place of each memory, and how often another one was to be mapped there while it was.
+    places: BTreeMap<(String, u64), RegionName>,
+    taken_places: u32,
     unmapped: Vec<String>,
     /// How long letting go of a machine's mapping takes, as unmapping many
     /// pages does.
@@ -765,10 +768,18 @@ impl Memory for FakeMemory {
         })
     }
 
-    fn map(&self, region: &RegionName, memory: &str, _: u64) -> anyhow::Result<()> {
+    fn map(&self, region: &RegionName, memory: &str, at: u64) -> anyhow::Result<()> {
         let mut module = self.0.lock().unwrap();
+        let place = (memory.to_owned(), at);
+        let there = module.places.get(&place).cloned();
+        if there.is_some_and(|there| there != *region && module.regions.contains_key(&there)) {
+            // As the module has it: another region is there still.
+            module.taken_places += 1;
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL).into());
+        }
         match module.regions.contains_key(region) {
             true => {
+                module.places.insert(place, region.clone());
                 module.mapped.insert(region.clone(), memory.to_owned());
                 Ok(())
             }

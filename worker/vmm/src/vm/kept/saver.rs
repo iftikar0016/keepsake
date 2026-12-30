@@ -6,7 +6,7 @@
 
 mod links;
 pub(in crate::vm) mod pages;
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod stand_in;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;

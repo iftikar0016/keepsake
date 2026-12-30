@@ -1478,7 +1478,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     /// A machine that was protected boots from its volumes, which take writes from here on.
-    async fn boots_again(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<Begins<P>> {
+    async fn boots_again(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<Begins<P>> {
+        // What its last run left here is in the way of this one's: its memory has the place that the next one is made for.
+        self.give_up_machine(id, super::Leaving::Stays, super::VmmLog::Kept)
+            .await?;
         self.shared.stands_still_no_more(id, wanted).await?;
         self.shared.resume_kept(wanted).await?;
         self.shared.forget_kept(id).await?;

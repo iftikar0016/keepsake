@@ -915,6 +915,9 @@ async fn a_machine_that_ended_before_its_keepers_had_it_whole_boots() {
         .until("it is protected anew", |three| three.term() == 1)
         .await;
     assert_eq!(three.sides[0].vmms("m")[0].as_ref().unwrap().goes_on, None);
+    // At once, and not at a second try some seconds later: its last run's memory was not in the way.
+    let taken = three.sides[0].memory.0.lock().unwrap().taken_places;
+    assert_eq!(taken, 0, "made where something else was still");
     three.end().await;
 }
 

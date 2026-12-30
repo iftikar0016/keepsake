@@ -20,7 +20,7 @@ This is a fork of [virtax](https://github.com/boxd-sh/virtax) 0.1.26 with one ne
 | The server a machine runs on goes down, without a shutdown | TODO | TODO | 0 |
 | All three servers go down in the same instant | TODO | until they had booted, about 55 s | 0 |
 
-One of the machines has its state in memory alone, the other is a Postgres with one transaction left open through it all. Two programs outside [hold them to every answer they ever gave](#how-it-was-tested). A machine in plain virtax does not survive any of the three: it is started again from its disk, and its callers' connections are gone.
+One of the machines has its state in memory alone, the other is a Postgres with one transaction left open through it all. Two programs outside [hold them to every answer they ever gave](#how-it-was-tested). Without protection a machine survives none of the three. When its monitor is killed it stays stopped. When its server goes down it [waits until that server is back](https://docs.virtax.dev/setup/worker-failure), and starts anew from its disk: what it had in memory is gone, and so are its callers' connections.
 
 ## How it works
 
@@ -69,6 +69,8 @@ Two judges keep account of all the machines ever said, and compare:
 
 - [`customer.py`](proof/customer.py) holds 20 connections to [`teller.py`](proof/teller.py), a program whose state is nowhere but in its memory. Each question depends on every answer before it. So a step taken back, a wrong answer, a restart, a closed connection and a silent one are all noticed. Two more connections only listen.
 - [`bank.py`](proof/bank.py) moves money in a Postgres over 8 connections, and in the end looks for every commit it was told of. One transaction is opened before the crash and committed after it.
+
+**With other machines.** The same was done with a Debian that boots by its own firmware and knows nothing of virtax, and with a Postgres on four processors, 3 GB of memory and two disks: TODO rounds of every kind. That found the worst fault of all: a machine that wrote a gigabyte at once, as that Debian's firmware does when it starts, was silent to its keepers for a second and taken for dead, just as its protection began.
 
 **On disks that forget.** A cloud server's disk never loses what was written and not flushed, a real one may. So the servers' state was put on a disk that does ([`strict-disk.sh`](proof/strict-disk.sh)): TODO power cuts of all servers, all well. The control: with a disk under the keepers that says it flushed and did not, the judges fail the round, as they have to.
 
