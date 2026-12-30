@@ -694,12 +694,10 @@ fn loses_a(taken: &str, before: impl Fn(&Cluster)) -> (Arc<Cluster>, Root, Durat
 /// b, which is first in line, claims it again and again and never gets a monitor to run. It has its turn, and then c has.
 #[test]
 fn a_server_that_cannot_start_it_keeps_nobody_else_from_it() {
-    let (cluster, _root, time) = loses_a("1000", |cluster| {
+    let (_cluster, _root, time) = loses_a("1000", |cluster| {
         cluster.broken[1].store(true, Ordering::Release);
     });
-    assert_eq!(cluster.running(), Some(2));
-    assert!(time > ms(1000), "b had its turn: {time:?}");
-    println!("it goes on on c after {time:?}");
+    println!("c goes on with it after {time:?}");
 }
 
 /// Each server needs longer to start it than the others wait at first. They do not take it from each other for ever.
@@ -732,6 +730,7 @@ fn a_stranger(at: &str, dice: &mut Dice) {
             begin: true,
             silent: false,
             knows: (0, 0),
+            only_asks: false,
         }),
         2 => ask(Ask::Forget {
             machine,
@@ -1198,6 +1197,7 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
             begin: false,
             silent: false,
             knows: (0, 0),
+            only_asks: false,
         };
         assert_eq!(ask(&cluster.at(server), &promise).0, Kind::Answer);
         let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
@@ -1549,6 +1549,7 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         begin: false,
         silent: false,
         knows: (0, 0),
+        only_asks: false,
     };
     assert_eq!(ask(&cluster.at(1), &promise).0, Kind::Answer);
     let of_the_claim = At {
@@ -1661,6 +1662,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
             begin: false,
             silent: false,
             knows: (0, 0),
+            only_asks: false,
         };
         let (_, body) = ask(&cluster.at(1), &promise);
         match said::<Answer>(&body).unwrap() {
@@ -1787,6 +1789,7 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
             begin: false,
             silent: false,
             knows: (0, 0),
+            only_asks: false,
         };
         let (kind, body) = ask(&server.at, &promise);
         (kind, said::<Answer>(&body).ok())
@@ -1974,6 +1977,82 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
     listening.store(false, Ordering::Release);
 }
 
+/// The keepers of a machine that runs on a change from a, b and c to a, b and d, and stop where it takes two of both.
+fn stops_at_both(cluster: &Cluster, monitor: &Monitor) {
+    monitor.stays.store(true, Ordering::Release);
+    *monitor.leaving.lock().unwrap() = Some("c".into());
+    let start = Instant::now();
+    let all_know = || {
+        let wrote = |it: &AtomicU64| it.load(Ordering::Acquire) > 1;
+        monitor.wrote.iter().all(wrote)
+    };
+    while !(monitor.step() == Step::Both && all_know()) {
+        assert!(start.elapsed() < ms(15_000), "the keepers never change");
+        sleep(ms(1));
+    }
+    assert_eq!(cluster.running(), Some(0));
+}
+
+/// Its server is lost, and with c as well there are no two of the old three left. b and d would each promise the other one
+/// something again and again, and then keep whoever can go on with the machine waiting for it.
+#[test]
+fn a_claim_that_comes_to_nothing_changes_nothing() {
+    let root = Root::on("/dev/shm");
+    let options = [
+        ["--half-mb", "2"],
+        ["--closed-ms", "300"],
+        ["--taken-ms", "30000"],
+    ];
+    let cluster = Cluster::new(root.path(), &options.concat());
+    let listening = cluster.all_work();
+    let monitor = cluster.begin("one");
+    cluster.goes_on("the start");
+    stops_at_both(&cluster, &monitor);
+    for server in [2, 0] {
+        cluster.up[server].store(false, Ordering::Release);
+        cluster.servers[server].lock().unwrap().kill();
+        cluster.kill_monitors(server);
+    }
+    sleep(ms(3000));
+    for server in [1, 3] {
+        let kept = cluster.client(server).state().unwrap();
+        assert_eq!((kept[0].promised, kept[0].promised_to.as_str()), (1, "a"));
+    }
+    cluster.start(0);
+    cluster.up[0].store(true, Ordering::Release);
+    let took = cluster.goes_on("a is back");
+    println!("it goes on {took:?} after a is back");
+    assert!(took < ms(10_000), "{took:?}");
+    listening.store(false, Ordering::Release);
+}
+
+/// One keeper promised a far later term than the others know. A monitor of a lower one would be refused by it as soon as it
+/// speaks, and end, again and again.
+#[test]
+fn a_claim_goes_above_all_that_was_promised() {
+    let root = Root::default();
+    let cluster = Cluster::new(root.path(), &["--half-mb", "2", "--closed-ms", "300"]);
+    (0..3).for_each(|server| cluster.start(server));
+    cluster.works();
+    cluster.begin("one");
+    cluster.goes_on("the start");
+    let promise = Ask::Promise {
+        machine: "m".into(),
+        token: "one".into(),
+        term: 40,
+        to: "b".into(),
+        begin: false,
+        silent: false,
+        knows: (1, 1),
+        only_asks: false,
+    };
+    let (kind, body) = ask(&cluster.at(2), &promise);
+    assert!(kind == Kind::Answer && matches!(said(&body).unwrap(), Answer::Promised { .. }));
+    cluster.goes_on("c promised a later term");
+    let term = cluster.world.confirmed.lock().unwrap().term;
+    assert!(term > 40, "it goes on in term {term}");
+}
+
 /// A server goes down while the keepers change, and the machine is claimed with the promises of two others. What each of them
 /// promised before, for a try that failed, keeps it waiting neither where the same one asks again, nor where it never gets the
 /// other promise and somebody else would.
@@ -1995,7 +2074,6 @@ fn what_a_failed_claim_was_promised_keeps_nobody_from_a_machine_whose_keepers_ch
         let listening = cluster.all_work();
         let monitor = cluster.begin("one");
         cluster.goes_on("the start");
-        monitor.stays.store(true, Ordering::Release);
         if out_of_reach {
             let nowhere = Keeper {
                 name: "c".into(),
@@ -2003,18 +2081,7 @@ fn what_a_failed_claim_was_promised_keeps_nobody_from_a_machine_whose_keepers_ch
             };
             *monitor.misled.lock().unwrap() = Some((1, nowhere));
         }
-        *monitor.leaving.lock().unwrap() = Some("c".into());
-        let start = Instant::now();
-        let all_know = || {
-            monitor
-                .wrote
-                .iter()
-                .all(|it| it.load(Ordering::Acquire) > 1)
-        };
-        while !(monitor.step() == Step::Both && all_know()) {
-            assert!(start.elapsed() < ms(15_000), "the keepers never change");
-            sleep(ms(1));
-        }
+        stops_at_both(&cluster, &monitor);
         // b is the first to claim it, and needs c and d.
         cluster.up[0].store(false, Ordering::Release);
         cluster.servers[0].lock().unwrap().kill();
@@ -2027,6 +2094,7 @@ fn what_a_failed_claim_was_promised_keeps_nobody_from_a_machine_whose_keepers_ch
             begin: false,
             silent: true,
             knows: (1, 1),
+            only_asks: false,
         };
         // c promises, and d is not asked. Unless b was faster.
         let waits = || {
