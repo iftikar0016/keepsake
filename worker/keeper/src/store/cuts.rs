@@ -480,7 +480,7 @@ fn with_past(store: Store, broken: Break) -> Store {
         &store.back.place,
         journal,
         (MOST, LEAST),
-        Box::new(|_, _| ()),
+        Box::new(|| ()),
     );
     past.leaves_out
         .store(broken == Break::LeaveOneOut, Ordering::Relaxed);

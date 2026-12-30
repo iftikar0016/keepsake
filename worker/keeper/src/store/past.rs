@@ -32,8 +32,18 @@ const AGAIN: [Duration; 2] = match cfg!(test) {
 const LASTED: Duration = Duration::from_secs(60);
 /// How soon it is looked again whether nobody makes a moment of it any more.
 const BUSY: Duration = Duration::from_millis(5);
-/// It is copied at most this share of the time: the disk is the machine's first of all.
-const REST: Duration = Duration::from_millis(20);
+/// While a half of the journal is written, the work that has to be done for each of them is spread over this share of the time:
+/// done at once, it would make those wait who wait for a save. How long a half takes is known from the last one, within bounds.
+const SPREAD: f64 = 0.6;
+const HALF_TAKES: [Duration; 2] = match cfg!(test) {
+    true => [Duration::ZERO; 2],
+    false => [Duration::from_millis(100), Duration::from_secs(10)],
+};
+/// So many bytes a second a machine is supposed to be saved with, until it is known.
+const SUPPOSED: f64 = (64 << 20) as f64;
+/// The first copy of the machine takes no more of the disk than this, in bytes a second: the disk is the machine's first of all.
+/// Unless so much is saved meanwhile that it would never be through.
+const COPYING: u64 = 24 << 20;
 /// So many files wait to take the place of a part that is kept. One more than is needed: while it takes its time to make the
 /// next, the journal goes on.
 const SPARES: usize = 2;
@@ -43,8 +53,8 @@ pub fn least_room(room: u64) -> u64 {
     room.saturating_mul(2)
 }
 
-/// Lets work on the past go on, piece by piece, no faster than it has to: `done` of `all` is done. False: it is to stop.
-pub type Paced = Box<dyn Fn(u64, u64) + Send + Sync>;
+/// Returns once nobody waits for the machine's files: they need the disk more.
+pub type GivesWay = Box<dyn Fn() + Send + Sync>;
 
 /// Where a save is, and what is asked of it.
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +113,9 @@ struct Noted {
     /// `base` as of its save, and when that was taken. None of an earlier save can be had.
     base: Option<(At, u64)>,
     pause: Duration,
+    /// When the last half was kept, and how long it was since the one before.
+    kept_at: Option<Instant>,
+    takes: Duration,
     stopped: bool,
     /// Why there is none, if it was dropped.
     why: String,
@@ -147,7 +160,7 @@ pub struct Past {
     shape: Mutex<Shape>,
     /// How many wait for a moment of it.
     asked: AtomicUsize,
-    paced: Paced,
+    gives_way: GivesWay,
     /// A rule broken on purpose: some saves are not laid.
     #[cfg(test)]
     pub leaves_out: std::sync::atomic::AtomicBool,
@@ -187,7 +200,7 @@ impl Past {
         place: &Arc<dyn Place>,
         journal: [u64; 3],
         (most, room): (u64, u64),
-        paced: Paced,
+        gives_way: GivesWay,
     ) -> Self {
         let cleared = place.within("past").and_then(|own| own.clear());
         let most = match cleared {
@@ -217,6 +230,8 @@ impl Past {
                 gone: Vec::new(),
                 base: None,
                 pause: AGAIN[0],
+                kept_at: None,
+                takes: Duration::ZERO,
                 stopped: false,
                 why: "nothing of it was kept yet".into(),
             }),
@@ -224,7 +239,7 @@ impl Past {
             base: Mutex::new(None),
             shape: Mutex::default(),
             asked: AtomicUsize::new(0),
-            paced,
+            gives_way,
             #[cfg(test)]
             leaves_out: false.into(),
         }
@@ -303,6 +318,9 @@ impl Past {
                 of: 0,
             }
         } else if let Some((number, file)) = noted.spares.pop() {
+            if let Some(before) = noted.kept_at.replace(Instant::now()) {
+                noted.takes = before.elapsed();
+            }
             Instead {
                 number,
                 file: Some(file),
@@ -448,10 +466,24 @@ impl Past {
         }
     }
 
-    /// As [`Paced`] says, unless somebody waits for a moment of the past.
-    fn paces(&self, done: u64, all: u64) {
+    /// How long the work for one half may take.
+    fn within(&self) -> Duration {
+        let noted = lock(&self.noted);
+        let takes = match noted.kept_at {
+            // It is not known yet.
+            None => Duration::from_secs_f64(noted.half as f64 / SUPPOSED),
+            Some(_) => noted.takes,
+        };
+        takes.clamp(HALF_TAKES[0], HALF_TAKES[1]).mul_f64(SPREAD)
+    }
+
+    /// Returns when `done` of `all` is what is to be done by now of work that began then and may take so long. At once if
+    /// somebody waits for a moment of the past.
+    fn paces(&self, (began, within): (Instant, Duration), done: u64, all: u64) {
         if self.asked.load(Ordering::Acquire) == 0 {
-            (self.paced)(done, all);
+            (self.gives_way)();
+            let due = within.mul_f64(done as f64 / all.max(1) as f64);
+            std::thread::sleep(due.saturating_sub(began.elapsed()));
         }
     }
 
@@ -476,14 +508,15 @@ impl Past {
     }
 
     /// Another file of the size of a half, all its blocks written once.
-    fn another(&self, turn: u64) -> Result<(u64, Arc<dyn File>)> {
+    fn another(&self, turn: u64, within: Duration) -> Result<(u64, Arc<dyn File>)> {
         let (number, half) = {
             let mut noted = lock(&self.noted);
             noted.next += 1;
             (noted.next - 1, noted.half)
         };
+        let began = Instant::now();
         let made = blank(&*self.place, &name_of(number), half, |done| {
-            self.paces(done, half);
+            self.paces((began, within), done, half);
             if self.is_over(turn) {
                 return Err(io::Error::other("it is dropped"));
             }
@@ -508,12 +541,13 @@ impl Past {
     fn begin(&self, turn: u64, shown: &dyn Fn() -> Result<Shown>) -> Result<()> {
         let first = shown()?;
         let half = lock(&self.noted).half;
+        let size = first.size()?;
         ensure!(
-            self.has_room_for(first.size()? + 2 * half, &first.shape)?,
+            self.has_room_for(size + 2 * half, &first.shape)?,
             "the disk has too little room for it"
         );
         for _ in 0..SPARES {
-            self.grows(turn, u64::MAX, &first.shape)?;
+            self.grows(turn, u64::MAX, &first.shape, self.within())?;
         }
         {
             let mut noted = lock(&self.noted);
@@ -527,15 +561,20 @@ impl Past {
         shown()?;
         let first = shown()?;
         let own = self.place.within("past")?;
-        let since = Mutex::new(Instant::now());
+        let copied = Mutex::new((Instant::now(), 0u64));
         let mut files = Files::copy_of(&*own, &first, &|file, at, length| {
             // To the disk at once, and with a rest: what waits to be written there makes others wait.
             file.ahead(at, length)?;
-            let mut since = lock(&since);
-            std::thread::sleep(since.elapsed().min(REST));
-            *since = Instant::now();
+            let mut copied = lock(&copied);
+            copied.1 += length;
+            let due = Duration::from_secs_f64(copied.1 as f64 / COPYING as f64);
+            // As much of it is to be there as there is of what may be kept meanwhile.
+            let kept = lock(&self.noted).kept() as f64 / self.most as f64;
+            if copied.1 as f64 / size as f64 > kept {
+                std::thread::sleep(due.saturating_sub(copied.0.elapsed()));
+            }
             // The journal goes on meanwhile.
-            self.grows(turn, 2 * self.most, &first.shape)
+            self.grows(turn, 2 * self.most, &first.shape, self.within() / 2)
                 .map_err(io::Error::other)?;
             if self.is_over(turn) {
                 return Err(io::Error::other("it was dropped"));
@@ -576,7 +615,7 @@ impl Past {
 
     /// Makes a new file to take the place of the next part that is kept, where there is none, and no more than `most` is kept
     /// with it.
-    fn grows(&self, turn: u64, most: u64, shape: &Shape) -> Result<()> {
+    fn grows(&self, turn: u64, most: u64, shape: &Shape, within: Duration) -> Result<()> {
         let half = {
             let noted = lock(&self.noted);
             if noted.spares.len() >= SPARES || noted.kept().saturating_add(noted.half) > most {
@@ -587,7 +626,7 @@ impl Past {
         if !self.has_room_for(half, shape)? {
             return Ok(());
         }
-        let spare = self.another(turn)?;
+        let spare = self.another(turn, within)?;
         let mut noted = lock(&self.noted);
         if noted.stopped || noted.turn != turn {
             noted.gone.push(spare.0);
@@ -601,13 +640,13 @@ impl Past {
     fn makes_room(&self, turn: u64) -> Result<()> {
         let shape = self.shape.lock().map(|shape| shape.clone());
         let shape = shape.unwrap_or_else(|held| held.into_inner().clone());
-        self.grows(turn, self.most, &shape)?;
+        self.grows(turn, self.most, &shape, self.within())?;
         // While somebody makes a moment of it the past stays as it is. It may take more room then than it should for long.
         let mut base = match self.base.try_lock() {
             _ if !lock(&self.noted).has_work(self.most) => return Ok(()),
             Ok(base) => base,
             Err(_) => {
-                self.grows(turn, 2 * self.most, &shape)?;
+                self.grows(turn, 2 * self.most, &shape, self.within())?;
                 std::thread::sleep(BUSY);
                 return Ok(());
             }
@@ -663,6 +702,7 @@ impl Past {
     ) -> Result<()> {
         let all: u64 = saves.iter().map(|save| save.length).sum::<u64>().max(1);
         let (mut done, mut from) = (0, 0);
+        let spread = (Instant::now(), self.within());
         while from < saves.len() && saves[from].at <= last {
             // Those that lie one after the other in one file.
             let first = saves[from];
@@ -708,14 +748,14 @@ impl Past {
             from = until;
             if paced {
                 // Laid is half of the work.
-                self.paces(done, 2 * all);
+                self.paces(spread, done, 2 * all);
             }
         }
         if paced {
             let regions = files.regions();
             let count = regions.len() as u64;
             for (at, region) in regions.into_iter().enumerate() {
-                self.paces(count + at as u64, 2 * count);
+                self.paces(spread, count + at as u64, 2 * count);
                 region.write_out()?;
                 ensure!(!self.is_over(turn), "it was dropped");
             }

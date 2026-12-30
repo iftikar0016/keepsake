@@ -1,5 +1,6 @@
 //! How long a save takes from its last byte to its `Have`, on a real disk: `cargo test --test speed -- --ignored --nocapture`
-//! VIRTAX_TRY_PAST_MB: with so much of a past, 1024 unless said otherwise. VIRTAX_TRY_DISK: a directory on another disk.
+//! VIRTAX_TRY_PAST_MB: with so much of a past, 1024 unless said otherwise. VIRTAX_TRY_ONLY: only what has this in its name.
+//! VIRTAX_TRY_DISK: a directory on another disk. VIRTAX_TRY_SECONDS: how long each lasts, 15 unless said otherwise.
 
 #![allow(clippy::unwrap_used)]
 
@@ -35,6 +36,7 @@ fn written(pid: u32) -> u64 {
 fn a_save_of_300_kb() {
     let on = std::env::var("VIRTAX_TRY_DISK").unwrap_or(env!("CARGO_TARGET_TMPDIR").into());
     let past = std::env::var("VIRTAX_TRY_PAST_MB").unwrap_or("1024".into());
+    let seconds = std::env::var("VIRTAX_TRY_SECONDS").map_or(15, |of| of.parse().unwrap());
     let root = tempfile::tempdir_in(on).unwrap();
     let mut server = Server::new(
         root.path(),
@@ -86,11 +88,14 @@ fn a_save_of_300_kb() {
         ("100 a second, anywhere in its memory", 10_000, pages),
         ("as fast as it goes, in 128 MB", 0, 32 << 10),
     ] {
+        if std::env::var("VIRTAX_TRY_ONLY").is_ok_and(|only| !name.contains(&only)) {
+            continue;
+        }
         let (before, wrote) = (ticks(pid), written(pid));
         let start = Instant::now();
         let mut took = Vec::new();
         let mut size = 0;
-        while start.elapsed() < Duration::from_secs(15) {
+        while start.elapsed() < Duration::from_secs(seconds) {
             let next = start + Duration::from_micros(every * took.len() as u64);
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
             let after = at;
@@ -125,6 +130,9 @@ fn a_save_of_300_kb() {
         println!("  over 20 ms: {slow:?}");
     }
     println!("{:?}", server.client().state().unwrap());
+    let log = std::fs::read_to_string(server.dir.join("log")).unwrap();
+    let past = log.lines().filter(|line| line.contains("its past"));
+    past.for_each(|line| println!("  {line}"));
     server.kill();
     let start = Instant::now();
     server.start();

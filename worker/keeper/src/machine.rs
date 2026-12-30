@@ -103,13 +103,12 @@ impl Pace {
         }
     }
 
-    /// The same for what may be left undone, and so waits when somebody waits for something else.
-    fn gives_way(&self, done: u64, all: u64) {
+    /// Returns once nobody waits any more, or after a while.
+    fn gives_way(&self) {
         let start = Instant::now();
         while self.is_hurried() && start.elapsed() < Duration::from_secs(1) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.waits(done, all);
     }
 
     /// Brings what was laid to the disk little by little. Nothing is laid meanwhile, so that what is flushed at the end is not
@@ -334,7 +333,7 @@ impl Machine {
             &place,
             known.now().journal,
             (sizes.past, sizes.room),
-            Box::new(move |done, all| gives_way.gives_way(done, all)),
+            Box::new(move || gives_way.gives_way()),
         ));
         back.free.keeps_past(past.clone());
         let machine = Arc::new(Self {
