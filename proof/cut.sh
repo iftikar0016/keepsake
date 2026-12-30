@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|everything|monitor|both|split|freeze|move|moving|heal [ROUNDS]
+#   cut.sh one|all|everything|monitor|both|split|freeze|move|moving|drain|heal [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
@@ -15,8 +15,10 @@
 # freeze   the monitor of "memory" is stopped for 4 seconds, and then goes on as if nothing had been
 # move     nothing is cut off: "memory" is moved to another of its servers, and then "bank"
 # moving   "memory" is moved, and within the same half second the server it goes to goes down, or every other time the one it leaves
-# heal     a server that keeps "memory" is gone for good. Once a fourth one has its copies, the one "memory" runs on goes down
-#          too. It needs four workers, with replace_keeper_after = 20 in [common] of each one's /etc/virtax/worker.toml
+# drain    the server "memory" runs on is drained: both machines leave it, and a fourth one gets its copies. As soon as the
+#          cluster calls it drained it goes down, and nobody may notice that. It needs four workers
+# heal     a server that keeps "memory" is gone for good, all but the control node on it. Once a fourth one has its copies, the
+#          one "memory" runs on goes down too. It needs four workers, with replace_keeper_after = 20 in [common] of each one's /etc/virtax/worker.toml
 #
 # Runs on a computer outside the cluster (README.md). setup.sh writes ~/proof.env: NODES names the workers as ssh reaches
 # them, EDGE_NODE the one with the pool and the public addresses, CONTROLS the addresses of the control nodes, MACHINE_memory and MACHINE_bank the machines, PORT_memory and PORT_bank their public ports at EDGE. Each round is a
@@ -63,7 +65,7 @@ table ip cut_off {
 RULES
 }
 for round in $(seq "$rounds"); do
-  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30; [ "$how" = heal ] && seconds=90; healed=null
+  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null
   declare -A boots=(); for server in "${!NODES[@]}" ${EDGE_NODE:+edge}; do boots[$server]=$(boot "$server"); [ -n "${boots[$server]}" ]; done; hit=1
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
   python3 bank.py "$EDGE" "$PORT_bank" "$seconds" 8 < /dev/null > said.bank 2>&1 & bank=$!
@@ -81,10 +83,19 @@ for round in $(seq "$rounds"); do
     everything) down "${!NODES[@]}" edge ;;
     both) down "$from"; second=$from; for _ in $(seq 100); do second=$(on "$MACHINE_memory"); [ "$second" != "$from" ] && break; sleep 0.1; done
       if [ "$second" != "$from" ]; then down "$second"; else hit=0; fi ;;
+    drain) begins=$(date +%s.%N); vx node drain "$from" > /dev/null || hit=0
+      for _ in $(seq 150); do vx node list | grep -q "^$from .* drained " && healed=$(bc <<< "$(date +%s.%N) - $begins") && break; sleep 0.2; done
+      # Nothing names it any more, and no copy is wanting.
+      for machine in "$MACHINE_memory" "$MACHINE_bank"; do vx --json machine get "$machine" | jq -e --arg from "$from" '.protected | (.keepers | index($from)) == null and .behind == []' > /dev/null || hit=0; done
+      if [ "$healed" = null ]; then hit=0; else down "$from"; fi ;;
     heal) # One that runs neither, if there is one. It starts again, but nothing of a keeper or a worker does there.
       gone=$(keep "$MACHINE_memory" | grep -vx -e "$from" -e "$bank_from" | head -1 || true); [ -n "$gone" ] || gone=$(keep "$MACHINE_memory" | grep -vx "$from" | head -1)
       ssh "${NODES[$gone]}" "sudo systemctl disable -q virtax-keeper virtax-worker 2> /dev/null; sync"; down "$gone"; lost=$(date +%s.%N)
       for _ in $(seq 120); do [ "$(keep "$MACHINE_memory" | grep -vxc "$gone")" = 3 ] && [ "$(keep "$MACHINE_bank" | grep -vxc "$gone")" = 3 ] && healed=$(bc <<< "$(date +%s.%N) - $lost") && break; sleep 0.3; done
+      # virtax's control nodes need two of three as well, and no other takes the place of one by itself. So the one that was on
+      # the lost server is back before the next server goes down.
+      for _ in $(seq 120); do said=$(ssh -o ConnectTimeout=2 "${NODES[$gone]}" "systemctl is-enabled virtax-control; systemctl is-active virtax-control" 2> /dev/null | paste -sd' ' || true)
+        [ -z "$said" ] || [[ "$said" == enabled* && "$said" != "enabled active" ]] || break; sleep 0.5; done
       if [ "$healed" = null ]; then hit=0; else down "$from"; fi ;;
   esac
   failed=0; wait $memory || failed=1; wait $bank || failed=1
@@ -95,6 +106,7 @@ for round in $(seq "$rounds"); do
     all) went_down "${!NODES[@]}" || hit=0 ;;
     everything) went_down "${!NODES[@]}" edge || hit=0 ;;
     both) [ $hit = 0 ] || went_down "$from" "$second" || hit=0 ;;
+    drain) went_down "$from" || hit=0; vx node undrain "$from" > /dev/null || hit=0 ;;
     heal) went_down "$gone" || hit=0; [ $hit = 0 ] || went_down "$from" || hit=0
       # It comes back: every other time with its old copies, which nobody asks for any more, else as after a new disk.
       ssh "${NODES[$gone]}" "sudo sh -c '[ $((round % 2)) = 1 ] || rm -rf /var/lib/virtax/keeper/*; systemctl enable -q --now virtax-keeper virtax-worker 2> /dev/null'" ;;
@@ -102,7 +114,7 @@ for round in $(seq "$rounds"); do
   said_memory=$(last said.memory) said_bank=$(last said.bank)
   [ "$said_memory" != null ] && [ "$said_bank" != null ] || failed=1 # A judge that broke off found something it was not made for.
   # Nobody noticed anything: then the machine was not hit either.
-  if [ $failed = 0 ] && { [ $hit = 0 ] || { [ "$how" != move ] && ! jq -e '([.longest_silence_s, .longest_deaf_s] | max) > 0.09' <<< "$said_memory" > /dev/null; }; }; then echo "$how $round: the machine was not hit; not counted"; continue; fi
+  if [ $failed = 0 ] && { [ $hit = 0 ] || { [[ "$how" != move && "$how" != drain ]] && ! jq -e '([.longest_silence_s, .longest_deaf_s] | max) > 0.09' <<< "$said_memory" > /dev/null; }; }; then echo "$how $round: the machine was not hit; not counted"; continue; fi
   jq -nc --arg how "$how" --argjson round "$round" --argjson failed "$failed" --arg cut "$cut" --arg from "$from" --arg to "$(on "$MACHINE_memory")" --arg bank_from "$bank_from" --arg bank_to "$(on "$MACHINE_bank")" \
     --argjson memory "$(jq -c 'if . then del(.marks) else . end' <<< "$said_memory")" --argjson bank "$said_bank" --argjson healed "$healed" \
     '{how:$how,round:$round,failed:$failed,cut:$cut,from:$from,to:$to,bank_from:$bank_from,bank_to:$bank_to,memory:$memory,bank:$bank} + (if $healed then {healed_s:$healed} else {} end)' | tee -a results.jsonl |
