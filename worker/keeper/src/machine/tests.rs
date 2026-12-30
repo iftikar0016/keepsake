@@ -333,3 +333,21 @@ fn an_open_save_is_nothing_to_go_on_from() {
     let given = machine.promise(2, "b", (0, 0), For::Itself).ok().unwrap();
     assert_eq!(given.newest, Some(at(2)));
 }
+
+/// Each turn is twice as long as the one before, but not for a server that was gone, or whose claim came to nothing.
+#[test]
+fn a_server_that_was_gone_makes_no_turn_longer() {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = a_machine(dir.path(), &Arc::default());
+    let times = Times::default();
+    let turn_of = |to: &str, term: u64| {
+        machine.promise(term, to, (0, 0), For::Itself).ok().unwrap();
+        lock(&machine.held).turn.lasts(&times)
+    };
+    assert_eq!(turn_of("b", 2), times.taken);
+    for _ in 0..2 {
+        machine.looked("b", now(), false);
+    }
+    assert_eq!(turn_of("c", 3), times.taken, "b had no turn");
+    assert_eq!(turn_of("b", 4), 2 * times.taken, "c had one");
+}
