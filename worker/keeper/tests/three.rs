@@ -6,7 +6,8 @@
 mod common;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{Shutdown, TcpStream};
+use std::io::{Read, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -1066,6 +1067,208 @@ fn a_keeper_claims_only_while_its_worker_listens() {
     assert!(cluster.client(0).watch().is_ok());
 }
 
+/// A monitor on the server `on`, which is only this connection to one keeper, and is heard. That one is told of these `keepers`.
+fn opens(
+    cluster: &Cluster,
+    image: &Image,
+    keepers: &[Keeper],
+    server: usize,
+    on: &str,
+    term: u64,
+) -> TcpStream {
+    let open = Open {
+        machine: "m".into(),
+        token: "one".into(),
+        term,
+        on: on.into(),
+        keepers: Set::of(keepers),
+        memory: image.memory_runs(),
+        disks: image.disks(),
+    };
+    let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
+    assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
+    stream
+}
+
+/// The machine begins on a, with such a monitor, and has one save, of which `not_a` lacks the copy. b is told of the keepers as
+/// `b_knows` them.
+fn by_hand(cluster: &Cluster, b_knows: &[Keeper], not_a: bool) -> (Image, At, [TcpStream; 3]) {
+    let mut image = Image::new(PAGES, SECTORS);
+    let keepers = cluster.keepers();
+    let begin = Begin {
+        token: "one".into(),
+        keepers: keepers.clone(),
+    };
+    let term = cluster.client(0).claim("m", Some(begin), ms(5000));
+    let term = term.unwrap().term;
+    let mut streams = [0, 1, 2].map(|server| {
+        let keepers = if server == 1 { b_knows } else { &keepers };
+        opens(cluster, &image, keepers, server, "a", term)
+    });
+    for stream in &mut streams {
+        image.pieces(|piece| send(stream, &piece)).unwrap();
+    }
+    let at = At { term, save: 2 };
+    let save = image.save(at, At { term, save: 1 }, 0, 3, 3, &mut Dice(7));
+    for stream in &mut streams[usize::from(not_a)..] {
+        send(stream, &save).unwrap();
+        send(stream, &frame_of_whole(at)).unwrap();
+        assert_eq!(receive(stream).unwrap().0.kind, Kind::Have);
+    }
+    (image, at, streams)
+}
+
+/// The monitor on a ends, and b lacks its last save: whoever claims the machine there has to fetch it.
+fn b_is_behind(cluster: &Cluster, b_knows: &[Keeper]) -> Image {
+    let (mut image, last, mut streams) = by_hand(cluster, b_knows, false);
+    let at = At { save: 3, ..last };
+    let save = image.save(at, last, 0, 3, 3, &mut Dice(8));
+    for server in [0, 2] {
+        send(&mut streams[server], &save).unwrap();
+        assert_eq!(receive(&mut streams[server]).unwrap().0.kind, Kind::Have);
+    }
+    image
+}
+
+/// A way to the keeper at `to` on which an answer waits for `holds`, which is given the question. `over`: whoever asked has the
+/// answer, or wants none any more.
+fn between(
+    to: String,
+    holds: impl Fn(&[u8]) + Send + Sync + 'static,
+    over: impl Fn() + Send + Sync + 'static,
+) -> String {
+    // What a keeper says to prove itself comes before any answer.
+    const PROOF: u64 = 4 + 32 + 32;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let does = Arc::new((holds, over));
+    spawn(move || {
+        for mut asks in listener.incoming().flatten() {
+            let Ok(mut answers) = TcpStream::connect(&to) else {
+                continue;
+            };
+            let question = Arc::<Mutex<Vec<u8>>>::default();
+            let (mut from, mut into) = (asks.try_clone().unwrap(), answers.try_clone().unwrap());
+            let (said, of) = (question.clone(), does.clone());
+            spawn(move || {
+                let mut part = [0; 4096];
+                while let Ok(length @ 1..) = from.read(&mut part) {
+                    said.lock().unwrap().extend_from_slice(&part[..length]);
+                    if into.write_all(&part[..length]).is_err() {
+                        break;
+                    }
+                }
+                let _ = into.shutdown(Shutdown::Both);
+                (of.1)();
+            });
+            let of = does.clone();
+            spawn(move || {
+                let mut first = [0; 1];
+                let _ = std::io::copy(&mut (&mut answers).take(PROOF), &mut asks);
+                if answers.read_exact(&mut first).is_ok() {
+                    let question = question.lock().unwrap().clone();
+                    (of.0)(&question);
+                    let _ = asks.write_all(&first);
+                    let _ = std::io::copy(&mut answers, &mut asks);
+                }
+                let _ = asks.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    at
+}
+
+fn is_fetch(question: &[u8]) -> bool {
+    question.windows(7).any(|word| word == b"\"fetch\"")
+}
+
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < ms(15_000), "never {what}");
+        sleep(ms(1));
+    }
+}
+
+/// b claims the machine, and what it has to fetch for that takes longer than its turn. c goes on meanwhile, and b does not take
+/// the machine back from there.
+#[test]
+fn a_claim_that_takes_longer_than_its_turn_leaves_the_machine_where_it_is() {
+    let root = Root::default();
+    let options = ["--half-mb", "2", "--started-ms", "0", "--taken-ms", "1000"];
+    let cluster = Servers::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let fetches = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+    let mut b_knows = cluster.keepers();
+    let of = fetches.clone();
+    let holds = move |question: &[u8]| {
+        if is_fetch(question) {
+            of.0.store(true, Ordering::Release);
+            while !of.1.load(Ordering::Acquire) {
+                sleep(ms(1));
+            }
+        }
+    };
+    b_knows[2].at = between(cluster.at(2), holds, || ());
+    let image = b_is_behind(&cluster, &b_knows);
+    cluster.servers[0].lock().unwrap().kill();
+    let b = cluster.client(1);
+    let claim = spawn(move || b.claim("m", None, ms(30_000)));
+    until("b fetches", || fetches.0.load(Ordering::Acquire));
+
+    let gone = cluster.client(2).watch().unwrap().hear().unwrap();
+    let claimed = cluster.client(2).claim("m", None, ms(5000)).unwrap();
+    assert_eq!((gone.term, claimed.term), (3, 3));
+    let keepers = cluster.keepers();
+    let _streams = [1, 2].map(|server| {
+        let mut stream = opens(&cluster, &image, &keepers, server, "c", 3);
+        send(&mut stream, &frame(Kind::Beat, 3, &[])).unwrap();
+        stream
+    });
+    fetches.1.store(true, Ordering::Release);
+    let claim = claim.join().unwrap().map(|claimed| claimed.term);
+    assert!(claim.is_err(), "b took it back: {claim:?}");
+    for server in [1, 2] {
+        let state = &cluster.client(server).state().unwrap()[0];
+        let promised = (state.promised, state.promised_to.as_str());
+        assert_eq!((promised, state.connected), ((3, "c"), true));
+    }
+}
+
+/// c promised a later term than the others know, and says so only once a, which is enough, promised b the one it asked for. c
+/// would refuse a monitor of that term, so none is to be started.
+#[test]
+fn a_refusal_that_comes_after_enough_promised_counts_too() {
+    let root = Root::default();
+    let options = ["--half-mb", "2", "--started-ms", "0"];
+    let cluster = Servers::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let fetching = Arc::new(AtomicBool::new(false));
+    let heard = Arc::new(AtomicUsize::new(0));
+    let mut b_knows = cluster.keepers();
+    let (of, c_said) = (fetching.clone(), heard.clone());
+    // Asked whether it would, and then to do it: b has both answers before it has what it fetches.
+    let holds = move |question: &[u8]| {
+        if is_fetch(question) {
+            of.store(true, Ordering::Release);
+            until("b hears c", || c_said.load(Ordering::Acquire) >= 2);
+        }
+    };
+    b_knows[0].at = between(cluster.at(0), holds, || ());
+    let holds = move |_: &[u8]| until("b fetches", || fetching.load(Ordering::Acquire));
+    let over = move || {
+        heard.fetch_add(1, Ordering::AcqRel);
+    };
+    b_knows[2].at = between(cluster.at(2), holds, over);
+    let image = b_is_behind(&cluster, &b_knows);
+    assert_eq!(ask(&cluster.at(2), &promise(40, "a")).0, Kind::Answer);
+
+    let claimed = cluster.client(1).claim("m", None, ms(30_000)).unwrap();
+    assert!(claimed.term > 40, "claimed in term {}", claimed.term);
+    assert_eq!(claimed.at.save, 3);
+    opens(&cluster, &image, &b_knows, 2, "b", claimed.term);
+}
+
 /// A server goes down just as it goes on with a machine, before its monitor says a word: with `opened`, one did open the machine,
 /// and nobody closed its connection. The others don't wait for it as long as for a server that is getting the machine ready, also
 /// if the first of them has no copy of the machine yet.
@@ -1074,44 +1277,14 @@ fn goes_down_before_it_speaks(opened: bool, all_have_it: bool) {
     let options = ["--half-mb", "2", "--started-ms", "0", "--closed-ms", "5000"];
     let cluster = Servers::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
-    let mut image = Image::new(PAGES, SECTORS);
-    let (memory, disks) = (image.memory_runs(), image.disks());
-    let opens = |server: usize, on: &str, term: u64| {
-        let open = Open {
-            machine: "m".into(),
-            token: "one".into(),
-            term,
-            on: on.into(),
-            keepers: Set::of(&cluster.keepers()),
-            memory: memory.clone(),
-            disks: disks.clone(),
-        };
-        let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
-        assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
-        stream
-    };
-    let begin = Begin {
-        token: "one".into(),
-        keepers: cluster.keepers(),
-    };
-    let term = cluster.client(0).claim("m", Some(begin), ms(5000));
-    let term = term.unwrap().term;
-    let mut streams = [0, 1, 2].map(|server| opens(server, "a", term));
-    for stream in &mut streams {
-        image.pieces(|piece| send(stream, &piece)).unwrap();
-    }
-    let at = At { term, save: 2 };
-    let save = image.save(at, At { term, save: 1 }, 0, 3, 3, &mut Dice(7));
-    for stream in &mut streams[usize::from(!all_have_it)..] {
-        send(stream, &save).unwrap();
-        send(stream, &frame_of_whole(at)).unwrap();
-        assert_eq!(receive(stream).unwrap().0.kind, Kind::Have);
-    }
+    let keepers = cluster.keepers();
+    let (image, _, streams) = by_hand(&cluster, &keepers, !all_have_it);
     let mut watch = cluster.client(2).watch().unwrap();
     drop(streams);
 
     let claimed = cluster.client(1).claim("m", None, ms(5000)).unwrap();
-    let _streams = opened.then(|| [0, 2].map(|server| opens(server, "b", claimed.term)));
+    let opens = |server| opens(&cluster, &image, &keepers, server, "b", claimed.term);
+    let _streams = opened.then(|| [0, 2].map(opens));
     let promised = |server: usize| {
         let state = &cluster.client(server).state().unwrap()[0];
         (state.promised, state.promised_to.clone())

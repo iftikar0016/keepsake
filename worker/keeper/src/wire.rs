@@ -1185,18 +1185,23 @@ mod tests {
                 })
                 .collect()
         };
-        let read = |changes: Changes| {
-            let bytes = save(1, &SaveHead::default(), b"", &[changes], &[], &[]);
+        let read = |(changes, says): (Changes, u32)| {
+            let at = HEAD + SAVE_HEAD + changes.heads.len() * 16;
+            let mut bytes = save(1, &SaveHead::default(), b"", &[changes], &[], &[]);
+            bytes[at..at + 4].copy_from_slice(&says.to_le_bytes());
             let read = Save::read(&bytes[HEAD..]).map(|_| ());
             let unpacked = Save::read(&bytes[HEAD..])
                 .and_then(|save| save.blocks().try_for_each(|block| block.map(drop)));
             (read.is_ok(), unpacked.is_ok())
         };
         let data = lz4_flex::block::compress(&[7; 4 * PAGE]);
-        let lies = |count: u64, says: u32, data: &[u8]| Changes {
-            heads: pages(count),
-            chunks: data.to_vec(),
-            blocks: vec![(says, data.len() as u32)],
+        let lies = |count: u64, says: u32, data: &[u8]| {
+            let changes = Changes {
+                heads: pages(count),
+                chunks: data.to_vec(),
+                blocks: vec![(count as u32, data.len() as u32)],
+            };
+            (changes, says)
         };
         assert_eq!(read(lies(4, 4, &data)), (true, true));
         assert_eq!(read(lies(5, 5, &data)), (true, false), "a page more");
@@ -1216,6 +1221,25 @@ mod tests {
             (false, false),
             "too large"
         );
+    }
+
+    /// No fewer heads get there: each says less than 2^41 bytes.
+    #[test]
+    fn writes_that_add_up_past_the_end_of_all_numbers_are_none() {
+        let sectors = |all: u64| {
+            let heads = all.div_ceil(u64::from(u32::MAX)) as usize;
+            let mut body = vec![0; SAVE_HEAD + heads * 16];
+            body[52..56].copy_from_slice(&(heads as u32).to_le_bytes());
+            let mut left = all;
+            for head in body[SAVE_HEAD..].as_chunks_mut::<16>().0 {
+                let some = left.min(u64::from(u32::MAX)) as u32;
+                head[8..12].copy_from_slice(&some.to_le_bytes());
+                left -= u64::from(some);
+            }
+            Save::read(&body).is_ok()
+        };
+        assert!(sectors(0), "a save without any");
+        assert!(!sectors(1 << (64 - SECTOR.ilog2())), "2^64 bytes are none");
     }
 
     #[test]
