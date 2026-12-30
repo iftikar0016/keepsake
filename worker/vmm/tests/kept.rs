@@ -1922,14 +1922,21 @@ async fn asks<A: prost::Message + Default>(
     method: &str,
     asked: impl prost::Message,
 ) -> Result<Vec<A>, tonic::Status> {
-    let said = CallRequest {
-        method: method.to_owned(),
-        said: Some(Characters {
-            bytes: asked.encode_to_vec(),
-        }),
-    };
+    // As workers pass a call on.
+    let said = [
+        CallRequest {
+            method: method.to_owned(),
+            said: None,
+        },
+        CallRequest {
+            method: String::new(),
+            said: Some(Characters {
+                bytes: asked.encode_to_vec(),
+            }),
+        },
+    ];
     let mut client = monitor.client.clone();
-    let mut answers = client.call(tokio_stream::once(said)).await?.into_inner();
+    let mut answers = client.call(tokio_stream::iter(said)).await?.into_inner();
     let mut all = Vec::new();
     while let Some(answer) = answers.message().await? {
         all.push(A::decode(answer.bytes.as_slice()).unwrap());
