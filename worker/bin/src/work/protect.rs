@@ -1015,7 +1015,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Before the first processor of a machine taken over runs here: its open connections are known here, and what is sent
     /// to it comes here. A connection answered before would be dropped as one nobody opened.
-    pub(super) fn point_here(self: &Arc<Self>, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+    pub(super) fn point_here(
+        self: &Arc<Self>,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
         let nets = self.nets_of(id, wanted);
         // Left there: a start that fails is tried again.
         let told = self.noted_flows(id);
