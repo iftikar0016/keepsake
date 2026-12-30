@@ -7,8 +7,9 @@ mod common;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
+use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
 
@@ -247,12 +248,15 @@ impl Monitor {
         spawn(move || {
             let mut dice = Dice(claimed.term * 77 + 5);
             while !of.over() {
-                sleep(ms(10));
+                // It does not run far ahead of its keepers, as the real one does not: this test keeps all of the machine for each
+                // save. But a full copy ends only a few saves later.
+                let far = of.now.lock().unwrap().at.save > of.confirmed() + 50;
+                sleep(ms(if far { 200 } else { 10 }));
                 of.thaws();
+                let mut now = of.now.lock().unwrap();
                 if of.quiet.load(Ordering::Acquire) {
                     continue;
                 }
-                let mut now = of.now.lock().unwrap();
                 let after = now.at;
                 let at = At {
                     term: claimed.term,
@@ -286,7 +290,7 @@ impl Monitor {
     }
 
     fn thaws(&self) {
-        while self.frozen.load(Ordering::Acquire) {
+        while self.frozen.load(Ordering::Acquire) && !self.over() {
             sleep(ms(1));
         }
     }
@@ -499,12 +503,17 @@ struct Cluster {
     slow: AtomicU64,
     /// Whether one can start there at all.
     broken: [AtomicBool; 4],
+    /// The test is over: no monitor starts any more.
+    over: AtomicBool,
 }
 
-impl Cluster {
-    fn new(root: &std::path::Path, options: &[&str]) -> Arc<Self> {
+/// A test's servers, which end with it. The threads that play their workers have them too, and never let go of them.
+struct Servers(Arc<Cluster>);
+
+impl Servers {
+    fn new(root: &std::path::Path, options: &[&str]) -> Self {
         let servers = NAMES.map(|name| Server::new(root, name, free_port(), options));
-        Arc::new(Self {
+        Self(Arc::new(Cluster {
             world: Arc::default(),
             servers: servers.map(Mutex::new).into(),
             up: (0..4).map(|_| AtomicBool::new(true)).collect(),
@@ -513,9 +522,34 @@ impl Cluster {
             placed: AtomicUsize::new(0),
             slow: AtomicU64::new(0),
             broken: Default::default(),
-        })
+            over: AtomicBool::new(false),
+        }))
     }
+}
 
+impl Deref for Servers {
+    type Target = Arc<Cluster>;
+
+    fn deref(&self) -> &Arc<Cluster> {
+        &self.0
+    }
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::Release);
+        for server in &self.servers {
+            let server = server.lock();
+            server.unwrap_or_else(PoisonError::into_inner).kill();
+        }
+        let monitors = self.monitors.lock();
+        for monitor in monitors.unwrap_or_else(PoisonError::into_inner).iter() {
+            monitor.kill();
+        }
+    }
+}
+
+impl Cluster {
     fn at(&self, server: usize) -> String {
         self.servers[server].lock().unwrap().at.clone()
     }
@@ -526,32 +560,22 @@ impl Cluster {
         server.wait();
     }
 
-    /// Each server has a worker that goes on with whatever its keeper claims.
+    /// Each of the first three servers has a worker that goes on with whatever its keeper claims.
     fn works(self: &Arc<Self>) {
-        for server in 0..3 {
-            let of = self.clone();
-            spawn(move || {
-                loop {
-                    let client = of.client(server);
-                    if let Ok(mut watch) = client.watch() {
-                        while let Ok(_gone) = watch.hear() {
-                            of.run(server);
-                        }
-                    }
-                    sleep(ms(20));
-                }
-            });
-        }
+        self.work(0..3);
     }
 
-    /// All four servers start, each with such a worker, until nobody is listening any more.
-    fn all_work(self: &Arc<Self>) -> Arc<AtomicBool> {
-        let listening = Arc::new(AtomicBool::new(true));
-        for server in 0..4 {
-            self.start(server);
-            let (of, listening) = (self.clone(), listening.clone());
+    /// All four servers start, each with such a worker.
+    fn all_work(self: &Arc<Self>) {
+        (0..4).for_each(|server| self.start(server));
+        self.work(0..4);
+    }
+
+    fn work(self: &Arc<Self>, servers: Range<usize>) {
+        for server in servers {
+            let of = self.clone();
             spawn(move || {
-                while listening.load(Ordering::Acquire) {
+                while !of.over.load(Ordering::Acquire) {
                     let client = of.client(server);
                     if let Ok(mut watch) = client.watch() {
                         while let Ok(_gone) = watch.hear() {
@@ -562,7 +586,6 @@ impl Cluster {
                 }
             });
         }
-        listening
     }
 
     /// The machine begins to be kept, and runs on the first server.
@@ -598,6 +621,8 @@ impl Cluster {
         // What one claim hands out goes with the next one of the same server.
         let _one = self.claiming[server].lock().unwrap();
         self.placed.store(server, Ordering::Release);
+        // As a worker does, it tries again for as long as the machine is to run here.
+        let mut waits = [100, 300].into_iter();
         let claimed = loop {
             let claimed = self
                 .client(server)
@@ -610,13 +635,15 @@ impl Cluster {
             if !self.broken[server].load(Ordering::Acquire) {
                 break claimed;
             }
-            // It tries again for as long as the machine is to run here.
-            sleep(ms(50));
+            sleep(ms(waits.next().unwrap_or(1000)));
             if self.placed.load(Ordering::Acquire) != server {
                 return;
             }
         };
         let mut monitors = self.monitors.lock().unwrap();
+        if self.over.load(Ordering::Acquire) {
+            return;
+        }
         // This server's own one is dead before the next one starts.
         for monitor in monitors.iter().filter(|monitor| monitor.server == server) {
             monitor.kill();
@@ -681,7 +708,7 @@ impl Cluster {
 }
 
 /// The machine's server is lost, and `taken` is how long the others wait for the first one that claimed it.
-fn loses_a(taken: &str, before: impl Fn(&Cluster)) -> (Arc<Cluster>, Root, Duration) {
+fn loses_a(taken: &str, before: impl Fn(&Cluster)) -> (Root, Servers, Duration) {
     let root = Root::default();
     let options = [
         ["--half-mb", "2"],
@@ -689,7 +716,7 @@ fn loses_a(taken: &str, before: impl Fn(&Cluster)) -> (Arc<Cluster>, Root, Durat
         ["--started-ms", "1000"],
         ["--taken-ms", taken],
     ];
-    let cluster = Cluster::new(root.path(), &options.concat());
+    let cluster = Servers::new(root.path(), &options.concat());
     (0..3).for_each(|server| cluster.start(server));
     cluster.works();
     cluster.begin("one");
@@ -699,13 +726,13 @@ fn loses_a(taken: &str, before: impl Fn(&Cluster)) -> (Arc<Cluster>, Root, Durat
     cluster.servers[0].lock().unwrap().kill();
     cluster.kill_monitors(0);
     let time = cluster.goes_on("its server was lost");
-    (cluster, root, time)
+    (root, cluster, time)
 }
 
 /// b, which is first in line, claims it again and again and never gets a monitor to run. It has its turn, and then c has.
 #[test]
 fn a_server_that_cannot_start_it_keeps_nobody_else_from_it() {
-    let (_cluster, _root, time) = loses_a("1000", |cluster| {
+    let (_root, _cluster, time) = loses_a("1000", |cluster| {
         cluster.broken[1].store(true, Ordering::Release);
     });
     println!("c goes on with it after {time:?}");
@@ -714,7 +741,7 @@ fn a_server_that_cannot_start_it_keeps_nobody_else_from_it() {
 /// Each server needs longer to start it than the others wait at first. They do not take it from each other for ever.
 #[test]
 fn servers_that_need_long_to_start_it_get_the_time() {
-    let (_cluster, _root, time) = loses_a("400", |cluster| {
+    let (_root, _cluster, time) = loses_a("400", |cluster| {
         cluster.slow.store(1000, Ordering::Release);
     });
     println!("it goes on after {time:?}");
@@ -802,7 +829,7 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
         "--started-ms",
         "1500",
     ];
-    let cluster = Cluster::new(root.path(), &options);
+    let cluster = Servers::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     cluster.works();
     cluster.begin("secret");
@@ -1013,7 +1040,7 @@ fn promise(term: u64, to: &str) -> Ask {
 fn a_keeper_claims_only_while_its_worker_listens() {
     let root = Root::default();
     let options = ["--half-mb", "2", "--closed-ms", "100", "--started-ms", "0"];
-    let cluster = Cluster::new(root.path(), &options);
+    let cluster = Servers::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     let monitor = cluster.begin("one");
     cluster.goes_on("the beginning");
@@ -1045,7 +1072,7 @@ fn a_keeper_claims_only_while_its_worker_listens() {
 fn goes_down_before_it_speaks(opened: bool, all_have_it: bool) {
     let root = Root::default();
     let options = ["--half-mb", "2", "--started-ms", "0", "--closed-ms", "5000"];
-    let cluster = Cluster::new(root.path(), &options);
+    let cluster = Servers::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     let mut image = Image::new(PAGES, SECTORS);
     let (memory, disks) = (image.memory_runs(), image.disks());
@@ -1123,7 +1150,7 @@ fn nor_while_a_keeper_has_no_copy_yet() {
 fn a_machine_that_no_keeper_has_yet_is_claimed_by_none() {
     let root = Root::default();
     let options = ["--half-mb", "2", "--started-ms", "0", "--taken-ms", "100"];
-    let cluster = Cluster::new(root.path(), &options);
+    let cluster = Servers::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     let _workers = [0, 1, 2].map(|server| cluster.client(server).watch().unwrap());
     let begin = Begin {
@@ -1177,7 +1204,7 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
     for time in ["--silence-ms", "--closed-ms", "--taken-ms", "--started-ms"] {
         options.extend([time, never]);
     }
-    let cluster = Cluster::new(root.path(), &options);
+    let cluster = Servers::new(root.path(), &options);
     let restart = |servers: &[usize]| {
         (0..3).for_each(|server| cluster.servers[server].lock().unwrap().kill());
         servers.iter().for_each(|server| cluster.start(*server));
@@ -1247,7 +1274,7 @@ fn what_a_claim_was_answered_is_not_said_again() {
     for time in ["--silence-ms", "--closed-ms", "--taken-ms", "--started-ms"] {
         options.extend([time, never]);
     }
-    let cluster = Cluster::new(root.path(), &options);
+    let cluster = Servers::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     let first = cluster.begin("one");
     cluster.goes_on("the beginning");
@@ -1305,7 +1332,7 @@ fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
     for time in ["--silence-ms", "--closed-ms", "--started-ms"] {
         options.extend([time, "1500"]);
     }
-    let cluster = Cluster::new(root.path(), &options);
+    let cluster = Servers::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     cluster.works();
     cluster.begin("one");
@@ -1361,7 +1388,7 @@ fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
 #[test]
 fn what_a_keeper_has_of_an_earlier_protection_is_cleared_and_nothing_else() {
     let root = Root::default();
-    let cluster = Cluster::new(root.path(), &["--half-mb", "2"]);
+    let cluster = Servers::new(root.path(), &["--half-mb", "2"]);
     (0..3).for_each(|server| cluster.start(server));
     cluster.world.begins_anew();
     let monitor = cluster.begin("one");
@@ -1413,7 +1440,7 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         "--started-ms",
         never,
     ];
-    let cluster = Cluster::new(root.path(), &options);
+    let cluster = Servers::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     let kill = |server: usize| cluster.servers[server].lock().unwrap().kill();
     let claim = |server: usize| cluster.client(server).claim("m", None, ms(10_000));
@@ -1437,7 +1464,6 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
     // The last save, confirmed by all that are there.
     let last = |monitor: &Monitor| {
         monitor.quiet.store(true, Ordering::Release);
-        sleep(ms(50));
         let at = monitor.now.lock().unwrap().at;
         let start = Instant::now();
         while monitor.confirmed() < at.save {
@@ -1652,7 +1678,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
         "--started-ms",
         never,
     ];
-    let cluster = Cluster::new(root.path(), &options);
+    let cluster = Servers::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     let monitor = cluster.begin("one");
     cluster.goes_on("the beginning");
@@ -1851,8 +1877,8 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
         ["--taken-ms", "1500"],
         ["--started-ms", "1000"],
     ];
-    let cluster = Cluster::new(root.path(), &options.concat());
-    let listening = cluster.all_work();
+    let cluster = Servers::new(root.path(), &options.concat());
+    cluster.all_work();
     cluster.begin("one");
     cluster.goes_on("the start");
     let stop = |server: usize| {
@@ -1977,7 +2003,6 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
         assert!(start.elapsed() < ms(10_000), "{what}: {run:?}");
         sleep(ms(5));
     }
-    listening.store(false, Ordering::Release);
 }
 
 /// The keepers of a machine that runs on a change from a, b and c to a, b and d, and stop where it takes two of both.
@@ -2006,8 +2031,8 @@ fn a_claim_that_comes_to_nothing_changes_nothing() {
         ["--closed-ms", "300"],
         ["--taken-ms", "30000"],
     ];
-    let cluster = Cluster::new(root.path(), &options.concat());
-    let listening = cluster.all_work();
+    let cluster = Servers::new(root.path(), &options.concat());
+    cluster.all_work();
     let monitor = cluster.begin("one");
     cluster.goes_on("the start");
     stops_at_both(&cluster, &monitor);
@@ -2026,14 +2051,13 @@ fn a_claim_that_comes_to_nothing_changes_nothing() {
     let took = cluster.goes_on("a is back");
     println!("it goes on {took:?} after a is back");
     assert!(took < ms(10_000), "{took:?}");
-    listening.store(false, Ordering::Release);
 }
 
 /// Two servers claim the machine at the same moment: each promises the term to the other one, neither can have it, and the
 /// machine's own server is lost.
 #[test]
 fn two_that_promised_it_to_each_other_do_not_wait_for_each_other() {
-    let (_cluster, _root, took) = loses_a("30000", |cluster| {
+    let (_root, _cluster, took) = loses_a("30000", |cluster| {
         for (server, to) in [(1, "c"), (2, "b")] {
             // On a busy computer one of them may have claimed it by then, and says no. Then it goes on too.
             ask(&cluster.at(server), &promise(2, to));
@@ -2053,7 +2077,7 @@ fn a_claim_goes_above_all_that_was_promised() {
         // Nobody here starts a monitor again that was refused, as a worker would.
         ["--taken-ms", "1000"],
     ];
-    let cluster = Cluster::new(root.path(), &options.concat());
+    let cluster = Servers::new(root.path(), &options.concat());
     (0..3).for_each(|server| cluster.start(server));
     cluster.works();
     cluster.begin("one");
@@ -2089,8 +2113,8 @@ fn what_a_failed_claim_was_promised_keeps_nobody_from_a_machine_whose_keepers_ch
             ["--line-ms", "400"],
             ["--taken-ms", taken],
         ];
-        let cluster = Cluster::new(root.path(), &options.concat());
-        let listening = cluster.all_work();
+        let cluster = Servers::new(root.path(), &options.concat());
+        cluster.all_work();
         let monitor = cluster.begin("one");
         cluster.goes_on("the start");
         if out_of_reach {
@@ -2128,7 +2152,6 @@ fn what_a_failed_claim_was_promised_keeps_nobody_from_a_machine_whose_keepers_ch
         let took = cluster.goes_on("the server was lost as the keepers changed");
         println!("c out of b's reach: {out_of_reach}: it goes on after {took:?}");
         assert_eq!(cluster.running(), Some(if out_of_reach { 3 } else { 1 }));
-        listening.store(false, Ordering::Release);
     }
 }
 
