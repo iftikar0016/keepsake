@@ -1119,6 +1119,29 @@ fn one_that_only_comes_forgets_the_machine_too_as_its_protection_ends() {
     }
 }
 
+/// The third keeper may be slow to forget the machine, and claim it meanwhile. It refuses then, and that ends nothing: the
+/// machine runs on unprotected. This whole program would end.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn who_refuses_once_two_forgot_ends_nothing() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside(directory.path(), &Arc::default());
+    let keepers = &outside.keepers;
+    let (mut running, subject) = Running::new(None, None, &outside, 74);
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, keepers)).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    running.stops();
+    saver.last(LAST).expect("all of it is confirmed");
+    keepers[2].remembers.store(true, Ordering::Release);
+    saver.forget().expect("two forget it");
+    drop(saver);
+    keepers[2].has().promised = 2;
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(keepers[2].has().forgot, 0, "it refused");
+    nothing_wrong(&outside);
+}
+
 /// The end of being kept, as `Vm::unprotect` does it. While two keepers don't forget the machine it goes on protected, and
 /// one that did gets all of it again.
 #[test]

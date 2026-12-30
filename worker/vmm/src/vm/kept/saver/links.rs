@@ -167,6 +167,8 @@ struct Talk {
     /// The keepers are asked to forget the machine: until it is known whether they did, no save is taken and no connection
     /// opened.
     forgetting: bool,
+    /// Those that did.
+    forgot: Vec<String>,
     /// Whether what the machine does now is an attempt.
     trying: Trying,
     /// The save that the last attempt counts by.
@@ -202,6 +204,14 @@ impl Talk {
     /// Rule 1: a save is confirmed once two of the three keepers have it.
     fn two_have(&self) -> u64 {
         rules::confirmed(&self.keepers, |name| self.have(name))
+    }
+
+    /// Whether enough keepers forgot the machine: it is protected no more.
+    fn is_forgotten(&self) -> bool {
+        self.forgetting
+            && rules::enough(&self.keepers, |name| {
+                self.forgot.iter().any(|it| it == name)
+            })
     }
 
     /// Takes the next step to other keepers, if it is time for one, and says whether it did. From then on others count.
@@ -364,6 +374,7 @@ impl Links {
                 over: Over::Not,
                 closing: None,
                 forgetting: false,
+                forgot: Vec::new(),
                 trying: Trying::Not,
                 closed: 0,
                 waiting: VecDeque::new(),
@@ -751,46 +762,51 @@ impl Links {
             let _taking = lock(&self.taking);
             let mut talk = lock(&self.talk);
             talk.forgetting = true;
+            talk.forgot.clear();
             (talk.taken, talk.keepers.clone())
         };
         let until = Instant::now() + within;
-        let (tell, told) = std::sync::mpsc::channel();
         for keeper in keepers.all().cloned() {
-            let (links, tell) = (self.clone(), tell.clone());
+            let links = self.clone();
             // Not waited for: whichever two are first will do.
             std::thread::spawn(move || {
                 loop {
                     match links.ask_to_forget(&keeper, at, true) {
-                        Ok(()) => return tell.send(keeper.name),
+                        Ok(()) => return links.forgot(keeper.name, at),
                         Err(error) if Instant::now() + PAUSE >= until => {
                             tracing::warn!(keeper = %keeper.name, "a keeper does not forget the machine: {error:#}");
-                            return Ok(());
+                            return;
                         }
                         Err(_) => std::thread::sleep(PAUSE),
                     }
                 }
             });
         }
-        drop(tell);
-        let left = || until.saturating_duration_since(Instant::now());
-        let mut forgot = Vec::new();
-        let enough = |forgot: &[String]| {
-            rules::enough(&keepers, |name| forgot.iter().any(|forgot| forgot == name))
-        };
-        while !enough(&forgot)
-            && let Ok(keeper) = told.recv_timeout(left())
-        {
-            forgot.push(keeper);
+        let mut talk = lock(&self.talk);
+        while !talk.is_forgotten() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                talk.forgetting = false;
+                drop(talk);
+                self.wake();
+                return false;
+            }
+            talk = self.wait(&self.moved, talk, left);
         }
-        let two = enough(&forgot);
-        if two {
-            self.tells_coming(within);
-            self.cut();
-        } else {
-            lock(&self.talk).forgetting = false;
-            self.wake();
+        drop(talk);
+        self.tells_coming(within);
+        self.cut();
+        true
+    }
+
+    /// `keeper` forgot the machine as of `at`. It counts at once: what the third one refuses from then on ends nothing.
+    fn forgot(&self, keeper: String, at: At) {
+        let mut talk = lock(&self.talk);
+        // Too late, or asked for by a `forget` that came to nothing.
+        if talk.forgetting && talk.taken == at {
+            talk.forgot.push(keeper);
+            self.moved.notify_all();
         }
-        two
     }
 
     /// It is over, and the one that was to become a keeper has some of the machine too. Left with that, it would refuse the
@@ -830,13 +846,27 @@ impl Links {
             .call(&mut stream, &wire::says(Kind::Ask, 0, &ask))?;
         let (head, body) = hear(&mut stream).context("no answer")?;
         if head.kind == Kind::Refused && counts {
-            refused(&keeper.name, &body);
+            return Err(self.refused(&keeper.name, &body));
         }
         anyhow::ensure!(head.kind == Kind::Answer, "it answered {:?}", head.kind);
         match wire::said(&body)? {
             wire::Answer::Dropped => Ok(()),
             other => anyhow::bail!("it answered {other:?}"),
         }
+    }
+
+    /// Rule 5: another vmm runs the machine now, or will, and this one ends. Not once enough forgot it: the machine may run on
+    /// unprotected, or protected anew, whatever a keeper that was slow to forget it promised since.
+    fn refused(&self, keeper: &str, body: &[u8]) -> anyhow::Error {
+        let why = wire::said::<wire::Refused>(body).map_or_else(
+            |error| error.to_string(),
+            |it| format!("term {} is {}'s: {}", it.term, it.to, it.why),
+        );
+        let talk = lock(&self.talk);
+        if !talk.is_forgotten() {
+            superseded(keeper, &why);
+        }
+        anyhow::anyhow!("it refused, but enough forgot it: {why}")
     }
 
     /// Whether the machine only begins to be protected: every save of it is open.
@@ -1086,7 +1116,7 @@ impl Links {
         let (head, body) = hear(&mut stream).context("no answer")?;
         let newest = match head.kind {
             Kind::Opened => wire::said::<wire::Opened>(&body)?.newest,
-            Kind::Refused => refused(&keeper.name, &body),
+            Kind::Refused => return Err(self.refused(&keeper.name, &body)),
             other => anyhow::bail!("it answered {other:?}"),
         };
         lock(&self.talk).links[index].wrote = open.keepers.date();
@@ -1160,7 +1190,7 @@ impl Links {
             let (head, body) = hear(stream)?;
             match head.kind {
                 Kind::Have => self.has(index, head.number),
-                Kind::Refused => refused(keeper, &body),
+                Kind::Refused => return Err(self.refused(keeper, &body)),
                 Kind::Set => {
                     let mut talk = lock(&self.talk);
                     let wrote = &mut talk.links[index].wrote;
@@ -1432,15 +1462,6 @@ fn gives_up_after(stream: &TcpStream, time: Duration) -> std::io::Result<()> {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
-}
-
-/// Rule 5: another vmm runs the machine now, or will.
-fn refused(keeper: &str, body: &[u8]) -> ! {
-    let why = wire::said::<wire::Refused>(body).map_or_else(
-        |error| error.to_string(),
-        |it| format!("term {} is {}'s: {}", it.term, it.to, it.why),
-    );
-    superseded(keeper, &why)
 }
 
 /// Rule 5: this vmm ends here and now. Nothing more is let go or written down,
