@@ -213,6 +213,24 @@ static void fill(void) {
     }
 }
 
+// "packs" on the kernel's command line: now and then much changes at once that takes little room once it is packed.
+static void packs(void) {
+    char line[1024] = {0};
+    int file = open("/proc/cmdline", O_RDONLY);
+    if (read(file, line, sizeof line - 1) < 0) broken("cmdline", 0, 0);
+    if (!strstr(line, "packs")) return;
+    size_t many = (2 << 20) / 8;
+    uint64_t *place = mmap(0, many * 8, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (place == MAP_FAILED) broken("words", many, 0);
+    for (uint64_t turn = 0;; turn++) {
+        for (size_t i = 0; i < many; i++) {
+            if (turn && place[i] != turn * 1000003 + i / 32) broken("words", i, turn);
+            place[i] = (turn + 1) * 1000003 + i / 32;
+        }
+        usleep(20000 + mix(turn) % 100000);
+    }
+}
+
 // "pairs" on the kernel's command line: two programs on each processor that never sleep and go nowhere else. One of them, or
 // what took its place for a moment, runs whenever the machine is saved.
 static int pairs(void) {
@@ -279,6 +297,10 @@ int main(int count, char **words) {
     }
     if (!fork()) {
         fill();
+        return 0;
+    }
+    if (!fork()) {
+        packs();
         return 0;
     }
     // Our own init beside it, where the test gave it one: it runs commands.

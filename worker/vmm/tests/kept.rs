@@ -108,11 +108,11 @@ impl Monitor {
     }
 }
 
-/// Three taps as workers set them up, as if on three servers of one network, gone with the test's last thread and program.
+/// Taps as workers set them up, as if on as many servers of one network, gone with the test's last thread and program.
 struct Net;
 
 const BRIDGE: &str = "vxkept";
-const TAPS: [&str; 3] = ["vxkept0", "vxkept1", "vxkept2"];
+const TAPS: [&str; 4] = ["vxkept0", "vxkept1", "vxkept2", "vxkept3"];
 
 fn ip(arguments: &str) -> bool {
     let done = Command::new("ip").args(arguments.split(' ')).output();
@@ -244,6 +244,8 @@ struct Try {
     one_past: bool,
     /// What the keepers are told besides: what is said last counts.
     told: Vec<String>,
+    /// The same for the guest: words on its kernel's command line.
+    asked: &'static str,
 }
 
 impl Try {
@@ -265,6 +267,7 @@ impl Try {
             watched: false,
             one_past: false,
             told: Vec::new(),
+            asked: "",
             dir,
             net: Net::new(),
         };
@@ -477,7 +480,7 @@ impl Try {
         Fittings {
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel: kernel(),
-                command_line: format!("{COMMAND_LINE} fill={}", self.fill),
+                command_line: format!("{COMMAND_LINE} fill={} {}", self.fill, self.asked),
                 initramfs: Some(self.archive.display().to_string()),
             })),
             taps: vec![Tap {
