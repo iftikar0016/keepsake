@@ -420,7 +420,9 @@ impl Vm {
         })?;
         std::thread::spawn(|| {
             std::thread::sleep(UNCLAIMED);
-            tracing::error!("nobody claimed the machine that was handed over: one of its keepers goes on with it");
+            tracing::error!(
+                "nobody claimed the machine that was handed over: one of its keepers goes on with it"
+            );
             std::process::exit(1);
         });
         Ok(())

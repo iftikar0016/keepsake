@@ -72,7 +72,9 @@ impl World {
     fn goes_on(&self, term: u64, from: At) {
         let mut bases = self.bases.lock().unwrap();
         if let Some(before) = bases.insert(term, from) {
-            self.fail(format!("term {term} goes on from {before:?}, and again from {from:?}"));
+            self.fail(format!(
+                "term {term} goes on from {before:?}, and again from {from:?}"
+            ));
         }
         self.checks(&bases, &self.of_term.lock().unwrap(), term);
     }
@@ -553,7 +555,13 @@ impl Cluster {
             monitor.kill();
         }
         let client = self.client(server);
-        monitors.push(Monitor::start(&self.world, server, &client, self.all(), claimed));
+        monitors.push(Monitor::start(
+            &self.world,
+            server,
+            &client,
+            self.all(),
+            claimed,
+        ));
         monitors.retain(|monitor| !monitor.over());
     }
 

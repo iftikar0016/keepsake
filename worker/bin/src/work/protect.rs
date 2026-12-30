@@ -919,7 +919,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     continue;
                 };
                 self.note_flows(id, carried(id, &node, &nets, connections.clone()));
-                let keepers = kept.keepers.iter().chain(&kept.coming).filter(|to| **to != node);
+                let keepers = kept
+                    .keepers
+                    .iter()
+                    .chain(&kept.coming)
+                    .filter(|to| **to != node);
                 let keepers = keepers.map(|to| (To::Keeper(to.clone()), connections.clone()));
                 let ingresses = by_ingress(&connections).into_iter();
                 let ingresses = ingresses.map(|(at, its)| (To::Ingress(at), its));
