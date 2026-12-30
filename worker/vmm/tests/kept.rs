@@ -1460,3 +1460,157 @@ async fn told_to_go_on_too_early_it_takes_the_claims_file() {
     );
     assert!(read > 0 && exact + read < 20, "each way is to be seen");
 }
+
+/// Its keeper is asked for the machine as it was at moments of the last seconds that nobody noted. An ordinary machine is
+/// started from each: it goes on in the middle of what it did then, and says next what it said next then.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn machines_start_from_moments_of_its_past_and_say_what_it_said_then() {
+    use virtax_vmm::fitting;
+    use virtax_vmm::vm::{Backing, Beginning, Setup, Vm};
+    const MOMENTS: u64 = 12;
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64;
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    trial.protect(&mut monitor, 0).await;
+    let connection = Connection::open();
+    let began = Instant::now();
+    let past_since = |trial: &Try| trial.keeper(0).state().unwrap()[0].past_since;
+    while past_since(&trial).is_none() {
+        assert!(began.elapsed() < WITHIN, "no past is kept");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Which number was heard last at each moment.
+    let mut beats = Vec::new();
+    let note = |trial: &Try, beats: &mut Vec<(u64, u64)>| {
+        beats.push((now(), trial.heard.beat.load(Ordering::SeqCst)));
+    };
+    let mut moments = Vec::new();
+    let (mut took, mut chance) = (Vec::new(), 0x9e37_79b9_7f4a_7c15u64);
+    let volume = std::fs::read(trial.dir.path().join("volume")).unwrap();
+    for number in 0..MOMENTS {
+        let until = Instant::now() + Duration::from_millis(if number == 0 { 3000 } else { 300 });
+        while Instant::now() < until {
+            note(&trial, &mut beats);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        chance = chance.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+        // Not the oldest of it, which goes as others come.
+        let from = past_since(&trial).unwrap();
+        let half = (now() - from) / 2;
+        let asked = from + half + (chance >> 16) % half;
+        let (keeper, log) = (trial.keeper(0), trial.dir.path().join("server-0/log"));
+        let making = tokio::task::spawn_blocking(move || {
+            let began = Instant::now();
+            let made = keeper.moment(NAME, Some(asked), WITHIN);
+            let (at, was, dir, held) = made.unwrap_or_else(|error| {
+                panic!("{error:#}\n{}", std::fs::read_to_string(&log).unwrap())
+            });
+            let took = began.elapsed();
+            let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+            let files = ["state", "memory", "disk-0", "disk-0.map"].map(read);
+            drop(held);
+            (at, was, files, took)
+        });
+        while !making.is_finished() {
+            note(&trial, &mut beats);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (at, was, files, made) = making.await.unwrap();
+        assert!(was <= asked && asked - was < 1_000_000_000, "{was} for {asked}");
+        took.push(made);
+        moments.push((at, was, files));
+    }
+    trial.goes_on("its past was asked for").await;
+    let (_, longest) = connection.close();
+    monitor.program.dies();
+    drop(monitor);
+    took.sort_unstable();
+    println!(
+        "virtax-try: {MOMENTS} moments, half of them made in {:?}; its caller waited {longest:.0?} at most",
+        took[took.len() / 2]
+    );
+
+    let machine: virtax_machine::Machine = trial.machine().try_into().unwrap();
+    for (at, was, [state, memory, disk, map]) in moments {
+        let point = virtax_vmm::vm::kept::past::ordinary(&state).unwrap();
+        let home = tempfile::tempdir_in(trial.dir.path()).unwrap();
+        let blocks = Served::serve(home.path(), &tokio::runtime::Handle::current());
+        let write = |name: &str, data: &[u8]| {
+            let mut options = File::options();
+            let file = options.read(true).write(true).create(true).truncate(false);
+            let mut file = file.open(home.path().join(name)).unwrap();
+            file.write_all(data).unwrap();
+            file
+        };
+        let mut volume = volume.clone();
+        for sector in 0..volume.len() / 512 {
+            if map[sector / 8] >> (sector % 8) & 1 != 0 {
+                let at = sector * 512..(sector + 1) * 512;
+                volume[at.clone()].copy_from_slice(&disk[at]);
+            }
+        }
+        write("volume", &volume);
+        let mut memory = memory;
+        for (at, bytes) in point.memory {
+            memory[at as usize..][..2].copy_from_slice(&bytes);
+        }
+        let memory = write("memory", &memory);
+        let tap = fitting::Tap {
+            tap: String::from(TAPS[0]).into(),
+            largest: fitting::Largest::USUAL,
+        };
+        let fittings = fitting::Fittings {
+            interrupt_controller: fitting::InterruptController::GicV3,
+            seen: None,
+            boot: fitting::Boot::Kernel {
+                kernel: kernel().into(),
+                command_line: String::new().into(),
+                initramfs: None,
+            },
+            taps: [("eth0".into(), tap)].into_iter().collect(),
+            memory: None,
+            files: Default::default(),
+            state: None,
+            assets: None,
+            kept: None,
+        };
+        let heard = Arc::new(Heard::default());
+        let (out, written) = virtax_vmm::vm::serial::output();
+        heard.clone().console(written);
+        let (endings, _ended) = mpsc::unbounded_channel();
+        let storage = virtax_vmm::storage::Storage::new(&blocks, tokio::runtime::Handle::current());
+        let state = virtax_vmm::saved::decode(&point.state).unwrap();
+        let vm = tokio::task::block_in_place(|| {
+            let setup = Setup {
+                machine: &machine,
+                fittings: &fittings,
+                memory: &Backing::File(Arc::new(memory)),
+                storage: &storage,
+                assets: None,
+                out,
+                endings,
+            };
+            Vm::start(setup, Beginning::Carry(&state))
+        });
+        let vm = vm.unwrap_or_else(|error| panic!("save {at:?}: {error:#}"));
+        let (mut first, began) = (0, Instant::now());
+        // It goes on with everything, and finds nothing wrong.
+        while heard.beat.load(Ordering::SeqCst) < first + 40 || first == 0 {
+            if first == 0 {
+                first = heard.beat.load(Ordering::SeqCst);
+            }
+            let wrong = heard.wrong.lock().unwrap().clone();
+            assert!(wrong.is_none() && began.elapsed() < WITHIN, "save {at:?}: {wrong:?}, {first}");
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        // What was heard by then it had said. What it had said and was not heard yet is what was held back for a save or two.
+        let said = beats.iter().take_while(|(at, _)| *at <= was).last().unwrap().1;
+        assert!(
+            (said + 1..said + 12).contains(&first),
+            "save {at:?}: {said} was heard by then, and it goes on with {first}"
+        );
+        vm.going();
+    }
+}
