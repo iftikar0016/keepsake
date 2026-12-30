@@ -77,10 +77,12 @@ pub fn copy_by_pieces(
     while at < size {
         let part = &mut part[..PIECE.min(size - at) as usize];
         from.read_at(at, part)?;
-        if part.iter().any(|byte| *byte != 0) {
+        let is_empty = part.iter().all(|byte| *byte == 0);
+        if !is_empty {
             to.write_at(at, part)?;
-            step(at, part.len() as u64)?;
         }
+        // Zeros may go on for long, and it can be given up there too.
+        step(at, if is_empty { 0 } else { part.len() as u64 })?;
         at = from.data_from(at + part.len() as u64)?;
     }
     Ok(())
@@ -446,7 +448,34 @@ impl File for Real {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use std::cell::Cell;
+
     use super::*;
+
+    /// Where files cannot be cloned they are copied like this, and a machine may stand still until it is given up.
+    #[test]
+    fn a_copy_can_be_given_up_among_zeros_too() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let place = Dir::new(dir.path().to_owned()).unwrap();
+        for content in [0, 7] {
+            let [from, to] =
+                ["from", "to"].map(|name| place.create(name, 4 * PIECE, false).unwrap());
+            from.write_at(0, &vec![content; 4 * PIECE as usize])
+                .unwrap();
+            let is_first = Cell::new(true);
+            let copied = copy_by_pieces(&*from, &*to, &|at, length| {
+                assert_eq!(length, if content == 0 { 0 } else { PIECE });
+                match is_first.replace(false) {
+                    true => Ok(()),
+                    false => Err(io::Error::other(format!("no further than {at}"))),
+                }
+            });
+            assert_eq!(
+                copied.unwrap_err().to_string(),
+                format!("no further than {PIECE}")
+            );
+        }
+    }
 
     /// One thread lays saves while another flushes: what is written during a flush is there for the next one to flush.
     #[test]
