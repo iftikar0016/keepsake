@@ -316,8 +316,20 @@ impl Disk {
     pub fn comes_back(&mut self, lasts: Lasts, dice: &mut Dice) -> io::Result<Proven> {
         self.goes()?;
         lock(&self.platter).forgets((lasts == Lasts::Part).then_some(dice));
-        let device = self.plugs_in()?;
-        self.mounts(&device)?;
+        // The kernel may still look for partitions on a device whose use before is just over, and have errors of that in mind:
+        // then the next one is taken. The disk itself lost nothing by that.
+        let mut tries = 0;
+        loop {
+            let device = self.plugs_in()?;
+            match self.mounts(&device) {
+                Ok(()) => break,
+                Err(error) if tries < 5 && error.raw_os_error() == Some(libc::EIO) => {
+                    tries += 1;
+                    self.goes()?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         self.opens_canary()?;
         self.is_proven(lasts)
     }

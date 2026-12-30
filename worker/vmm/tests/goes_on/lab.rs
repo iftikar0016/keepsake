@@ -101,6 +101,8 @@ struct Round {
     wait: Duration,
     /// Another server claims the machine while it runs, as if its own could not be reached.
     taken_away: bool,
+    /// Its monitor is asked to hand it over before that.
+    handed_over: bool,
     strikes: VecDeque<Strike>,
     claims_after: Duration,
     /// Who claims it, by preference, and whether the first two do so at the same time.
@@ -121,7 +123,7 @@ impl Round {
     fn new(seed: u64, number: u64) -> Self {
         let mut dice = Dice::new(seed, number + 1);
         let ms = Duration::from_millis;
-        let taken_away = dice.percent(10);
+        let taken_away = dice.percent(15);
         let cuts = match dice.below(100) {
             _ if taken_away => dice.below(3),
             0..55 => 1,
@@ -177,6 +179,7 @@ impl Round {
                 _ => dice.up_to(ms(500)),
             },
             taken_away,
+            handed_over: taken_away && dice.percent(60),
             strikes,
             claims_after: dice.up_to(ms(15)),
             order: [first, second, 3 - first - second],
@@ -305,6 +308,7 @@ struct Tally {
     takeovers: u64,
     stood_by: u64,
     taken_away: u64,
+    handed_over: u64,
     two_went: u64,
     /// Told to go on, and it did not: somebody else had claimed the machine since, or there were no two keepers.
     again: u64,
@@ -330,6 +334,9 @@ struct Lab {
     /// How many pages the monitor of each term looked at (`Kept.looks_at`).
     looked: BTreeMap<u64, u64>,
     claiming: Vec<Claiming>,
+    /// The term that is being handed over, and the server that claims the machine after that.
+    handing: Option<(u64, usize, tokio::task::JoinHandle<Outcome>)>,
+    handed: u64,
     /// Answered, and not told to a monitor yet.
     claimed: Vec<(usize, Claimed)>,
     connection: Connection,
@@ -422,6 +429,8 @@ impl Lab {
             confirmed: BTreeMap::new(),
             looked: BTreeMap::new(),
             claiming: Vec::new(),
+            handing: None,
+            handed: 0,
             claimed: Vec::new(),
             connection,
             round: Round::new(seed, 0),
@@ -627,7 +636,11 @@ impl Lab {
                     "the monitor of term {term} on {on} ended: {ended}"
                 ));
                 // A claim that came to nothing may still have been promised a later term by some.
-                if !stands_by && code != Some(REFUSED) {
+                // One that was handed over and nobody claims ends too.
+                let unclaimed = "nobody claimed the machine that was handed over";
+                let is_right = code == Some(REFUSED)
+                    || term == self.handed && self.trial.logs().contains(unclaimed);
+                if !stands_by && !is_right {
                     let log = self.trial.logs();
                     let last = log.lines().rfind(|line| line.contains("ERROR"));
                     return Err(format!(
@@ -719,6 +732,19 @@ impl Lab {
 
     /// Has the machine claimed where it runs nowhere, and whoever got it go on.
     async fn has_it_go_on(&mut self) -> Outcome {
+        if self
+            .handing
+            .as_ref()
+            .is_some_and(|(.., handing)| handing.is_finished())
+            && let Some((term, on, handing)) = self.handing.take()
+        {
+            let handed = handing.await.map_err(|error| error.to_string())?;
+            self.says(format_args!("term {term} is handed over: {handed:?}"));
+            // It is claimed all the same if that failed: nothing rests on it.
+            if self.is_up(on) && self.runs().is_some() {
+                self.claims(on);
+            }
+        }
         let answered = self
             .claiming
             .extract_if(.., |claiming| claiming.asked.is_finished());
@@ -765,6 +791,22 @@ impl Lab {
             }
         }
         Ok(())
+    }
+
+    fn hands_over_to(&mut self, on: usize) {
+        let Some(mine) = self.one().and_then(|one| self.monitors[one].as_ref()) else {
+            return;
+        };
+        let (term, mut client) = (mine.term, mine.monitor.client.clone());
+        points_at(TAPS[on]);
+        let handing = tokio::spawn(async move {
+            let handed = client.hand_over(HandOverRequest {}).await;
+            handed.map(drop).map_err(|status| status.to_string())
+        });
+        self.handing = Some((term, on, handing));
+        self.handed = term;
+        self.tally.handed_over += 1;
+        self.says(format_args!("term {term} is to be handed over to {on}"));
     }
 
     fn claims(&mut self, on: usize) {
@@ -1005,8 +1047,12 @@ impl Lab {
             if let Some(on) = self.round.order.into_iter().find(other)
                 && self.runs().is_some()
             {
-                self.tally.taken_away += 1;
-                self.claims(on);
+                if self.round.handed_over {
+                    self.hands_over_to(on);
+                } else {
+                    self.tally.taken_away += 1;
+                    self.claims(on);
+                }
                 self.reaches(Event::Claims);
             }
         }
@@ -1019,6 +1065,7 @@ impl Lab {
                     .front()
                     .is_none_or(|next| next.at != Event::Any)
                 && lab.claiming.is_empty()
+                && lab.handing.is_none()
                 && lab.claimed.is_empty()
                 && lab.runs().is_some_and(|on| lab.is_up(on))
                 && lab
@@ -1332,10 +1379,11 @@ impl Lab {
             tally.during
         );
         println!(
-            "virtax-try: {} takeovers, {} of them by a monitor that stood by; {} times it was claimed while it ran, {} times two went on at once; {} times it had to be tried again, {} claims were in vain",
+            "virtax-try: {} takeovers, {} of them by a monitor that stood by; {} times it was claimed while it ran, {} times handed over, {} times two went on at once; {} times it had to be tried again, {} claims were in vain",
             tally.takeovers,
             tally.stood_by,
             tally.taken_away,
+            tally.handed_over,
             tally.two_went,
             tally.again,
             tally.refused_claims
@@ -1350,11 +1398,12 @@ impl Lab {
             took(90)
         );
         println!(
-            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three}],\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
+            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three}],\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
             self.seed,
             tally.takeovers,
             tally.stood_by,
             tally.taken_away,
+            tally.handed_over,
             tally.two_went,
             tally.compared,
             tally.forgot,
