@@ -2,6 +2,7 @@ pub mod addresses;
 pub mod cluster;
 pub mod configuration;
 pub mod dns;
+pub mod entered;
 pub mod gateway;
 mod metered;
 mod pair;
@@ -112,6 +113,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
             std::path::Path::new(UNANSWERED),
         );
     }
+    let (entrances, tellings) = entered::entrances(proof.check());
     let _carried = match joins_the_network(for_tests, &cards) {
         true => Some(public::serve(
             public::settings(
@@ -127,6 +129,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
             ingress.dns.as_ref().map(|dns| dns.address),
             flags.single_node_pins.clone(),
             learned.clone(),
+            tellings,
             stop.clone(),
         )?),
         false => None,
@@ -183,8 +186,11 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         virtax_cluster::proto::METHODS,
         metrics_only,
     );
+    let entrances_layer = GrpcServerLayer::new(GrpcTrust::Excluded, entered::METHODS, metrics_only);
     let served = virtax_program::serve_tcp(
-        Server::builder().add_service(replica_layer.layer(cluster.replica())),
+        Server::builder()
+            .add_service(replica_layer.layer(cluster.replica()))
+            .add_service(entrances_layer.layer(entrances)),
         SocketAddr::new(own.listen, ports::REPLICA),
         stop,
     )

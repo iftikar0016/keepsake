@@ -8,6 +8,8 @@ use virtax_machine::proto as model;
 use super::*;
 use crate::state::{LiveLeft, Protected};
 
+mod entrances;
+
 const NODES: [&str; 3] = ["worker-0", "worker-1", "worker-2"];
 
 #[derive(Default)]

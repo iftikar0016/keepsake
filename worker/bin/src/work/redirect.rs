@@ -342,6 +342,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         nets: &[(String, std::net::Ipv4Addr, virtax_network::Scope)],
     ) -> anyhow::Result<Option<crate::proto::Connections>> {
         let Some(network) = &self.parts.network else {
+            #[cfg(test)]
+            return Ok(self.parts.processes.connections());
+            #[cfg(not(test))]
             return Ok(None);
         };
         let mut network = network.lock().expect("the network is not poisoned");

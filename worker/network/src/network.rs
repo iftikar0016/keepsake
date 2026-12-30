@@ -2513,6 +2513,32 @@ impl Network {
         Ok(refused)
     }
 
+    /// Enters connections that came in by this host's edge before its maps were emptied, each with its public port. One
+    /// that is there stays as it is: that is what its caller last sent. Says how many were not there.
+    pub fn enter(&mut self, connections: &[(crate::Flow, SocketAddrV4)]) -> Result<usize, Error> {
+        let name = names::ENTERED;
+        let Some(edge) = self.edge.as_mut() else {
+            return Ok(0);
+        };
+        let mut entered = table::<maps::FlowKey, maps::Back>(edge, name)?;
+        let mut new = 0;
+        for (flow, public) in connections {
+            let key = entries::flow_key(flow);
+            // Asked first: in a full map the kernel throws another entry out before it sees that this one is there.
+            if entered.get(&key, 0).is_ok() {
+                continue;
+            }
+            match entered.insert(&key, &entries::back(*public), BPF_NOEXIST) {
+                Ok(()) => new += 1,
+                // Its caller was heard in between.
+                Err(MapError::SyscallError(refused))
+                    if refused.io_error.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(source) => return Err(Error::Map { name, source }),
+            }
+        }
+        Ok(new)
+    }
+
     /// Undoes what `carried` says a carry added, for a machine that does not
     /// come after all: every public flow of its addresses that was not here
     /// before the carry, whether carried or entered since by packets that
