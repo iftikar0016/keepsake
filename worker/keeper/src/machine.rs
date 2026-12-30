@@ -48,7 +48,8 @@ pub struct Times {
     pub closed: Duration,
     /// The machine was promised to a server whose monitor has not spoken yet.
     pub taken: Duration,
-    /// This keeper just started, and the others may have too.
+    /// This keeper just started, and the others may have too: a monitor that lives is back with them long before that. If all
+    /// servers were down, whichever is back goes on with the machine: its own may take longer.
     pub started: Duration,
 }
 
@@ -59,7 +60,7 @@ impl Default for Times {
             line: Duration::from_millis(150),
             closed: Duration::from_secs(1),
             taken: Duration::from_secs(10),
-            started: Duration::from_secs(10),
+            started: Duration::from_secs(3),
         }
     }
 }
