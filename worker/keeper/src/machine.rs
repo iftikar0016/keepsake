@@ -572,9 +572,6 @@ impl Machine {
             return no(format!("what this keeper had is lost: {why}"));
         }
         let about = self.known.now();
-        if !rules::may_ask(&about.keepers, to, knows) {
-            return no(format!("{to} is no keeper of this machine any more"));
-        }
         if let For::Silence(times) = wanted {
             let since = |at: u64| Duration::from_millis(now().saturating_sub(at));
             if about.ended {
@@ -598,6 +595,9 @@ impl Machine {
                 term: about.term,
                 to: about.to,
             }));
+        }
+        if !rules::may_ask(&about.keepers, to, knows) {
+            return no(format!("{to} is no keeper of this machine any more"));
         }
         self.change(&mut held, |about| {
             about.term = term;

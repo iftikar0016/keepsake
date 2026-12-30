@@ -410,6 +410,7 @@ struct Cluster {
     servers: Vec<Mutex<Server>>,
     up: Vec<AtomicBool>,
     monitors: Mutex<Vec<Arc<Monitor>>>,
+    claiming: [Mutex<()>; 4],
 }
 
 impl Cluster {
@@ -420,6 +421,7 @@ impl Cluster {
             servers: servers.map(Mutex::new).into(),
             up: (0..4).map(|_| AtomicBool::new(true)).collect(),
             monitors: Mutex::default(),
+            claiming: Default::default(),
         })
     }
 
@@ -463,6 +465,8 @@ impl Cluster {
     }
 
     fn run(&self, server: usize) {
+        // What one claim hands out goes with the next one of the same server.
+        let _one = self.claiming[server].lock().unwrap();
         let claimed = self
             .client(server)
             .claim("m", None, Duration::from_secs(10));
@@ -1320,7 +1324,8 @@ enum Stops {
 /// c is exchanged for d while the machine runs, and something is stopped at each step of it.
 fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
     let what = format!("{stops:?} at {at:?}, c gone: {c_is_gone}");
-    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // Only programs are killed here, and so many keepers at once are too much for one disk.
+    let root = tempfile::tempdir_in("/dev/shm").unwrap();
     let options = [
         ["--half-mb", "2"],
         ["--closed-ms", "300"],
@@ -1344,7 +1349,7 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
             }
         });
     }
-    let monitor = cluster.begin("one");
+    cluster.begin("one");
     cluster.goes_on("the start");
     let stop = |server: usize| {
         cluster.up[server].store(false, Ordering::Release);
@@ -1365,12 +1370,24 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
             *monitor.leaving.lock().unwrap() = Some("c".into());
         }
     };
-    exchanges(&monitor);
     let start = Instant::now();
-    while monitor.step() < at {
-        assert!(start.elapsed() < Duration::from_secs(15), "{what}: it never gets there");
-        std::hint::spin_loop();
-    }
+    let monitor = loop {
+        // On a busy computer another one may run it by now.
+        if let Some(monitor) = now() {
+            exchanges(&monitor);
+            let began = Instant::now();
+            while monitor.step() < at && began.elapsed() < ms(100) {
+                std::hint::spin_loop();
+            }
+            if monitor.step() >= at {
+                break monitor;
+            }
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            cluster.logs();
+            panic!("{what}: it never gets there");
+        }
+    };
     let mut dice = Dice(seed * 2 + 1);
     std::thread::sleep(Duration::from_micros(dice.below(3000) as u64));
     let back = match stops {
@@ -1383,12 +1400,12 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
             Some(server)
         }
         Stops::Server => {
-            stop(0);
-            Some(0)
+            stop(monitor.server);
+            Some(monitor.server)
         }
     };
     // With two of the old three gone and the third one alone it has to wait for one of them.
-    let waits = c_is_gone && at < Step::Through && matches!(stops, Stops::Keeper(0 | 1) | Stops::Server);
+    let waits = c_is_gone && at < Step::Through && matches!(back, Some(0 | 1));
     if !waits {
         cluster.goes_on(&what);
     }
@@ -1413,7 +1430,10 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
         sleep(ms(5));
     }
     // c counts for nothing: it forgets the machine, which goes on, and then a's server is lost for good.
-    if !c_is_gone {
+    if !c_is_gone && cluster.running() == Some(2) {
+        // It took the machine over before anybody knew that it is to leave.
+        stop(2);
+    } else if !c_is_gone {
         cluster.client(2).leave("m").unwrap();
         assert!(cluster.client(2).state().unwrap().is_empty());
     }
@@ -1434,16 +1454,27 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
         panic!("{what}: it cannot run there");
     }
     cluster.goes_on("a was lost after c");
-    let on = cluster.running().unwrap();
-    assert!([1, 3].contains(&on), "{what}: it runs on {on}");
     let monitors = cluster.monitors.lock().unwrap();
     let run = monitors.iter().filter(|monitor| !monitor.over()).count();
     assert_eq!(run, 1, "{what}");
+    let on = monitors.iter().rfind(|monitor| !monitor.over());
+    assert!(on.is_some_and(|on| [1, 3].contains(&on.server)), "{what}");
     listening.store(false, Ordering::Release);
 }
 
 #[test]
 fn a_keeper_is_exchanged_for_another_one_whatever_stops_at_each_step() {
+    // Many keepers and monitors at once, each with its connections.
+    let mut files = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls get a whole rlimit that outlives them.
+    unsafe {
+        libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut files);
+        files.rlim_cur = files.rlim_max;
+        libc::setrlimit(libc::RLIMIT_NOFILE, &raw const files);
+    }
     let mut all = Vec::new();
     for at in [Step::Copies, Step::Both, Step::Alone, Step::Through] {
         for c_is_gone in [true, false] {
@@ -1461,11 +1492,15 @@ fn a_keeper_is_exchanged_for_another_one_whatever_stops_at_each_step() {
             }
         }
     }
+    // One of them alone: EXCHANGE=17.
+    if let Ok(one) = std::env::var("EXCHANGE") {
+        all = vec![all[one.parse::<usize>().unwrap()]];
+    }
     let count = all.len();
     let next = &AtomicUsize::new(0);
     let all = &all;
     std::thread::scope(|scope| {
-        for _ in 0..8 {
+        for _ in 0..6 {
             scope.spawn(move || {
                 while let Some((stops, at, gone)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     exchanged(*stops, *at, *gone, next.load(Ordering::Relaxed) as u64);

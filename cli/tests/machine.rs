@@ -2382,6 +2382,28 @@ async fn a_machine_is_protected_and_unprotected_and_says_by_whom() {
         now.contains("Protected: by worker-1 (runs it), worker-3 and worker-2\n"),
         "{now}"
     );
+    for (coming, words) in [
+        (
+            Some("worker-4"),
+            "by worker-1 (runs it), worker-3 and worker-2, which is behind; worker-4 gets a copy, to take the place of worker-2\n",
+        ),
+        (
+            None,
+            "by worker-1 (runs it), worker-3 and worker-2, which is behind; another worker is to take the place of worker-2, and none has room for it\n",
+        ),
+    ] {
+        if let Some(kept) = &mut GUARDED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+        {
+            kept.behind = vec!["worker-2".to_owned()];
+            kept.leaving = Some("worker-2".to_owned());
+            kept.coming = coming.map(str::to_owned);
+        }
+        let now = said(&get).await;
+        assert!(now.contains(words), "{now}");
+    }
     assert_eq!(
         said(&["machine", "unprotect", "m-guarded", "--wait"]).await,
         "The machine m-guarded is protected no more.\n"
