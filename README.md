@@ -80,7 +80,7 @@ Two judges keep account of all the machines ever said, and compare:
 
 **A guest that checks itself.** On one server, the monitor is killed again and again while a small guest watches its own memory, its disk, its clocks and one open connection. After 3,000 saves the copy that stands by was compared with the machine, byte for byte.
 
-**Read again by others.** Once it all worked, three readers who had not written it went through every part and looked for what could go wrong. They found 30 faults, and each was fixed with a test that fails without the fix. The worst could have lost a confirmed save in a power cut. The long runs on the servers found more, of the kind no reader sees: after a restart a server had two copies of one machine in its books and lost sight of the one that was running, which later wrote old pages over the machine. What was found, and how, is in the commit messages.
+**Read again from the start.** Once it all worked, every part was gone through once more, only to look for what could go wrong. That found 30 faults, and each was fixed with a test that fails without the fix. The worst could have lost a confirmed save in a power cut. The long runs on the servers found more, of the kind no reader sees: after a restart a server had two copies of one machine in its books and lost sight of the one that was running, which later wrote old pages over the machine. What was found, and how, is in the commit messages.
 
 ## What it costs
 
@@ -144,6 +144,8 @@ Everything below was made during the hackathon, from 29 December 2026 on. The re
 | [`proof`](proof) | The judges and the crashes | 600 | |
 
 The kernel module, the guest's kernel, the storage format and the network programs are virtax's, unchanged. Nothing has to be installed in a machine, and its programs do not know that they are protected.
+
+One fault of virtax 0.1.26 itself turned up in the long runs and is fixed here: a storage thread could come to wait for its own end, and panicked ([`workers.rs`](worker/storage/src/vhost/workers.rs)).
 
 virtax's licences hold for all of it, for the new files as for those around them ([`LICENSE`](LICENSE)).
 
