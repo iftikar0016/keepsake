@@ -308,6 +308,59 @@ fn unprotected_while_it_is_lifted_a_machine_stays_so_and_a_moving_one_is_not_lif
     refused_as(&moving, lift(), "virtax.machine.WrongPhase");
 }
 
+/// Both workers would make it, and it would fail.
+#[test]
+fn a_machine_stays_while_a_point_of_its_past_is_made_and_its_drain_goes_on_after_that() {
+    let mut state = protected_with_nothing_unfrozen();
+    let mut moving = state.clone();
+    done(&mut moving, moves("w2", ""));
+    refused_as(&moving, capture(None), "virtax.machine.WrongPhase");
+    done(&mut state, capture(None));
+    let refusal = refused_as(&state, moves("w2", ""), "virtax.cluster.MachineProtected");
+    assert!(
+        refusal.reason.contains("point p1 of its past"),
+        "{refusal:?}"
+    );
+    done(&mut state, drain("w1"));
+    done(&mut state, moves("", "w1"));
+    let waiting = m1(&state).waiting.expect("it says why it stays");
+    assert!(waiting.contains("point p1 of its past"), "{waiting}");
+    assert!(m1(&state).moving.is_none());
+
+    // Taken over it goes on, and only where it is now the point is made or fails.
+    let not = |by: &str| {
+        let not = proto::reported::NotTaken {
+            point: String::from("p1"),
+            why: String::from("it is not here"),
+        };
+        says(by, 20, Reported::NotTaken(not))
+    };
+    let mut gone = state.clone();
+    done(&mut gone, over("w1", "w2", 2));
+    done(&mut gone, point_taken(21));
+    done(&mut gone, not("w1"));
+    let open = |state: &State| {
+        let taken = state.table::<Taken>().get(&String::from("p1")).is_some();
+        (p1(state).failed.is_none(), taken)
+    };
+    assert_eq!(open(&gone), (true, false), "w1 has no say any more");
+    done(&mut gone, not("w2"));
+    assert!(p1(&gone).failed.is_some());
+
+    // Taken, but not whole in the pool: the worker is still at it. One it was taken over from does not hold the machine.
+    let mut taken = state.clone();
+    done(&mut taken, point_taken(22));
+    done(&mut taken, moves("", "w1"));
+    assert!(m1(&taken).moving.is_none());
+    done(&mut taken, over("w1", "w2", 2));
+    done(&mut taken, moves("w3", ""));
+
+    done(&mut state, not("w1"));
+    done(&mut state, moves("", "w1"));
+    assert_eq!(m1(&state).moving.as_deref(), Some("w2"));
+    assert_eq!(m1(&state).waiting, None);
+}
+
 #[test]
 fn a_machine_is_not_handed_over_to_a_keeper_that_is_to_leave() {
     let mut state = all_up();

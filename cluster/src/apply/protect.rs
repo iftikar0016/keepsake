@@ -118,11 +118,23 @@ pub(super) fn captured_chain(
     Ok(chain)
 }
 
+/// Whether `by` is the worker that point `point` of a machine's past is to be made by: the one the machine is on. The one it
+/// was taken over from may still be at it too.
+pub(super) fn makes_moment(state: &State, point: &str, by: &str) -> bool {
+    let point = state.table::<Points>().get(&String::from(point));
+    point.is_none_or(|point| {
+        point.moment.is_none()
+            || machine_at(state, &point.of)
+                .is_ok_and(|machine| machine.on.as_deref().is_none_or(|on| on == by))
+    })
+}
+
 /// Its worker's word that a point of a machine's past cannot be made.
-pub(super) fn not_taken(state: &mut State, not: proto::reported::NotTaken) -> Applied {
+pub(super) fn not_taken(state: &mut State, not: proto::reported::NotTaken, by: &str) -> Applied {
     let point = state.table::<Points>().get(&not.point);
-    let waits =
-        point.is_some_and(|point| point.moment.is_some() && !point.ready && point.failed.is_none());
+    let waits = point
+        .is_some_and(|point| point.moment.is_some() && !point.ready && point.failed.is_none())
+        && makes_moment(state, &not.point, by);
     if waits {
         super::fail_point(state, &not.point, not.why);
     }

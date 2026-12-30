@@ -7,7 +7,7 @@ use super::{
     goes_on_at, machine_at, not_taken_over, on_its_way, place, protected, proto, settled,
     worker_at, wrong_phase,
 };
-use crate::state::{Members, State};
+use crate::state::{Members, Points, PointsOn, State, Taken};
 
 /// A move of a machine that is kept: to `change.to`, or to the keeper with the most room.
 pub(in crate::apply) fn moves(state: &mut State, change: &proto::MoveMachine) -> Applied {
@@ -71,6 +71,11 @@ fn goes_to(state: &State, machine: &proto::Placed, to: &str) -> Result<String, R
     if !kept.handed_from.is_empty() {
         return Err(on_its_way(machine));
     }
+    if let Some(point) = being_made(state, machine) {
+        return no(format!(
+            "point {point} of its past is being made on the worker it is on: it can move once that is done"
+        ));
+    }
     let others = || {
         let elsewhere = |keeper: &&String| machine.on.as_ref() != Some(keeper);
         kept.keepers.iter().filter(elsewhere)
@@ -110,6 +115,27 @@ fn goes_to(state: &State, machine: &proto::Placed, to: &str) -> Result<String, R
             "worker {to} does not keep the machine: a protected machine moves to another worker that keeps it, and {now}"
         ),
     })
+}
+
+/// The point of `machine`'s past that its worker is at. Elsewhere it would be made a second time, and fail. One that was
+/// taken before the machine went on here is the business of the worker that has it, which may be gone.
+fn being_made(state: &State, machine: &proto::Placed) -> Option<String> {
+    let made_here = |point: &str| {
+        let point = String::from(point);
+        let on = state.table::<PointsOn>().get(&point);
+        state.table::<Taken>().get(&point).is_none()
+            || on.is_some_and(|on| machine.on.as_deref() == Some(on.worker.as_str()))
+    };
+    let mut points = state.table::<Points>().in_order();
+    points
+        .find(|point| {
+            point.of == machine.id
+                && point.moment.is_some()
+                && !point.ready
+                && point.failed.is_none()
+                && made_here(&point.id)
+        })
+        .map(|point| point.id.clone())
 }
 
 /// The machine is on `to` from this change on, as after a takeover. But the worker it leaves lives, and holds its drain until

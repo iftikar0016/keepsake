@@ -5878,13 +5878,16 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             protect::settled_again(state, &machine)
         }
         Some(Reported::NotTaken(not)) if crate::rules::sixteenth(state) => {
-            protect::not_taken(state, not)
+            protect::not_taken(state, not, &by)
         }
         Some(Reported::MomentTaken(moment)) if crate::rules::sixteenth(state) => {
             let taken = moment
                 .taken
                 .ok_or_else(|| malformed("the point that was taken"))?;
             let point = taken.point.clone();
+            if !protect::makes_moment(state, &point, &by) {
+                return noted();
+            }
             let answer = self::reported(
                 state,
                 proto::Reported {
