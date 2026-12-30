@@ -106,6 +106,7 @@ async fn an_ingress_node_is_told_again_until_it_took_the_connections_in() {
     three
         .until("it took them in", |_| ingress.times() == 3)
         .await;
+    let took = Instant::now();
     assert_eq!(ingress.ports(), [1]);
     let from = ingress.told.lock().unwrap()[0].1.from.clone();
     assert_eq!(from, "worker-0");
@@ -116,11 +117,11 @@ async fn an_ingress_node_is_told_again_until_it_took_the_connections_in() {
         .await;
     assert_eq!(silent.ports(), [2]);
 
+    // It is up, and learns of a new one from the caller: it is told in its turn, and not for that.
     *network.lock().unwrap() = Some(connections(&[(HERE, 1), (THERE, 2), (HERE, 3)]));
-    let began = Instant::now();
     three.until("it is told", |_| ingress.times() == 4).await;
     assert_eq!(ingress.ports(), [1, 3]);
-    assert!(began.elapsed() < Duration::from_millis(500));
+    assert!(took.elapsed() > Duration::from_secs(4));
     stop.cancel();
     three.end().await;
 }

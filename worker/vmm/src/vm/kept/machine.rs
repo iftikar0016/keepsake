@@ -31,6 +31,9 @@ use crate::vm::{Built, How, Setup, Shape, Steps, Vm, Wanted, arch, comeback, fit
 const IN_SIGHT: Duration = Duration::from_millis(150);
 /// The longest a machine that is handed over stands still for its keepers to have it.
 const HANDED_OVER: Duration = Duration::from_secs(1);
+/// So long it stands still here for whoever is to claim it. If nobody does, this vmm ends: its keepers go on hearing that the
+/// machine lives, and none of them would claim it by itself.
+const UNCLAIMED: Duration = Duration::from_secs(3);
 
 fn block_label(block: &Block) -> Label {
     Label {
@@ -414,7 +417,13 @@ impl Vm {
         let _ = self.processors.pause();
         kept.last(HANDED_OVER).inspect_err(|_| {
             self.processors.resume();
-        })
+        })?;
+        std::thread::spawn(|| {
+            std::thread::sleep(UNCLAIMED);
+            tracing::error!("nobody claimed the machine that was handed over: one of its keepers goes on with it");
+            std::process::exit(1);
+        });
+        Ok(())
     }
 
     /// Exchanges the machine's disks and nets for those made for a protected one, while it runs.
