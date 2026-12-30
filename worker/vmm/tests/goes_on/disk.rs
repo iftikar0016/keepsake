@@ -57,6 +57,9 @@ impl Image {
             )
         };
         assert_ne!(at, libc::MAP_FAILED, "no room for a disk");
+        // Whoever is started from here does not get it: to prepare that takes 100 ms each time.
+        // SAFETY: the mapping just made, of this size.
+        assert_eq!(unsafe { libc::madvise(at, SIZE, libc::MADV_DONTFORK) }, 0);
         Self(at.cast())
     }
 }

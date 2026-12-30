@@ -197,10 +197,11 @@ impl Memory {
         let page = (page - slot.first) as usize;
         // SAFETY: the page is within both mappings, and nobody writes `before` between two saves. The machine may write
         // `live` meanwhile: whatever is read of it then was written.
-        slot.knows(page) && unsafe {
-            let (live, before) = (slot.live.add(page * PAGE), slot.before.add(page * PAGE));
-            libc::memcmp(live.cast(), before.cast(), PAGE) != 0
-        }
+        slot.knows(page)
+            && unsafe {
+                let (live, before) = (slot.live.add(page * PAGE), slot.before.add(page * PAGE));
+                libc::memcmp(live.cast(), before.cast(), PAGE) != 0
+            }
     }
 }
 
@@ -758,14 +759,19 @@ impl Finder {
 
     /// Whether the last save compared this page.
     pub fn compares(&self, page: u64) -> bool {
-        let list = self.work.list.read().unwrap_or_else(PoisonError::into_inner);
+        let list = self
+            .work
+            .list
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let number = |item: Item| {
             let (slot, page) = place(item);
             self.work.memory.slots[slot].first + page as u64
         };
         // SAFETY: the save is taken, and the list and its items change only with the next one.
         let list = unsafe { &*list.0.get() };
-        list.binary_search_by_key(&page, |item| number(*item)).is_ok()
+        list.binary_search_by_key(&page, |item| number(*item))
+            .is_ok()
     }
 
     /// The changes just found are not sent after all: their pages go whole into the next save.

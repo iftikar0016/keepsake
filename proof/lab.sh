@@ -16,9 +16,10 @@ if [ "${1:-}" = mistake ]; then
   shift; [ $# -gt 0 ] || { for it in proof/mistakes/*.patch; do it=${it##*/}; "$0" mistake "${it%.patch}" || exit 1; done; exit; }
   mistake=$1; shift; copy=$tree/target/mistakes/$mistake; mkdir -p "$copy"
   # What is built already is taken along, so that only what the mistake touches is built again.
-  rsync -a --checksum --delete --exclude /target --exclude .git ./ "$copy/"
+  # Whatever differs is newer then than what was built from it.
+  rsync -rlpc --delete --exclude /target --exclude .git ./ "$copy/"
   [ -d "$copy/target" ] || { mkdir "$copy/target"; [ ! -d target/quick ] || cp -a --reflink=auto target/quick "$copy/target/"; }
-  patch --quiet -d "$copy" -p1 < "proof/mistakes/$mistake.patch"; cd "$copy"
+  patch --quiet -d "$copy" -p1 < "proof/mistakes/$mistake.patch"; echo; head -n 1 "proof/mistakes/$mistake.patch"; cd "$copy"
 fi
 cuts=${1:-200} seed=${2:-$((RANDOM * 32768 + RANDOM))}
 # The guest's kernel is the one virtax 0.1.27 comes with: proof/here.sh fetches it, and says whether it is the right one.

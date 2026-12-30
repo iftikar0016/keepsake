@@ -152,7 +152,8 @@ impl Round {
                 at,
                 after: dice.up_to(within),
                 servers: [1, 1, 2, 3][dice.below(4) as usize],
-                the_one: dice.percent(70),
+                // What the next one waits for comes only if the machine has to go on.
+                the_one: dice.percent(if cut + 1 < cuts { 90 } else { 60 }),
                 dice: Dice(dice.next()),
             });
         }
@@ -1015,8 +1016,8 @@ impl Lab {
                 && lab
                     .round
                     .strikes
-                    .iter()
-                    .all(|strike| strike.at != Event::Any)
+                    .front()
+                    .is_none_or(|next| next.at != Event::Any)
                 && lab.claiming.is_empty()
                 && lab.claimed.is_empty()
                 && lab.runs().is_some_and(|on| lab.is_up(on))

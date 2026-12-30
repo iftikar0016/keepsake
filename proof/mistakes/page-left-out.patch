@@ -1,0 +1,18 @@
+One page of five thousand that were written is left out of the save.
+
+diff --git a/worker/vmm/src/vm/kept/saver/pages.rs b/worker/vmm/src/vm/kept/saver/pages.rs
+index bd5ca1546..26802e48b 100644
+--- a/worker/vmm/src/vm/kept/saver/pages.rs
++++ b/worker/vmm/src/vm/kept/saver/pages.rs
+@@ -714,7 +714,10 @@ impl Finder {
+                         let page = (word * 64) as u64 + u64::from(bit);
+                         let mark = if log >> bit & 1 != 0 { LOGGED } else { 0 };
+                         logged += usize::from(mark != 0);
+-                        list.push((index as u64) << 32 | page | mark);
++                        static LISTED: AtomicU64 = AtomicU64::new(0);
++                        if LISTED.fetch_add(1, Ordering::Relaxed) % 5000 != 4999 {
++                            list.push((index as u64) << 32 | page | mark);
++                        }
+                     }
+                 }
+             }

@@ -1,0 +1,15 @@
+A keeper confirms a save, and promises a term, before the disk has flushed it.
+
+diff --git a/worker/keeper/src/disk.rs b/worker/keeper/src/disk.rs
+index 9dd8533f6..1b5efb564 100644
+--- a/worker/keeper/src/disk.rs
++++ b/worker/keeper/src/disk.rs
+@@ -197,7 +197,7 @@ impl Dir {
+             if direct {
+                 // Past the page cache, and through the disk's own cache with the write itself. In blocks that were written
+                 // before, the file system has nothing of its own to write down: one trip to the disk, not two.
+-                options.custom_flags(libc::O_DIRECT | libc::O_DSYNC);
++                options.custom_flags(libc::O_DIRECT);
+             }
+             options.open(&path)
+         };

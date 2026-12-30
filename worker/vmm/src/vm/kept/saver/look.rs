@@ -51,7 +51,8 @@ impl Look {
         // Where the monitor before this one was, more or less.
         let from = save * self.each % pages;
         let all = (from..from + self.each.min(pages)).map(|page| page % pages);
-        self.written.extend(all.filter(|page| memory.differs(*page)));
+        self.written
+            .extend(all.filter(|page| memory.differs(*page)));
         self.looked.fetch_add(self.each, Ordering::Relaxed);
         Ok(())
     }
