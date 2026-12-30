@@ -79,6 +79,22 @@ fn without_a_worker_that_can_take_its_place_a_keeper_is_exchanged_once_there_is_
     assert_eq!(of(&drained), proto::Membership::Drained, "in vain");
     done(&mut drained, says("w1", 5, with(1, &[], |_| ())));
     assert_eq!(changing(&drained), (Some("w3".into()), None));
+    let undrain = Change::Undrain(proto::UndrainNode { node: "w3".into() });
+    done(&mut drained, undrain);
+    assert_eq!(changing(&drained), (None, None), "it serves again");
+    // Its copy may be heard of before its worker is.
+    let mut soon = state.clone();
+    let found = |found: proto::Found| {
+        Change::Health(proto::FoundHealth {
+            node: "w3".into(),
+            found: found as i32,
+        })
+    };
+    done(&mut soon, found(proto::Found::Dead));
+    done(&mut soon, says("w1", 5, with(1, &[], |_| ())));
+    assert_eq!(changing(&soon), (Some("w3".into()), None));
+    done(&mut soon, found(proto::Found::Alive));
+    assert_eq!(changing(&soon), (None, None));
 
     let join = |name: &str| {
         Change::Join(proto::JoinNode {

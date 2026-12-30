@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -537,6 +537,7 @@ impl Keeper {
                 begin,
                 silent,
                 knows,
+                only_asks,
             } => {
                 if begin {
                     if let Err(why) = self.room() {
@@ -567,12 +568,19 @@ impl Keeper {
                 } else {
                     For::AClaim
                 };
-                match found.promise(term, &to, knows, wanted) {
+                let given = if only_asks {
+                    found.would_promise(term, &to, knows, wanted)
+                } else {
+                    found.promise(term, &to, knows, wanted)
+                };
+                match given {
                     Ok(given) => {
-                        crate::say!(
-                            "{machine}: promised term {term} to {to}, newest save here {:?}",
-                            given.newest
-                        );
+                        if !only_asks {
+                            crate::say!(
+                                "{machine}: promised term {term} to {to}, newest save here {:?}",
+                                given.newest
+                            );
+                        }
                         let made_of = found.known.now().said;
                         Answer::Promised {
                             newest: given.newest,
@@ -1044,8 +1052,6 @@ impl Keeper {
     fn take_over(&self, machine: &Arc<Machine>, was: &str) {
         let (me, times, start) = (&self.options.name, &self.options.times, Instant::now());
         let mut pause = Duration::from_millis(100);
-        // Since when others promise it something, and too few of them do.
-        let mut in_vain: Option<Instant> = None;
         loop {
             let got = self.claim(machine, false, Some(was));
             match got.and_then(|got| match got {
@@ -1071,12 +1077,6 @@ impl Keeper {
                     if machine.is_news(&why) {
                         crate::say!("{}: {was} is silent, not claimed: {why}", machine.name);
                     }
-                    if error
-                        .downcast_ref()
-                        .is_some_and(|TooFew { some, .. }| *some)
-                    {
-                        in_vain.get_or_insert_with(Instant::now);
-                    }
                 }
             }
             if machine.is_given_up() {
@@ -1088,14 +1088,6 @@ impl Keeper {
                 pause = (pause * 2).min(Duration::from_secs(2));
                 std::thread::sleep(wait);
                 continue;
-            }
-            if in_vain.is_some_and(|since| since.elapsed() > times.taken) {
-                // Whoever promises it something keeps the others from the machine, and one of those may reach more keepers than
-                // this one does. It is their turn.
-                let turn = times.taken + times.line * 4;
-                let until = now() + turn.as_millis() as u64;
-                machine.not_before.store(until, Ordering::Release);
-                return;
             }
             std::thread::sleep(wait);
             if machine.silent(me, times).as_deref() != Some(was) {
@@ -1185,21 +1177,24 @@ impl Keeper {
         Err(why)
     }
 
-    fn try_claim(
+    /// Asks everybody else who may count to promise `term` to this server or, if it `only_asks`, whether they would. It is
+    /// done once enough of them say yes, with the promise given here next: nobody waits for a dead server.
+    fn asks(
         &self,
-        machine: &Arc<Machine>,
+        machine: &Machine,
         term: u64,
         begin: bool,
         silent: bool,
-        was: Option<String>,
-    ) -> Result<Claimed, NotClaimed> {
+        only_asks: bool,
+    ) -> Result<Asked, NotClaimed> {
         let me = &self.options.name;
-        let about = machine.known.now();
-        let (token, mut keepers) = (about.token, about.keepers);
+        let About {
+            token, mut keepers, ..
+        } = machine.known.now();
         let mut others: Vec<Name> = Vec::new();
         let (tell, answers) = channel();
-        // Asks everybody who may count and was not asked yet, and says how many that are.
-        let asks = |keepers: &Set, others: &mut Vec<Name>| {
+        // Those that were not asked yet, and how many that are.
+        let ask_those = |keepers: &Set, others: &mut Vec<Name>| {
             let before = others.len();
             for other in keepers.all().filter(|other| other.name != *me) {
                 if others.iter().any(|asked| asked.name == other.name) {
@@ -1214,6 +1209,7 @@ impl Keeper {
                     begin,
                     silent,
                     knows: keepers.date(),
+                    only_asks,
                 };
                 let place = others.len();
                 others.push(other.clone());
@@ -1224,25 +1220,28 @@ impl Keeper {
             others.len() - before
         };
 
-        // The others are asked first. While they say no, nothing changed here, and a machine whose monitor only this keeper
-        // lost goes on as it was. One promise is enough, with the one given here next: nobody waits for a dead server.
-        // Unless what this one had is lost: then its own promise counts for nothing, and both others are needed. And while the
-        // keepers change it takes two of each three.
-        let counts = !machine.is_damaged();
-        let two = |keepers: &Set, others: &[Name], promised: &[(usize, Option<At>)]| {
-            let gave = promised.iter().map(|(place, _)| &others[*place].name);
-            rules::enough(keepers, |name| {
-                counts && name == me || gave.clone().any(|other| other == name)
-            })
-        };
+        let start = Instant::now();
         let mut promised = Vec::new();
         let mut forgotten = Vec::new();
         let mut made_of = None;
         let mut above = 0;
         let mut whys = Vec::new();
-        let mut waits = asks(&keepers, &mut others);
-        while !two(&keepers, &others, &promised) && waits > 0 {
-            let Ok((place, reply)) = answers.recv() else {
+        let mut waits = ask_those(&keepers, &mut others);
+        let mut until: Option<Instant> = None;
+        while waits > 0 {
+            let answer = if !self.are_enough(machine, &keepers, &others, &promised) {
+                answers.recv().ok()
+            } else if only_asks {
+                // The last one gets as long again as the others took: it may have promised a later term, and would refuse this
+                // server's monitor.
+                let until =
+                    *until.get_or_insert_with(|| Instant::now() + start.elapsed().min(TICK));
+                let left = until.saturating_duration_since(Instant::now());
+                answers.recv_timeout(left).ok()
+            } else {
+                None
+            };
+            let Some((place, reply)) = answer else {
                 break;
             };
             waits -= 1;
@@ -1264,7 +1263,7 @@ impl Keeper {
                     if known.date() > keepers.date() {
                         // Whoever knows the newest ones decides whose word counts.
                         keepers = known;
-                        waits += asks(&keepers, &mut others);
+                        waits += ask_those(&keepers, &mut others);
                     }
                 }
                 Ok(Reply::Refused(refused)) => {
@@ -1286,18 +1285,69 @@ impl Keeper {
                 "other keepers have the machine now"
             )));
         }
-        if !two(&keepers, &others, &promised) {
-            whys.sort_unstable();
-            let error = anyhow!(TooFew {
-                some: !promised.is_empty(),
-                why: format!("too few keepers promised term {term}: {}", whys.join("; ")),
-            });
-            return Err(if above > 0 {
-                NotClaimed::Higher(above, error)
-            } else {
-                NotClaimed::No(error)
+        let enough = self.are_enough(machine, &keepers, &others, &promised);
+        if enough && above == 0 {
+            return Ok(Asked {
+                keepers,
+                others,
+                promised,
+                forgotten,
+                made_of,
+                whys,
+                answers,
             });
         }
+        whys.sort_unstable();
+        let few = if enough { "not all" } else { "too few" };
+        let error = anyhow!("{few} keepers promise term {term}: {}", whys.join("; "));
+        Err(if above > 0 {
+            NotClaimed::Higher(above, error)
+        } else {
+            NotClaimed::No(error)
+        })
+    }
+
+    /// Whether those that `promised` are enough, with this keeper: one other mostly is. Unless what this one had is lost: then
+    /// its own promise counts for nothing, and both others are needed. And while the keepers change it takes two of each three.
+    fn are_enough(
+        &self,
+        machine: &Machine,
+        keepers: &Set,
+        others: &[Name],
+        promised: &[(usize, Option<At>)],
+    ) -> bool {
+        let counts = !machine.is_damaged();
+        rules::enough(keepers, |name| {
+            let gave = |(place, _): &(usize, _)| others[*place].name == name;
+            counts && name == self.options.name || promised.iter().any(gave)
+        })
+    }
+
+    fn try_claim(
+        &self,
+        machine: &Arc<Machine>,
+        term: u64,
+        begin: bool,
+        silent: bool,
+        was: Option<String>,
+    ) -> Result<Claimed, NotClaimed> {
+        let me = &self.options.name;
+        // The others are asked first. While they say no, nothing changed here, and a machine whose monitor only this keeper
+        // lost goes on as it was. Nor did anything change there: whoever promises a term keeps everybody else waiting for this
+        // server, and refuses every lower term from then on, which is not for a claim that comes to nothing. So they are asked
+        // whether they would, and then to do it.
+        if !begin {
+            self.asks(machine, term, begin, silent, true)?;
+        }
+        let Asked {
+            mut keepers,
+            others,
+            mut promised,
+            mut forgotten,
+            made_of,
+            whys,
+            answers,
+        } = self.asks(machine, term, begin, silent, false)?;
         let mine = match machine.promise(term, me, keepers.date(), For::Itself) {
             Ok(given) => {
                 forgotten.push((given.newest, given.forgotten));
@@ -1320,7 +1370,7 @@ impl Keeper {
             }
             Err(NotPromised::No(why)) => return Err(NotClaimed::No(anyhow!(why))),
         };
-        if !two(&keepers, &others, &promised) {
+        if !self.are_enough(machine, &keepers, &others, &promised) {
             // Its monitor named others just before this keeper promised.
             let error = anyhow!("its keepers changed meanwhile");
             return Err(NotClaimed::No(error));
@@ -1349,7 +1399,7 @@ impl Keeper {
                         .change(|about| about.said = made_of)
                         .map_err(|error| NotClaimed::No(error.into()))?;
                 }
-                self.fetch(machine, term, &token, &others[place])
+                self.fetch(machine, term, &others[place])
                     .with_context(|| {
                         format!(
                             "save {at:?} could not be fetched from {}",
@@ -1423,10 +1473,10 @@ impl Keeper {
     }
 
     /// Gets what this keeper lacks from the one that has the newest save.
-    fn fetch(&self, machine: &Machine, term: u64, token: &str, from: &Name) -> Result<()> {
+    fn fetch(&self, machine: &Machine, term: u64, from: &Name) -> Result<()> {
         let ask = Ask::Fetch {
             machine: machine.name.clone(),
-            token: token.to_owned(),
+            token: machine.known.now().token,
             after: machine.newest(),
         };
         let ask = says(Kind::Ask, 0, &ask);
@@ -1504,20 +1554,21 @@ impl Keeper {
     }
 }
 
-/// Too few keepers promised a term, and whether any did.
-#[derive(Debug)]
-struct TooFew {
-    some: bool,
-    why: String,
+/// Those that were asked to promise a term, and what they said.
+struct Asked {
+    /// The machine's keepers, as the one says that knows the newest.
+    keepers: Set,
+    others: Vec<Name>,
+    /// By their place among the others: the newest save of each that promised.
+    promised: Vec<(usize, Option<At>)>,
+    /// The same, and up to which save it forgot the machine.
+    forgotten: Vec<(Option<At>, Option<At>)>,
+    made_of: Option<Shape>,
+    /// Why some did not.
+    whys: Vec<String>,
+    /// Somebody may still say something.
+    answers: Receiver<(usize, Result<Reply>)>,
 }
-
-impl std::fmt::Display for TooFew {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.why)
-    }
-}
-
-impl std::error::Error for TooFew {}
 
 /// How a claim ended.
 enum Got {

@@ -784,10 +784,21 @@ impl Orders {
     async fn attempts(
         &self,
         first: proto::CallRequest,
+        mut more: Streaming<proto::CallRequest>,
     ) -> Result<Response<Answers<proto::Characters>>, Status> {
-        let said = first.said.unwrap_or_default().bytes;
+        // What is asked comes with the method, or right after it, as workers pass it on.
+        let said = match first.said {
+            Some(said) => Some(said),
+            None => more.message().await?.and_then(|next| next.said),
+        };
+        let said = said.unwrap_or_default().bytes;
         let asked = <virtax_machine::proto::Attempt as prost::Message>::decode(said.as_slice())
             .map_err(|error| Status::invalid_argument(format!("no attempt: {error}")))?;
+        if asked.command.is_empty() || asked.name.is_empty() {
+            return Err(Status::invalid_argument(
+                "an attempt has a command, and a name to know it by",
+            ));
+        }
         let (silent, attempt, connector) = self
             .blocking(|shared| {
                 let holding = lock(&shared.holding);
@@ -1955,7 +1966,7 @@ impl vmm_server::Vmm for Orders {
             Status::invalid_argument("a call names its method in its first message")
         })?;
         if first.method == crate::attempt::METHOD {
-            return self.attempts(first).await;
+            return self.attempts(first, said).await;
         }
         let own = crate::call::on_its_own(&first.method);
         let (run, channel) = self

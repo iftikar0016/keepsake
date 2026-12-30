@@ -26,6 +26,40 @@ impl Dice {
     }
 }
 
+/// A test's directory. If the test fails, the last words of its keepers are said too.
+pub struct Root(tempfile::TempDir);
+
+impl Root {
+    pub fn on(disk: impl AsRef<Path>) -> Self {
+        Self(tempfile::tempdir_in(disk).unwrap())
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Default for Root {
+    fn default() -> Self {
+        Self::on(env!("CARGO_TARGET_TMPDIR"))
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        for name in ["a", "b", "c", "d"] {
+            let log = std::fs::read_to_string(self.path().join(name).join("log"));
+            let log = log.unwrap_or_default();
+            let lines: Vec<_> = log.lines().collect();
+            let last = lines[lines.len().saturating_sub(25)..].join("\n");
+            println!("--- {name}\n{last}");
+        }
+    }
+}
+
 /// A port that is this test's until its process ends, also while its keeper is down: others test on the same computer, and
 /// a keeper of theirs would take part here. Not one that a connection may get as its own.
 pub fn free_port() -> u16 {

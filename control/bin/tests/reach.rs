@@ -61,6 +61,9 @@ static OLDER_WHOLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// Calls whose stream failed, or that were dropped, before they answered.
 static CALLS_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Attempts asked for while the machine was between two workers.
+static AWAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// The name of the attempt init still knows.
 static KEPT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -225,6 +228,9 @@ impl Reach for Fake {
                     Err(Status::unavailable("the vmm is gone"))
                 }
                 "lost" => Err(Status::unavailable("the vmm is gone")),
+                "away" if AWAY.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 => {
+                    Err(Status::not_found("no such machine"))
+                }
                 "older" => Err(Status::unimplemented("init has no such service")),
                 "busy" => Err(Status::failed_precondition("an attempt is under way")),
                 _ => Ok(Response::new(Box::pin(tokio_stream::iter([Ok(Chunk {
@@ -678,10 +684,19 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
         let said = said.into_inner();
         assert_eq!(said.outcome(), Outcome::Counts);
         assert_eq!(said.output, b"within 30");
-        for (command, outcome) in [("kept", Outcome::Counts), ("lost", Outcome::Failed)] {
+        for (command, outcome) in [
+            ("kept", Outcome::Counts),
+            ("lost", Outcome::Failed),
+            ("away", Outcome::Counts),
+        ] {
             let said = inside.attempt(attempt(command, Some(5))).await.unwrap();
             assert_eq!(said.into_inner().outcome(), outcome, "{command}");
         }
+        assert_eq!(
+            tally(&AWAY),
+            3,
+            "it is asked for again until its worker has it"
+        );
         for (command, within, says) in [
             ("older", None, "knows no attempts"),
             ("busy", None, "an attempt is under way"),

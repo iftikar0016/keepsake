@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|everything|monitor|both|split|freeze|move|moving|drain|heal|attempt [ROUNDS]
+#   cut.sh one|all|everything|monitor|both|stuck|split|freeze|restart|move|moving|drain|heal|attempt [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
@@ -11,8 +11,12 @@
 # everything  all three do, and the server that has the pool and the public addresses with them
 # monitor  only the monitor of "memory" is killed
 # both     the server "memory" runs on, and the one it runs on then, a moment after it went on there
+# stuck    the server that is next in line for "memory" cannot start a machine any more: its KVM is away. Then the one "memory"
+#          runs on goes down. The third one gets its turn after ten seconds
 # split    the server "memory" runs on is cut off from the other two for 12 seconds, and lives on: callers still reach it
 # freeze   the monitor of "memory" is stopped for 4 seconds, and then goes on as if nothing had been
+# restart  nothing is cut off: on one server after the other the keeper, the storage server, the worker and the control node are
+#          started again, as an upgrade of virtax does
 # move     nothing is cut off: "memory" is moved to another of its servers, and then "bank"
 # moving   "memory" is moved, and within the same half second the server it goes to goes down, or every other time the one it leaves
 # drain    the server "memory" runs on is drained: both machines leave it, and a fourth one gets its copies. As soon as the
@@ -55,6 +59,9 @@ whole() { local server had one have; for _ in $(seq 360); do had=0 have=""
 # The monitor that writes what the machine's disk is told: one that only stands by for it does not.
 kill_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && kill -9 \$p && echo hit; done; true'"; }
 freeze_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && { kill -STOP \$p && sleep 4 && kill -CONT \$p && echo hit; }; done; true'"; }
+# Nothing can start a machine there any more, and nothing stands by for one. What runs there runs on.
+cripple() { ssh "${NODES[$1]}" "sudo sh -c 'mv /dev/kvm /dev/kvm.away && for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q virtax-memory && ! ls -l /proc/\$p/fd | grep -q /kept/ && kill -9 \$p && echo hit; done; true'"; }
+mend() { ssh "${NODES[$1]}" "sudo sh -c '[ -e /dev/kvm ] || mv /dev/kvm.away /dev/kvm'"; }
 # Nothing gets from this server to the other two and their control nodes any more, or back.
 split() { local server others=(); for server in "${!NODES[@]}"; do [ "$server" = "$1" ] || others+=("${NODES[$server]#*@}"); done; others+=($CONTROLS); others=$(IFS=,; echo "${others[*]}")
   ssh "${NODES[$1]}" "sudo sh -c 'nft -f - && sleep 12; nft delete table ip cut_off'" <<RULES
@@ -67,7 +74,7 @@ table ip cut_off {
 RULES
 }
 for round in $(seq "$rounds"); do
-  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null tries=() attempts=null
+  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30; [[ "$how" = stuck || "$how" = restart ]] && seconds=40; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null tries=() attempts=null
   declare -A boots=(); for server in "${!NODES[@]}" ${EDGE_NODE:+edge}; do boots[$server]=$(boot "$server"); [ -n "${boots[$server]}" ]; done; hit=1
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
   python3 bank.py "$EDGE" "$PORT_bank" "$seconds" 8 < /dev/null > said.bank 2>&1 & bank=$!
@@ -76,6 +83,7 @@ for round in $(seq "$rounds"); do
     monitor) [ -n "$(kill_monitor "$from")" ] || hit=0 ;;
     freeze) [ -n "$(freeze_monitor "$from")" ] || hit=0 ;;
     split) split "$from" ;;
+    restart) for server in $(printf '%s\n' "${!NODES[@]}" | sort); do for unit in keeper storage worker control; do ssh "${NODES[$server]}" "! systemctl is-active -q virtax-$unit || sudo systemctl restart virtax-$unit" || hit=0; sleep 1.5; done; done ;;
     move) for machine in "$MACHINE_memory" "$MACHINE_bank"; do vx machine move "$machine" --wait > /dev/null || hit=0; done ;;
     moving) to=$(keep "$MACHINE_memory" | grep -vx "$from" | shuf -n 1); second=$to; [ $((round % 2)) = 1 ] || second=$from
       # The crash comes two seconds after down is called. The move may find that its other end is gone.
@@ -88,6 +96,8 @@ for round in $(seq "$rounds"); do
     everything) down "${!NODES[@]}" edge ;;
     both) down "$from"; second=$from; for _ in $(seq 100); do second=$(on "$MACHINE_memory"); [ "$second" != "$from" ] && break; sleep 0.1; done
       if [ "$second" != "$from" ]; then down "$second"; else hit=0; fi ;;
+    stuck) next=$(vx --json machine get "$MACHINE_memory" | jq -r --arg on "$from" '[.protected.keepers[] | select(. != $on)][0]')
+      [ -n "$(cripple "$next")" ] || hit=0; down "$from" ;;
     drain) begins=$(date +%s.%N); vx node drain "$from" > /dev/null || hit=0
       for _ in $(seq 150); do vx node list | grep -q "^$from .* drained " && healed=$(bc <<< "$(date +%s.%N) - $begins") && break; sleep 0.2; done
       # Nothing names it any more, and no copy is wanting.
@@ -115,6 +125,7 @@ for round in $(seq "$rounds"); do
     all) went_down "${!NODES[@]}" || hit=0 ;;
     everything) went_down "${!NODES[@]}" edge || hit=0 ;;
     both) [ $hit = 0 ] || went_down "$from" "$second" || hit=0 ;;
+    stuck) [ "$(on "$MACHINE_memory")" != "$next" ] || hit=0; mend "$next"; went_down "$from" || hit=0 ;;
     drain) went_down "$from" || hit=0; vx node undrain "$from" > /dev/null || hit=0 ;;
     heal) went_down "$gone" || hit=0; [ $hit = 0 ] || went_down "$from" || hit=0
       # It comes back: every other time with its old copies, which nobody asks for any more, else as after a new disk.
@@ -123,7 +134,7 @@ for round in $(seq "$rounds"); do
   said_memory=$(last said.memory) said_bank=$(last said.bank)
   [ "$said_memory" != null ] && [ "$said_bank" != null ] || failed=1 # A judge that broke off found something it was not made for.
   # Nobody noticed anything: then the machine was not hit either.
-  if [ $failed = 0 ] && { [ $hit = 0 ] || { [[ "$how" != move && "$how" != drain ]] && ! jq -e '([.longest_silence_s, .longest_deaf_s] | max) > 0.09' <<< "$said_memory" > /dev/null; }; }; then echo "$how $round: the machine was not hit; not counted"; continue; fi
+  if [ $failed = 0 ] && { [ $hit = 0 ] || { [[ "$how" != move && "$how" != drain && "$how" != restart ]] && ! jq -e '([.longest_silence_s, .longest_deaf_s] | max) > 0.09' <<< "$said_memory" > /dev/null; }; }; then echo "$how $round: the machine was not hit; not counted"; continue; fi
   jq -nc --arg how "$how" --argjson round "$round" --argjson failed "$failed" --arg cut "$cut" --arg from "$from" --arg to "$(on "$MACHINE_memory")" --arg bank_from "$bank_from" --arg bank_to "$(on "$MACHINE_bank")" \
     --argjson memory "$(jq -c 'if . then del(.marks) else . end' <<< "$said_memory")" --argjson bank "$said_bank" --argjson healed "$healed" --argjson attempts "$attempts" \
     '{how:$how,round:$round,failed:$failed,cut:$cut,from:$from,to:$to,bank_from:$bank_from,bank_to:$bank_to,memory:$memory,bank:$bank} + (if $healed then {healed_s:$healed} else {} end) + (if $attempts then {attempts:$attempts} else {} end)' | tee -a results.jsonl |

@@ -31,9 +31,23 @@ impl Api {
             within: asked.within.unwrap_or(WITHIN),
             name: name.clone(),
         };
-        let told: Result<Attempted, Status> = self
-            .unary(&machine, "/virtax.vmm.Attempt/Run", &attempt)
-            .await;
+        let until = Instant::now() + BACK;
+        let told = loop {
+            let told: Result<Attempted, Status> = self
+                .unary(&machine, "/virtax.vmm.Attempt/Run", &attempt)
+                .await;
+            match told {
+                // Its worker has it no more, or not yet, and asked nothing of it: it is on its way back.
+                Err(status)
+                    if status.code() == Code::NotFound
+                        && self.has(&machine)
+                        && Instant::now() < until =>
+                {
+                    tokio::time::sleep(AGAIN).await;
+                }
+                told => break told,
+            }
+        };
         let mut said = match told {
             Ok(said) => said,
             // An older vmm passes it on to init, which has no such service.
@@ -62,6 +76,12 @@ impl Api {
         Ok(said)
     }
 
+    fn has(&self, machine: &str) -> bool {
+        let state = self.state();
+        let machines = state.table::<virtax_cluster::state::Machines>();
+        machines.get(&String::from(machine)).is_some()
+    }
+
     /// Whether the machine's init knows a command of that name. While an attempt is under way its answer is held back with all
     /// else, so none comes that is not to stay.
     async fn knows(&self, machine: &str, name: &str) -> Option<bool> {
@@ -79,14 +99,15 @@ impl Api {
             };
             match tokio::time::timeout_at(until, asking).await {
                 Ok(Ok(Some(_))) => return Some(true),
-                Ok(Err(status))
-                    if failure::detail_name(&status).as_deref()
-                        == Some("virtax.init.NoSuchExec") =>
-                {
-                    return Some(false);
-                }
-                _ => tokio::time::sleep(AGAIN).await,
+                Ok(Err(status)) => match failure::detail_name(&status).as_deref() {
+                    Some("virtax.init.NoSuchExec") => return Some(false),
+                    // It was stopped, and nobody in it will ever say.
+                    Some("virtax.machine.WrongPhase") => return None,
+                    _ => {}
+                },
+                _ => {}
             }
+            tokio::time::sleep(AGAIN).await;
         }
         None
     }

@@ -128,7 +128,21 @@ pub(crate) fn lacks_another(machine: &proto::Placed) -> bool {
         && kept.is_some_and(|kept| kept.leaving.is_some() && kept.coming.is_none() && !kept.ending)
 }
 
-/// After every change: one of whose keepers is to leave gets another one as soon as a worker can take it.
+/// Whether the keeper that is to leave `machine` is back, and nothing else has it leave.
+fn is_back(state: &State, machine: &str) -> bool {
+    let kept = machine_at(state, machine)
+        .ok()
+        .and_then(|machine| machine.protected.as_ref());
+    kept.is_some_and(|kept| {
+        kept.leaving.as_ref().is_some_and(|leaving| {
+            !kept.behind.contains(leaving)
+                && super::worker_at(state, leaving).is_ok_and(crate::state::takes_machines)
+        })
+    })
+}
+
+/// After every change: one of whose keepers is to leave gets another one as soon as a worker can take it. If that keeper is back
+/// before, it stays.
 pub(in crate::apply) fn choose_others(state: &mut State) {
     let lacking: Vec<String> = state
         .table::<Machines>()
@@ -136,7 +150,15 @@ pub(in crate::apply) fn choose_others(state: &mut State) {
         .map(|machine| machine.id.clone())
         .collect();
     for machine in lacking {
-        choose(state, &machine, None);
+        if is_back(state, &machine) {
+            let _ = change_machine(state, &machine, |machine| {
+                if let Some(kept) = &mut machine.protected {
+                    kept.leaving = None;
+                }
+            });
+        } else {
+            choose(state, &machine, None);
+        }
     }
 }
 
@@ -156,13 +178,6 @@ pub(super) fn said(state: &mut State, said: &proto::reported::Kept) -> Result<()
     distinct.dedup();
     let given_up = said.given_up.as_deref().filter(|it| is_coming(kept, it));
     let given_up = given_up.map(str::to_owned);
-    // It is back before there was another one, and nothing else has it leave.
-    let back = kept.coming.is_none()
-        && kept.leaving.as_ref().is_some_and(|leaving| {
-            said.replace.as_ref() != Some(leaving)
-                && !said.behind.contains(leaving)
-                && super::worker_at(state, leaving).is_ok_and(crate::state::takes_machines)
-        });
     change_machine(state, &said.machine, |machine| {
         let Some(kept) = &mut machine.protected else {
             return;
@@ -171,7 +186,7 @@ pub(super) fn said(state: &mut State, said: &proto::reported::Kept) -> Result<()
             kept.keepers.clone_from(&said.keepers);
         }
         let gone = |leaving: &String| !kept.keepers.contains(leaving);
-        if back || kept.leaving.as_ref().is_some_and(gone) {
+        if kept.leaving.as_ref().is_some_and(gone) {
             (kept.leaving, kept.coming) = (None, None);
         }
         if given_up.is_some() {
