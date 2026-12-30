@@ -125,7 +125,9 @@ for round in $(seq "$rounds"); do
     all) went_down "${!NODES[@]}" || hit=0 ;;
     everything) went_down "${!NODES[@]}" edge || hit=0 ;;
     both) [ $hit = 0 ] || went_down "$from" "$second" || hit=0 ;;
-    stuck) [ "$(on "$MACHINE_memory")" != "$next" ] || hit=0; mend "$next"; went_down "$from" || hit=0 ;;
+    stuck) [ "$(on "$MACHINE_memory")" != "$next" ] || hit=0; mend "$next"; went_down "$from" || hit=0
+      # Now and then the third one is faster, and nobody ever asked the one that cannot.
+      ssh "${NODES[$next]}" "sudo journalctl -q -o cat --since @${cut%.*} -u virtax-keeper | grep -q '^$MACHINE_memory: .* claimed for this server'" || hit=0 ;;
     drain) went_down "$from" || hit=0; vx node undrain "$from" > /dev/null || hit=0 ;;
     heal) went_down "$gone" || hit=0; [ $hit = 0 ] || went_down "$from" || hit=0
       # It comes back: every other time with its old copies, which nobody asks for any more, else as after a new disk.
