@@ -6,6 +6,7 @@ use std::io::{Read, Write as _};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,6 +34,8 @@ const BEAT: Duration = Duration::from_millis(20);
 const SHORTLY: Duration = Duration::from_micros(50);
 /// Between two attempts to reach a keeper.
 const PAUSE: Duration = Duration::from_millis(100);
+/// So long after it is over at most, nobody waits any more for a server that is out of reach.
+const LETS_BE: Duration = Duration::from_millis(5);
 /// How long the third keeper is waited for once two know that the machine ended.
 const THIRD: Duration = Duration::from_millis(300);
 /// For an answer, and for what was sent to be taken.
@@ -754,7 +757,7 @@ impl Links {
             (talk.taken, talk.keepers.clone())
         };
         let until = Instant::now() + within;
-        let (tell, told) = std::sync::mpsc::channel();
+        let (tell, told) = channel();
         for keeper in keepers.all().cloned() {
             let (links, tell) = (self.clone(), tell.clone());
             // Not waited for: whichever two are first will do.
@@ -1031,7 +1034,8 @@ impl Links {
         }
     }
 
-    /// Keeps one keeper up to date for as long as the machine lives.
+    /// Keeps one keeper up to date for as long as the machine lives. Ends at once when it is over, wherever it is: the machine
+    /// may stand still until then.
     fn keep_up(&self, index: usize) {
         let keeper = lock(&self.talk).links[index].keeper.clone();
         let mut said = String::new();
@@ -1060,7 +1064,30 @@ impl Links {
                 tracing::warn!(keeper = %keeper.name, "a keeper is not kept up to date: {ended}");
                 said = ended;
             }
-            std::thread::sleep(PAUSE);
+            let again = Instant::now() + PAUSE;
+            let mut talk = lock(&self.talk);
+            while talk.over != Over::Gone {
+                let left = again.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                talk = self.wait(&self.news, talk, left);
+            }
+        }
+    }
+
+    /// As `connects`, for as long as it is not over. A server that is out of reach says neither yes nor no.
+    fn reaches(&self, keeper: &Keeper) -> anyhow::Result<TcpStream> {
+        let (tell, told) = channel();
+        let there = keeper.clone();
+        // Left behind if need be: it has nothing of the machine.
+        std::thread::Builder::new().spawn(move || tell.send(Self::connects(&there)))?;
+        loop {
+            match told.recv_timeout(LETS_BE) {
+                Ok(connected) => return connected,
+                Err(RecvTimeoutError::Timeout) if lock(&self.talk).over != Over::Gone => {}
+                Err(_) => anyhow::bail!("no connection, and none is needed any more"),
+            }
         }
     }
 
@@ -1082,7 +1109,7 @@ impl Links {
 
     /// One connection, until it ends. `Ok` when nothing is left to say to the keeper.
     fn connection(&self, index: usize, keeper: &Keeper) -> anyhow::Result<()> {
-        let mut stream = Self::connects(keeper)?;
+        let mut stream = self.reaches(keeper)?;
         let open = {
             let mut talk = lock(&self.talk);
             if talk.over == Over::Gone || talk.links[index].left {

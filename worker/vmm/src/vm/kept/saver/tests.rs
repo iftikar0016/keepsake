@@ -2,6 +2,7 @@
 //! be the machine's memory, byte for byte.
 
 use std::collections::BTreeMap;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -1152,6 +1153,54 @@ fn who_refuses_while_two_forget_ends_nothing() {
         assert_eq!(keepers[2].has().forgot, 0, "it refused, first: {first}");
         nothing_wrong(&outside);
     }
+}
+
+/// Where a server is that is out of reach: it takes no connection, and refuses none, for as long as the others are kept.
+fn out_of_reach() -> (String, impl Sized) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    // SAFETY: a plain system call on a socket of ours.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let at = listener.local_addr().expect("its address");
+    let mut waiting = Vec::new();
+    let soon = Duration::from_millis(100);
+    while let Ok(waits) = std::net::TcpStream::connect_timeout(&at, soon) {
+        waiting.push(waits);
+    }
+    (at.to_string(), (listener, waiting))
+}
+
+/// As protection ends the machine stands still until its saver is gone. That waits for no answer of a server that gives none.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn as_it_ends_nobody_waits_for_a_keeper_out_of_reach() {
+    let (at, _others) = out_of_reach();
+    let took: Vec<_> = (0..6)
+        .map(|round| {
+            let directory = tempfile::tempdir().expect("a directory");
+            let outside = outside_with(2, directory.path(), &Arc::default());
+            let mut kept = kept(1, None, &outside.keepers);
+            kept.keepers.push(proto::Keeper {
+                name: "k2".into(),
+                at: at.clone(),
+            });
+            let (mut running, subject) = Running::new(None, None, &outside, 75);
+            running.goes();
+            let saver = Saver::start(subject, &kept).expect("it starts");
+            saver.protected(SOON).expect("protected");
+            // Now in the middle of an attempt to reach it, now between two of them.
+            std::thread::sleep(Duration::from_millis(110 * round));
+            running.stops();
+            saver.last(LAST).expect("all of it is confirmed");
+            saver.forget().expect("two forget it");
+            let begun = Instant::now();
+            drop(saver);
+            nothing_wrong(&outside);
+            begun.elapsed()
+        })
+        .collect();
+    println!("gone after {took:?}");
+    let longest = took.iter().max().expect("some");
+    assert!(*longest < Duration::from_millis(60), "{longest:?}");
 }
 
 /// The end of being kept, as `Vm::unprotect` does it. While two keepers don't forget the machine it goes on protected, and
