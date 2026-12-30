@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package virtax.worker;
+
+// Served by an ingress node, on the port of its replica: the worker a
+// protected machine runs on tells it the machine's open connections that came
+// in by it, which it forgets when it loses its power. Without them it drops
+// what the machine sends to a caller who only listens.
+service Entrances {
+  // Refused while the ingress node does not know yet that the machine is
+  // protected and on that worker: the worker tells it again.
+  rpc Enter(EnterRequest) returns (EnterAnswer);
+}
+
+message EnterRequest {
+  string machine = 1;
+  // The worker that tells.
+  string from = 2;
+  repeated Flow connections = 3;
+}
+
+message EnterAnswer {
+  // How many of them the ingress node did not have, and has now.
+  uint32 entered = 1;
+}
+
+enum Transport {
+  TRANSPORT_TCP = 0;
+  TRANSPORT_UDP = 1;
+}
+
+message Flow {
+  string machine = 1;
+  uint32 machine_port = 2;
+  string other = 3;
+  uint32 other_port = 4;
+  Transport transport = 5;
+}

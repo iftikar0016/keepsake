@@ -795,6 +795,9 @@ fn changed_disk<T>(
 mod measure_tests;
 
 fn applied(state: &mut State, change: Change) -> Applied {
+    if let Some(machine) = protect::lifted_first(state, &change) {
+        return protect::judged(state, change, &machine);
+    }
     match change {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
         Change::Built(built) => self::built(state, built),
@@ -825,7 +828,11 @@ fn applied(state: &mut State, change: Change) -> Applied {
             true => pin::pinned_said(state, said),
             false => Err(unknown_below_ninth()),
         },
-        Change::ProtectMachine(_) | Change::UnprotectMachine(_) | Change::TakeOver(_)
+        Change::ProtectMachine(_)
+        | Change::UnprotectMachine(_)
+        | Change::TakeOver(_)
+        | Change::HandOver(_)
+        | Change::LiftProtection(_)
             if !crate::rules::sixteenth(state) =>
         {
             Err(malformed("the change is empty"))
@@ -833,6 +840,8 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::ProtectMachine(change) => protect::protect(state, &change),
         Change::UnprotectMachine(change) => protect::unprotect(state, &change),
         Change::TakeOver(change) => protect::take_over(state, &change),
+        Change::HandOver(change) => protect::hand_over(state, &change),
+        Change::LiftProtection(change) => protect::lift(state, change),
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -870,6 +879,8 @@ fn applied(state: &mut State, change: Change) -> Applied {
             Ok(Answer::of(&proto::ReportOutcomes { outcomes }))
         }
         Change::Join(change) => join(state, change),
+        // Its keeper stays the keeper of the machines it keeps. Where a fourth worker has room, that one is to take its place:
+        // here for the machines that run elsewhere, and in `protect::hand_over` for one that just left.
         Change::Drain(change) => membership(state, &change.node, proto::Membership::Draining),
         Change::Undrain(change) => membership(state, &change.node, proto::Membership::Serving),
         Change::Exclude(change) => placement(state, &change.node, proto::Placement::Excluded),
@@ -961,7 +972,6 @@ fn applied(state: &mut State, change: Change) -> Applied {
             answer
         }
         Change::PauseMachine(change) => {
-            protect::refused(state, &change.machine)?;
             settled(state, &change.machine)?;
             want(state, &change.machine, &[Phase::Running], Phase::Paused)
         }
@@ -970,7 +980,6 @@ fn applied(state: &mut State, change: Change) -> Applied {
             want(state, &change.machine, &[Phase::Paused], Phase::Running)
         }
         Change::HibernateMachine(change) => settled(state, &change.machine).and_then(|()| {
-            protect::refused(state, &change.machine)?;
             let answer = want(
                 state,
                 &change.machine,
@@ -1340,6 +1349,9 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
 fn membership(state: &mut State, node: &str, to: proto::Membership) -> Applied {
     worker_at(state, node)?;
     in_place(state, node, |member| member.set_membership(to));
+    if to == proto::Membership::Draining {
+        protect::heal::drains(state, node);
+    }
     settle_drains(state);
     Ok(Answer::of(worker_at(state, node)?))
 }
@@ -1536,6 +1548,7 @@ fn held_back(state: &State, worker: &str) -> proto::Holding {
                 .as_ref()
                 .is_some_and(|arriving| arriving.from == worker)
         })
+        .chain(protect::handed_over_by(state, &worker))
         .map(|machine| machine.id.clone())
         .collect();
     arriving.sort();
@@ -2971,7 +2984,6 @@ fn grow_disk(state: &mut State, change: proto::GrowDisk) -> Applied {
     if disk.frozen {
         return Err(model::DiskFrozen { disk: change.disk }.into());
     }
-    protect::disk_refused(state, &change.disk)?;
     lost::refused(state, [change.disk.as_str()])?;
     let answer = changed_disk(state, &change.disk, |disk| {
         disk.size = change.size;
@@ -4354,14 +4366,8 @@ fn running(machine: &proto::Placed) -> Result<(), Refusal> {
 
 fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
     let machine = machine_at(state, &change.machine)?;
-    if let Err(refusal) = protect::refused(state, &change.machine) {
-        if change.draining.is_empty() {
-            return Err(refusal);
-        }
-        return change_machine(state, &change.machine, |machine| {
-            machine.waiting = Some(format!("{DRAIN_STAYS}{}", refusal.reason));
-            Answer::of(&*machine)
-        });
+    if protect::holds(machine) {
+        return protect::moves(state, &change);
     }
     if !change.to.is_empty() && machine.moving.as_deref() == Some(change.to.as_str()) {
         return Ok(Answer::of(machine));
@@ -4651,7 +4657,6 @@ fn woken(state: &State, machine: &proto::Placed) -> bool {
 
 fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {
     machine_at(state, &change.machine)?;
-    protect::refused(state, &change.machine)?;
     settled(state, &change.machine)?;
     let machine = machine_at(state, &change.machine)?;
     not_arriving(machine, crate::rules::ninth(state))?;
@@ -4708,7 +4713,6 @@ fn pluggable(machine: &proto::Placed, ninth: bool) -> Result<(), Refusal> {
 }
 
 fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
-    protect::refused(state, &change.machine)?;
     let machine = machine_at(state, &change.machine)?;
     pluggable(machine, crate::rules::ninth(state))?;
     let device = change.device.unwrap_or_default();
@@ -4846,7 +4850,6 @@ fn open_on(machine: &proto::Placed) -> Option<String> {
 }
 
 fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
-    protect::refused(state, &change.machine)?;
     let ninth = crate::rules::ninth(state);
     let eleventh = crate::rules::eleventh(state);
     if let Ok(machine) = machine_at(state, &change.machine) {
@@ -5852,10 +5855,14 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Unprotected(machine)) if crate::rules::sixteenth(state) => {
             protect::ended(state, &machine)
         }
+        Some(Reported::Settled(machine)) if crate::rules::sixteenth(state) => {
+            protect::settled_again(state, &machine)
+        }
         Some(
             Reported::HoldsNothing(_)
             | Reported::Protected(_)
             | Reported::Unprotected(_)
+            | Reported::Settled(_)
             | Reported::Reached(_)
             | Reported::Lost(_)
             | Reported::Found(_),
@@ -6837,6 +6844,7 @@ pub use room::PIECE as POOL_PIECE;
 pub use room::no_piece;
 mod protect;
 pub(crate) use protect::heal::{all as all_keepers, lacks_another};
+pub use protect::is_kept;
 pub(crate) use protect::lacks_keepers;
 #[cfg(test)]
 mod room_tests;

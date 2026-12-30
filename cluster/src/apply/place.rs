@@ -1129,6 +1129,22 @@ pub fn others(state: &State, need: &Need, not: &str, count: usize) -> Vec<String
         .collect()
 }
 
+/// That one of `workers` that has given the least of its memory; the first of
+/// two that are alike.
+pub fn roomiest(state: &State, workers: &[&str]) -> Option<String> {
+    let room = |worker: &&&str| match worker_at(state, worker).ok()?.memory_total {
+        Some(total) => Some(Room::Given {
+            given: given_to(state, worker),
+            total,
+        }),
+        None => Some(Room::Unknown),
+    };
+    let roomy = workers.iter().filter_map(|it| Some((*it, room(&it)?)));
+    roomy
+        .min_by(|(_, one), (_, other)| before(*one, *other))
+        .map(|(worker, _)| String::from(worker))
+}
+
 /// Whether only its endpoint keeps `worker` from taking a machine of
 /// `need`: it would take one that needs no fabric.
 fn only_the_fabric(state: &State, worker: &str, need: &Need) -> bool {

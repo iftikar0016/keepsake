@@ -1339,6 +1339,162 @@ async fn a_monitor_that_stands_by_goes_on_at_once() {
     drop(monitor.program);
 }
 
+/// Has everything that is sent to the machine come to this tap, as workers do, whatever else is heard of it from another.
+fn points_at(tap: &str) {
+    let done = Command::new("bridge")
+        .args(["fdb", "replace", "02:00:0a:62:00:02", "dev", tap])
+        .args(["master", "static", "sticky"])
+        .output();
+    let done = done.expect("bridge runs");
+    assert!(done.status.success(), "{done:?}");
+}
+
+/// What is killed in the middle of a hand-over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dies {
+    Nobody,
+    /// The monitor the machine leaves.
+    Old,
+    /// The one it goes to.
+    New,
+    /// The keeper beside neither of the two.
+    Third,
+}
+
+/// Handed over while it runs, back and forth between the servers: its monitor has it stand still, the keeper it goes to
+/// claims it, and at that its monitor ends and says nothing more. In every second round somebody is killed, at any moment.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn a_machine_handed_over_while_it_runs_forgets_nothing_and_speaks_with_one_voice() {
+    let rounds = std::env::var("VIRTAX_TRY_ROUNDS").map_or(100, |rounds| rounds.parse().unwrap());
+    let mut trial = Try::new(128 << 20);
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    let connection = Connection::open();
+    connection.goes_on("its boot").await;
+    trial.protect(&mut monitor, 0).await;
+    let mut dice = 0x9e37_79b9_7f4a_7c15u64;
+    let mut roll = move |most: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % most
+    };
+    let mut from = 0;
+    let (mut waits, mut standstills) = (Vec::new(), Vec::new());
+    for round in 0..rounds {
+        let on = (from + 1 + roll(2) as usize) % 3;
+        let third = 3 - from - on;
+        let dies = match round % 8 {
+            1 | 5 => Dies::Old,
+            3 => Dies::Third,
+            7 => Dies::New,
+            _ => Dies::Nobody,
+        };
+        let mut standby = trial.stand_by(on).await;
+        trial.is_ready(&mut standby).await;
+        // Every keeper has it again, as a worker that hands a machine over sees to.
+        trial.keep_up(&mut monitor, &[0, 1, 2]).await;
+        tokio::time::sleep(Duration::from_millis(roll(40))).await;
+        connection.waited.store(0, Ordering::SeqCst);
+        let moment = Duration::from_micros(roll(12_000));
+        let old = monitor.program.0.id();
+        let killing = match dies {
+            Dies::Old => Some(old),
+            Dies::New => Some(standby.program.0.id()),
+            Dies::Third => Some(trial.keepers[third].0.id()),
+            Dies::Nobody => None,
+        };
+        let killing = killing.map(|pid| {
+            std::thread::spawn(move || {
+                std::thread::sleep(moment);
+                // SAFETY: a plain system call, on a program of this test that nobody has waited for.
+                unsafe { libc::kill(i32::try_from(pid).unwrap(), libc::SIGKILL) };
+            })
+        });
+        // The cluster agreed: from here on it is sent there, and waits on the tap.
+        points_at(standby.tap);
+        let began = Instant::now();
+        let handed = monitor.client.hand_over(HandOverRequest {}).await;
+        assert!(handed.is_ok() || killing.is_some(), "{handed:?}");
+        let keeper = trial.keeper(on);
+        let claimed = tokio::task::block_in_place(|| keeper.claim(NAME, None, WITHIN)).unwrap();
+        let claimed_after = began.elapsed();
+        // One that may be gone by now is not listened to.
+        if dies != Dies::New {
+            trial.listen(&mut standby).await;
+        }
+        let kept = trial.kept(&claimed, on);
+        let went_on = standby.client.go_on(GoOnRequest { kept: Some(kept) }).await;
+        let took = began.elapsed();
+        if let Some(killing) = killing {
+            killing.join().unwrap();
+        }
+        let after =
+            format!("hand-over {round} from {from} to {on}, killed: {dies:?} after {moment:?}");
+        let since = Instant::now();
+        let ended = loop {
+            if let Some(ended) = monitor.program.0.try_wait().unwrap() {
+                break ended;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(1),
+                "{after}: the one before still lives"
+            );
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        };
+        if dies != Dies::Old {
+            assert_eq!(ended.code(), Some(86), "{after}: the one before is refused");
+        }
+        if dies == Dies::New {
+            // Wherever it was: the third one goes on.
+            drop(standby.program);
+            let claimed = trial.keeper(third).claim(NAME, None, WITHIN).unwrap();
+            standby = trial.up(Some(trial.kept(&claimed, third))).await;
+            points_at(standby.tap);
+            from = third;
+        } else {
+            went_on.unwrap_or_else(|error| panic!("{after}: {error}\n{}", trial.logs()));
+            from = on;
+        }
+        trial.goes_on(&after).await;
+        connection.goes_on(&after).await;
+        if dies == Dies::Nobody {
+            waits.push(Duration::from_micros(
+                connection.waited.load(Ordering::SeqCst),
+            ));
+            standstills.push((claimed_after, took));
+        }
+        if dies == Dies::Third {
+            trial.keepers[third] = trial.start_keeper(third);
+            trial.keeper_is_up(third);
+        }
+        monitor = standby;
+    }
+    waits.sort();
+    standstills.sort_by_key(|(_, took)| *took);
+    let half = waits.len() / 2;
+    println!(
+        "virtax-try: {rounds} hand-overs, somebody killed in half of them. In the others the longest wait for an answer was {:.1?} (half of the times), {:.1?} (nine of ten), {:.1?} at most; claimed after {:.1?}, and it ran after {:.1?}, {:.1?} at most",
+        waits[half],
+        waits[waits.len() * 9 / 10],
+        waits[waits.len() - 1],
+        standstills[half].0,
+        standstills[half].1,
+        standstills[standstills.len() - 1].1,
+    );
+    // A question that got lost is asked again after 200 ms at the earliest.
+    assert!(
+        waits[half] < Duration::from_millis(200),
+        "questions get lost"
+    );
+    let (answered, longest) = connection.close();
+    println!(
+        "virtax-try: one connection was open through all of it: {answered} questions answered, the longest wait {longest:.0?}"
+    );
+    drop(monitor.program);
+}
+
 /// As large as VIRTAX_TRY_MEMORY_MIB says, seven eighths of it not zeros: it takes as long as with a small one.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "as the others, and needs six times the memory of the machine: VIRTAX_TRY_MEMORY_MIB (2048)"]

@@ -218,6 +218,7 @@ pub fn reporting(change: &Change) -> Reporting {
                 .collect(),
         }),
         Change::Unprotected { machine } => R::Unprotected(machine.0.clone()),
+        Change::Settled { machine } => R::Settled(machine.0.clone()),
         Change::Taken {
             point,
             machine,

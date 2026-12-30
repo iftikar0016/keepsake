@@ -14,7 +14,7 @@ use vm_memory::{GuestAddress, GuestMemoryBackend};
 use super::claim::Claim;
 use super::disk::{Disk, Written};
 use super::gate::{Bell, Kept as _};
-use super::saver::{Saver, Subject, pages};
+use super::saver::{LAST, Saver, Subject, pages};
 use super::state::{Processors, Reader};
 use super::{Device, Kit, Part};
 use crate::fitting::Fittings;
@@ -29,6 +29,8 @@ use crate::vm::{Built, How, Setup, Shape, Steps, Vm, Wanted, arch, comeback, fit
 
 /// The longest a machine that goes on is held for its memory to be put in its processors' sight.
 const IN_SIGHT: Duration = Duration::from_millis(150);
+/// The longest a machine that is handed over stands still for its keepers to have it.
+const HANDED_OVER: Duration = Duration::from_secs(1);
 
 fn block_label(block: &Block) -> Label {
     Label {
@@ -377,7 +379,7 @@ impl Vm {
         }
         let _ = self.processors.pause();
         let over = kept
-            .last()
+            .last(LAST)
             .context("the machine's last save is not confirmed")
             .and_then(|()| {
                 // First, as for whoever touches the devices from outside: a save that is under way has them, and wants the
@@ -398,6 +400,21 @@ impl Vm {
         let back = self.exchange_back(machine, fittings, false);
         self.processors.resume();
         back
+    }
+
+    /// The machine is about to be claimed for another server: it stands still from here on, and its keepers have it as it is
+    /// now, with everything that was sent to it. Whoever claims it goes on from there, and ends this vmm (rule 5). Nothing
+    /// rests on this: without it the claim goes on from the save before, and what was sent since is sent again.
+    pub fn hand_over(&self) -> anyhow::Result<()> {
+        let saver = lock(&self.saver);
+        let kept = saver
+            .as_ref()
+            .filter(|kept| !kept.is_open())
+            .context("the machine is not protected")?;
+        let _ = self.processors.pause();
+        kept.last(HANDED_OVER).inspect_err(|_| {
+            self.processors.resume();
+        })
     }
 
     /// Exchanges the machine's disks and nets for those made for a protected one, while it runs.

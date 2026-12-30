@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|everything|monitor|both|split|freeze [ROUNDS]
+#   cut.sh one|all|everything|monitor|both|split|freeze|move [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
@@ -13,6 +13,7 @@
 # both     the server "memory" runs on, and the one it runs on then, a moment after it went on there
 # split    the server "memory" runs on is cut off from the other two for 12 seconds, and lives on: callers still reach it
 # freeze   the monitor of "memory" is stopped for 4 seconds, and then goes on as if nothing had been
+# move     nothing is cut off: "memory" is moved to another of its servers, and then "bank"
 #
 # Runs on a computer outside the cluster (README.md). setup.sh writes ~/proof.env: NODES names the three servers as ssh reaches
 # them, EDGE_NODE the one with the pool and the public addresses, CONTROLS the addresses of the control nodes, MACHINE_memory and MACHINE_bank the machines, PORT_memory and PORT_bank their public ports at EDGE. Each round is a
@@ -66,6 +67,7 @@ for round in $(seq "$rounds"); do
     monitor) [ -n "$(kill_monitor "$from")" ] || hit=0 ;;
     freeze) [ -n "$(freeze_monitor "$from")" ] || hit=0 ;;
     split) split "$from" ;;
+    move) for machine in "$MACHINE_memory" "$MACHINE_bank"; do vx machine move "$machine" --wait > /dev/null || hit=0; done ;;
     one) down "$from" ;;
     all) down "${!NODES[@]}" ;;
     everything) down "${!NODES[@]}" edge ;;
@@ -83,7 +85,7 @@ for round in $(seq "$rounds"); do
   said_memory=$(last said.memory) said_bank=$(last said.bank)
   [ "$said_memory" != null ] && [ "$said_bank" != null ] || failed=1 # A judge that broke off found something it was not made for.
   # Nobody noticed anything: then the machine was not hit either.
-  if [ $failed = 0 ] && { [ $hit = 0 ] || ! jq -e '([.longest_silence_s, .longest_deaf_s] | max) > 0.09' <<< "$said_memory" > /dev/null; }; then echo "$how $round: the machine was not hit; not counted"; continue; fi
+  if [ $failed = 0 ] && { [ $hit = 0 ] || { [ "$how" != move ] && ! jq -e '([.longest_silence_s, .longest_deaf_s] | max) > 0.09' <<< "$said_memory" > /dev/null; }; }; then echo "$how $round: the machine was not hit; not counted"; continue; fi
   jq -nc --arg how "$how" --argjson round "$round" --argjson failed "$failed" --arg cut "$cut" --arg from "$from" --arg to "$(on "$MACHINE_memory")" --arg bank_from "$bank_from" --arg bank_to "$(on "$MACHINE_bank")" \
     --argjson memory "$(jq -c 'if . then del(.marks) else . end' <<< "$said_memory")" --argjson bank "$said_bank" \
     '{how:$how,round:$round,failed:$failed,cut:$cut,from:$from,to:$to,bank_from:$bank_from,bank_to:$bank_to,memory:$memory,bank:$bank}' | tee -a results.jsonl |

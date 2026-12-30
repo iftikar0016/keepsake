@@ -8,6 +8,9 @@ use virtax_machine::proto as model;
 use super::*;
 use crate::state::{LiveLeft, Protected};
 
+mod entrances;
+mod moves;
+
 const NODES: [&str; 3] = ["worker-0", "worker-1", "worker-2"];
 
 #[derive(Default)]
@@ -288,7 +291,8 @@ impl Side {
         .unwrap()
         .with_keeper(self.keeper.clone())
         .with_replaced_after(self.replaced_after)
-        .with_node_key(toml::Value::from("a node key").try_into().unwrap());
+        .with_node_key(toml::Value::from("a node key").try_into().unwrap())
+        .answering(self.local.asked());
         self.shared = Some(Arc::clone(&worker.shared));
         self.working = Some((stop.clone(), tokio::spawn(worker.work(stop))));
     }

@@ -2216,12 +2216,31 @@ mod slowed {
             self.0.peer(worker)
         }
 
+        fn ingress(&self, at: std::net::Ipv4Addr) -> Option<crate::peers::Ingress> {
+            self.0.ingress(at)
+        }
+
         fn runs_there(
             &self,
             worker: &NodeName,
             machine: &MachineId,
         ) -> impl Future<Output = Option<bool>> + Send {
             self.0.runs_there(worker, machine)
+        }
+
+        fn hand_over(
+            &self,
+            over: crate::state::HandOver,
+        ) -> impl Future<Output = Result<Result<(), String>, String>> + Send {
+            self.0.hand_over(over)
+        }
+
+        fn stand_still(
+            &self,
+            worker: &NodeName,
+            machine: &MachineId,
+        ) -> impl Future<Output = anyhow::Result<()>> + Send {
+            self.0.stand_still(worker, machine)
         }
 
         fn take_over(

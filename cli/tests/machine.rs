@@ -209,6 +209,7 @@ fn guarded() -> Placed {
     if guarded.1 > 1 {
         match &mut guarded.0 {
             Some(kept) if kept.ending => guarded.0 = None,
+            Some(kept) if !kept.lifted_for.is_empty() => {}
             Some(kept) => kept.term = 1,
             None => {}
         }
@@ -611,7 +612,15 @@ impl m::machine_server::Machine for Fake {
         }))
     }
 
-    async fn resize(&self, _: Request<m::ResizeRequest>) -> Result<Response<Placed>, Status> {
+    async fn resize(&self, request: Request<m::ResizeRequest>) -> Result<Response<Placed>, Status> {
+        if request.into_inner().machine == "m-guarded" {
+            return Ok(Response::new(guard(Some(
+                virtax_cluster_proto::Protected {
+                    lifted_for: "another size".to_owned(),
+                    ..Default::default()
+                },
+            ))));
+        }
         let what = "changing a running machine's processors and memory is not built yet";
         Err(virtax_program::failure(
             Code::Unavailable,
@@ -2355,7 +2364,7 @@ async fn a_paused_machine_moved_with_wait_ends_once_it_is_there_as_it_was() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_is_protected_and_unprotected_and_says_by_whom() {
-    let api = serve(84).await;
+    let api = serve(101).await;
     let said = async |words: &[&str]| {
         let output = vx(api, words, b"").await;
         assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -2404,6 +2413,14 @@ async fn a_machine_is_protected_and_unprotected_and_says_by_whom() {
         let now = said(&get).await;
         assert!(now.contains(words), "{now}");
     }
+    let resized = vx(api, &["machine", "resize", "m-guarded", "--cpus", "2"], b"").await;
+    let told = text(&resized.stderr);
+    assert!(told.contains("protected again by itself"), "{told}");
+    let lifted = said(&get).await;
+    assert!(
+        lifted.contains("Protected: not just now, for another size: "),
+        "{lifted}"
+    );
     assert_eq!(
         said(&["machine", "unprotect", "m-guarded", "--wait"]).await,
         "The machine m-guarded is protected no more.\n"

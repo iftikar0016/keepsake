@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+use virtax_ingress::gateway::inside::reach::proto::EnterRequest;
+use virtax_ingress::gateway::inside::reach::proto::entrances_client::EntrancesClient;
 use virtax_network::{
     Egress, HostKind, HostRoute, NetRoute, Network, NetworkId, Place, Position, Routes, Scope,
     Settings,
@@ -209,6 +211,7 @@ fn an_ingress_node_given_no_edge_card_reaches_the_machines_it_serves() {
         let ingress_pins = PathBuf::from(format!("/sys/fs/bpf/virtax-noedge-ingress-{id}"));
         let directory = tempfile::tempdir().expect("a directory");
         let state_file = directory.path().join("state.toml");
+        let told_at = directory.path().join("told");
         std::fs::write(&state_file, state()).expect("the state written");
 
         run("ip", &["link", "set", "lo", "up"]);
@@ -278,6 +281,13 @@ fn an_ingress_node_given_no_edge_card_reaches_the_machines_it_serves() {
                         stop.clone(),
                     )
                     .expect("the state is read");
+                    let check = virtax_cluster::proof::NodeProof::default().check();
+                    let (entrances, tellings) = virtax_ingress::entered::entrances(check);
+                    tokio::spawn({
+                        let (at, stop) = (told_at.clone(), stop.clone());
+                        let router = tonic::transport::Server::builder().add_service(entrances);
+                        async move { virtax_program::serve_unix(router, &at, stop).await }
+                    });
                     virtax_ingress::public::serve(
                         virtax_ingress::public::settings(
                             &INGRESS.to_string(),
@@ -293,6 +303,7 @@ fn an_ingress_node_given_no_edge_card_reaches_the_machines_it_serves() {
                         None,
                         None,
                         learned,
+                        tellings,
                         stop.clone(),
                     )
                     .expect("the ingress node's network opens with no edge card")
@@ -305,6 +316,15 @@ fn an_ingress_node_given_no_edge_card_reaches_the_machines_it_serves() {
                 });
                 let route = run("ip", &["route", "get", &MACHINE.to_string()]);
                 let reached = answered(SocketAddrV4::new(MACHINE, SERVED));
+                // What a worker tells comes to the thread with the packet programs, which judges it by its view.
+                let refused = runtime.block_on(async {
+                    EntrancesClient::new(virtax_program::unix_channel(&told_at))
+                        .enter(EnterRequest::default())
+                        .await
+                        .expect_err("it has no such machine")
+                });
+                assert!(refused.message().contains("this ingress node"), "{refused}");
+                assert!(!refused.message().contains("carries no"), "{refused}");
                 stop.cancel();
                 drop(carried.join());
                 drop(runtime);

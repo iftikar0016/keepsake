@@ -1072,13 +1072,29 @@ message TakeOver {
   uint64 term = 4;
 }
 
+// From rules 16: a protected machine that is moving goes on on `to`, the keeper
+// it moves to, whose worker has all of it ready. The worker it leaves lives, and
+// has it stand still for the claim that follows at once.
+message HandOver {
+  string machine = 1;
+  string from = 2;
+  string to = 3;
+}
+
+// From rules 16: the machine's protection is to be lifted for `why`, which
+// cannot be done to a protected machine. It is protected again by itself.
+message LiftProtection {
+  string machine = 1;
+  string why = 2;
+}
+
 message NotTakenOver {
   string machine = 1;
   string why = 2;
 }
 
 // The refusal of what would write to a protected machine's volumes, freeze it
-// or move it.
+// or change what it has: its protection has to be lifted first.
 message MachineProtected {
   string machine = 1;
 }

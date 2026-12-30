@@ -1119,6 +1119,8 @@ struct Held {
     stands_by: bool,
     /// It went on with its machine after it stood by for it.
     went_on: bool,
+    /// It was told to have the machine stand still, for another worker.
+    stands_still: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1320,6 +1322,8 @@ impl States {
 /// and how many starts they were asked for.
 #[derive(Default)]
 struct StartsOf {
+    /// What this server's network would know.
+    connections: Mutex<Option<crate::proto::Connections>>,
     refusing: std::sync::atomic::AtomicBool,
     refusing_resume: std::sync::atomic::AtomicBool,
     /// The vmms' machines end as they start, before they run, with this
@@ -1819,6 +1823,14 @@ impl Vmm for FakeVmm {
             let coming = asked.coming.map(|keeper| keeper.name).unwrap_or_default();
             exchange.0 = (!asked.give_up).then_some((asked.leaving, coming));
         }
+        self.busy()
+    }
+
+    async fn hand_over(
+        &self,
+        _: Request<vmm::HandOverRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        self.0.lock().unwrap().stands_still = true;
         self.busy()
     }
 
@@ -2436,6 +2448,10 @@ impl FakeProcesses {
 }
 
 impl Processes for FakeProcesses {
+    fn connections(&self) -> Option<crate::proto::Connections> {
+        self.starts.connections.lock().unwrap().clone()
+    }
+
     fn connections_known(&self, machine: &str, count: usize) {
         let mut events = self.starts.events.lock().unwrap();
         events.push(format!("{machine}: {count} connections known"));

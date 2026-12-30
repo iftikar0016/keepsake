@@ -58,6 +58,33 @@ pub fn replace(state: &mut State, machine: &str, leaving: &str) -> Result<(), Re
     Ok(())
 }
 
+/// The machines that `worker`, which is being drained, keeps for others get another keeper, where one has room.
+pub(in crate::apply) fn drains(state: &mut State, worker: &str) {
+    let kept: Vec<String> = state
+        .table::<Machines>()
+        .in_order()
+        .filter(|machine| to_drain(state, machine).any(|keeper| keeper == worker))
+        .map(|machine| machine.id.clone())
+        .collect();
+    for machine in kept {
+        // One that gets another keeper just now is asked for again as its worker says that it has.
+        let _ = replace(state, &machine, worker);
+    }
+}
+
+/// Those that keep `machine` for another worker, and are being drained.
+fn to_drain<'s>(
+    state: &'s State,
+    machine: &'s proto::Placed,
+) -> impl Iterator<Item = &'s String> + use<'s> {
+    let kept = machine.protected.iter().filter(|kept| kept.term > 0);
+    kept.flat_map(|kept| &kept.keepers).filter(|keeper| {
+        machine.on.as_ref() != Some(keeper)
+            && super::worker_at(state, keeper)
+                .is_ok_and(|worker| worker.membership() != proto::Membership::Serving)
+    })
+}
+
 /// The worker with the most room for the machine that has nothing of it yet, but for `not`.
 fn another(state: &State, machine: &proto::Placed, not: Option<&str>) -> Option<String> {
     let kept = machine.protected.as_ref()?;
@@ -143,7 +170,13 @@ pub(super) fn said(state: &mut State, said: &proto::reported::Kept) -> Result<()
     match &said.replace {
         // It says so again for as long as it is so.
         Some(leaving) => replace(state, &said.machine, leaving).or(Ok(())),
-        None => Ok(()),
+        None => {
+            let drains = to_drain(state, machine_at(state, &said.machine)?).next();
+            match drains.cloned() {
+                Some(leaving) => replace(state, &said.machine, &leaving).or(Ok(())),
+                None => Ok(()),
+            }
+        }
     }
 }
 

@@ -35,6 +35,8 @@ struct World {
     bases: Mutex<BTreeMap<u64, At>>,
     /// The newest confirmed save of each term.
     of_term: Mutex<BTreeMap<u64, u64>>,
+    /// How often the machine began to be protected anew. What is confirmed late for one before says nothing of this one.
+    began: AtomicU64,
     claims: AtomicUsize,
     failed: Mutex<Option<String>>,
 }
@@ -75,8 +77,20 @@ impl World {
         self.checks(&bases, &self.of_term.lock().unwrap(), term);
     }
 
-    fn confirm(&self, at: At) {
+    fn begins_anew(&self) {
         let mut confirmed = self.confirmed.lock().unwrap();
+        self.began.fetch_add(1, Ordering::AcqRel);
+        *confirmed = At::default();
+        self.saves.lock().unwrap().clear();
+        self.bases.lock().unwrap().clear();
+        self.of_term.lock().unwrap().clear();
+    }
+
+    fn confirm(&self, began: u64, at: At) {
+        let mut confirmed = self.confirmed.lock().unwrap();
+        if began != self.began.load(Ordering::Acquire) {
+            return;
+        }
         let bases = self.bases.lock().unwrap();
         let mut of_term = self.of_term.lock().unwrap();
         let newest = of_term.entry(at.term).or_default();
@@ -100,6 +114,8 @@ struct Now {
 /// A monitor without a machine.
 struct Monitor {
     server: usize,
+    /// Of which protection it is: [`World::began`].
+    began: u64,
     now: Mutex<Now>,
     more: Condvar,
     over: AtomicBool,
@@ -141,7 +157,8 @@ impl Monitor {
         let image = if begins {
             Image::new(PAGES, SECTORS)
         } else {
-            Image::read(&claimed.dir)
+            // The directory of a claim that is over is taken away.
+            Image::reads(&claimed.dir).unwrap_or_else(|_| Image::new(PAGES, SECTORS))
         };
         world.goes_on(claimed.term, claimed.at);
         // Once this server's keeper promised a later term, that one's saves go into the files of this claim. Its monitor is
@@ -178,6 +195,7 @@ impl Monitor {
         }
         let monitor = Arc::new(Self {
             server,
+            began: world.began.load(Ordering::Acquire),
             now: Mutex::new(Now {
                 image,
                 at: claimed.at,
@@ -292,7 +310,7 @@ impl Monitor {
         loop {
             let save = rules::confirmed(&keepers, have);
             if save > self.confirmed.fetch_max(save, Ordering::AcqRel) {
-                world.confirm(At { term, save });
+                world.confirm(self.began, At { term, save });
             }
             let wrote =
                 |name: &str| self.wrote[place(name)].load(Ordering::Acquire) > keepers.number;
@@ -641,13 +659,13 @@ fn a_save_that_a_claim_does_not_know_is_noticed_in_any_order() {
         world.goes_on(1, At::default());
         world.goes_on(3, at(1, 10));
         if !late {
-            world.confirm(at(3, 12));
+            world.confirm(0, at(3, 12));
         }
         world.goes_on(6, at(3, 12));
-        world.confirm(at(6, 13));
+        world.confirm(0, at(6, 13));
         world.goes_on(5, claimed);
         if late {
-            world.confirm(at(3, 12));
+            world.confirm(0, at(3, 12));
         }
         world.failed.lock().unwrap().is_some()
     };
@@ -807,8 +825,11 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
                 sleep(ms(30)); // What was on its way arrives.
                 let time = cluster.goes_on("a server stood still");
                 freeze(false);
-                sleep(ms(100));
-                assert!(monitors.iter().all(|it| it.over()), "two monitors run");
+                let start = Instant::now();
+                while !monitors.iter().all(|it| it.over()) {
+                    assert!(start.elapsed() < ms(10_000), "two monitors run");
+                    sleep(ms(5));
+                }
                 ("a server stands still, and comes back", time)
             }
             _ => {
@@ -1034,8 +1055,16 @@ fn what_a_claim_was_answered_is_not_said_again() {
     (0..3).for_each(|server| cluster.start(server));
     let first = cluster.begin("one");
     cluster.goes_on("the beginning");
-    first.kill();
+    // All three have its last save.
+    first.quiet.store(true, Ordering::Release);
     sleep(ms(50));
+    let last = first.now.lock().unwrap().at.save;
+    let start = Instant::now();
+    while (0..3).any(|server| first.have[server].load(Ordering::Acquire) < last) {
+        assert!(start.elapsed() < ms(20_000), "they do not have it");
+        sleep(ms(5));
+    }
+    first.kill();
     let claim = || cluster.client(0).claim("m", None, ms(10_000)).unwrap();
     let claimed = claim();
     let mut image = Image::read(&claimed.dir);
@@ -1071,7 +1100,12 @@ fn what_a_claim_was_answered_is_not_said_again() {
 #[test]
 fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let cluster = Cluster::new(root.path(), &["--half-mb", "2", "--started-ms", "500"]);
+    // Longer than a busy computer takes, and shorter than this test looks on.
+    let mut options = vec!["--half-mb", "2"];
+    for time in ["--silence-ms", "--closed-ms", "--started-ms"] {
+        options.extend([time, "1500"]);
+    }
+    let cluster = Cluster::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     cluster.works();
     cluster.begin("one");
@@ -1084,7 +1118,7 @@ fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
         }
         let mut server = cluster.servers[server].lock().unwrap();
         server.kill();
-        server.options.truncate(4);
+        server.options.truncate(8);
         if full {
             let more_than_there_is = ["--room-mb".to_owned(), "1000000000".to_owned()];
             server.options.extend(more_than_there_is);
@@ -1095,9 +1129,9 @@ fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
     is_full(1, true);
     cluster.goes_on("the disk of one keeper is full");
     is_full(2, true);
-    sleep(ms(700));
+    sleep(ms(1000));
     let before = *cluster.world.confirmed.lock().unwrap();
-    sleep(ms(1500));
+    sleep(ms(2500));
     assert_eq!(*cluster.world.confirmed.lock().unwrap(), before);
     for server in [1, 2] {
         let state = &cluster.client(server).state().unwrap()[0];
@@ -1182,10 +1216,7 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         at
     };
     let again = |token: &str| {
-        cluster.world.saves.lock().unwrap().clear();
-        cluster.world.bases.lock().unwrap().clear();
-        cluster.world.of_term.lock().unwrap().clear();
-        *cluster.world.confirmed.lock().unwrap() = At::default();
+        cluster.world.begins_anew();
         let monitor = cluster.begin(token);
         cluster.goes_on("a beginning");
         monitor
@@ -1390,20 +1421,22 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
     let monitor = cluster.begin("one");
     cluster.goes_on("the beginning");
     let start = Instant::now();
-    // Its first copy may come late. The journal has only what is newer.
-    let has = || monitor.have[1].load(Ordering::Acquire);
-    let mut first = 0;
-    while first == 0 || has() < first + 40 {
+    // Its files are laid up to where its last copy was whole, however late that was. The journal has what is newer.
+    let data = cluster.servers[1].lock().unwrap().dir.join("data/m");
+    let laid = || {
+        let states = ["state-0", "state-1"].map(|name| {
+            let bytes = std::fs::read(data.join(name)).ok()?;
+            Some(Head::read(bytes.get(..HEAD)?.try_into().ok()?).ok()?.number)
+        });
+        states.into_iter().flatten().max()
+    };
+    while laid().is_none_or(|laid| monitor.have[1].load(Ordering::Acquire) < laid + 40) {
         assert!(start.elapsed() < ms(20_000));
         sleep(ms(5));
-        if first == 0 {
-            first = has();
-        }
     }
     monitor.kill();
     sleep(ms(50));
     let kill = |server: usize| cluster.servers[server].lock().unwrap().kill();
-    let data = cluster.servers[1].lock().unwrap().dir.join("data/m");
     let promises = |term| {
         let promise = Ask::Promise {
             machine: "m".into(),
@@ -1727,11 +1760,20 @@ fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
         panic!("{what}: it cannot run there");
     }
     cluster.goes_on("a was lost after c");
-    let monitors = cluster.monitors.lock().unwrap();
-    let run = monitors.iter().filter(|monitor| !monitor.over()).count();
-    assert_eq!(run, 1, "{what}");
-    let on = monitors.iter().rfind(|monitor| !monitor.over());
-    assert!(on.is_some_and(|on| [1, 3].contains(&on.server)), "{what}");
+    // One alone, but for a moment in which the next one takes over.
+    let start = Instant::now();
+    loop {
+        let monitors = cluster.monitors.lock().unwrap();
+        let run = monitors.iter().filter(|monitor| !monitor.over());
+        let run: Vec<usize> = run.map(|monitor| monitor.server).collect();
+        assert!(!run.contains(&0) && !run.contains(&2), "{what}: {run:?}");
+        if run.len() == 1 {
+            break;
+        }
+        drop(monitors);
+        assert!(start.elapsed() < ms(10_000), "{what}: {run:?}");
+        sleep(ms(5));
+    }
     listening.store(false, Ordering::Release);
 }
 

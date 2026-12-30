@@ -8,6 +8,7 @@ use virtax_network::{
     PublicRoute, Routes, Scope, Settings, Target, Transport,
 };
 
+use crate::entered::Tellings;
 use crate::state::{Learned, Protocol, RangeUse, View, Worker};
 
 const MTU: u16 = virtax_network::MTU;
@@ -136,7 +137,7 @@ type Unseen = (IpAddr, u16, virtax_machine::MachineId, String);
 static UNSEEN_SAID: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<Unseen>>> =
     std::sync::LazyLock::new(std::sync::Mutex::default);
 
-fn v4(address: IpAddr) -> Option<Ipv4Addr> {
+pub(crate) fn v4(address: IpAddr) -> Option<Ipv4Addr> {
     match address.to_canonical() {
         IpAddr::V4(address) => Some(address),
         IpAddr::V6(_) => None,
@@ -321,6 +322,7 @@ pub fn serve(
     dns: Option<IpAddr>,
     single_node: Option<PathBuf>,
     mut learned: Learned,
+    mut tellings: Tellings,
     stop: CancellationToken,
 ) -> Result<std::thread::JoinHandle<()>, Unopened> {
     let carded = !settings.edges.is_empty();
@@ -387,11 +389,17 @@ pub fn serve(
                 set.change(Change::PutIn, given);
             }
             let next = loop {
+                let look = tokio::time::Instant::now() + DROPS_EVERY;
                 let woken = runtime.block_on(async {
-                    tokio::select! {
-                        () = stop.cancelled() => Some(false),
-                        changed = learned.changed() => Some(changed.is_ok()),
-                        () = tokio::time::sleep(DROPS_EVERY) => None,
+                    loop {
+                        tokio::select! {
+                            () = stop.cancelled() => break Some(false),
+                            changed = learned.changed() => break Some(changed.is_ok()),
+                            () = tokio::time::sleep_until(look) => break None,
+                            Some(telling) = tellings.recv() => {
+                                telling.take(&view, |connections| network.enter(connections));
+                            }
+                        }
                     }
                 });
                 let drops = network.drops_since().dropped;

@@ -237,6 +237,8 @@ message Change {
     ProtectMachine protect_machine = 125;
     UnprotectMachine unprotect_machine = 126;
     TakeOver take_over = 127;
+    HandOver hand_over = 128;
+    LiftProtection lift_protection = 129;
   }
 }
 
@@ -313,12 +315,19 @@ message Protected {
   // Those of its keepers that are away, or still get their copy of it, and
   // have for some seconds: should another one fail, it may have to wait.
   repeated string behind = 6;
+  // The worker that handed the machine over to the one it is on, until that
+  // one says that it runs it.
+  string handed_from = 7;
+  // What its protection is lifted for: with `ending` it is about to be, without
+  // it the machine has no keepers for now. They are chosen again once its worker
+  // says that nothing changed for a moment.
+  string lifted_for = 8;
   // One of its keepers that is gone, or is to go: another worker keeps it
   // in its place as soon as that one has a copy. Until then this one counts.
-  optional string leaving = 7;
+  optional string leaving = 9;
   // The worker that gets the copy. None while there is none with room for
   // the machine that is not one of its keepers already.
-  optional string coming = 8;
+  optional string coming = 10;
 }
 
 message KeptVolume {
@@ -754,6 +763,9 @@ message Reported {
     // From rules 16: a machine, by its id, that is protected no more. What was
     // kept of its volumes is written to them.
     string unprotected = 30;
+    // From rules 16: a machine, by its id, whose protection was lifted, and that
+    // ran for a moment with nothing asked of it.
+    string settled = 31;
   }
   string by = 100;
   uint64 incarnation = 101;

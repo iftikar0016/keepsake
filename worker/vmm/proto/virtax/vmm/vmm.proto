@@ -39,6 +39,11 @@ service Vmm {
   // new one first gets a copy, for as long as that takes. Busy.kept says how
   // far it is.
   rpc Replace(ReplaceRequest) returns (Busy);
+  // The machine is to go on on another server, whose keeper claims it next.
+  // It stands still from here on, and this answers once two of its keepers
+  // have it as it is then, with all that was sent to it. The claim ends this
+  // vmm. Fails when they do not have it soon: then the machine runs on.
+  rpc HandOver(HandOverRequest) returns (Busy);
   // Has a spare vmm stand by for a protected machine that runs on another
   // server: it follows the machine's saves, so that it can go on with it at
   // once. Answers at once; Busy.standby says how far it is.
@@ -350,6 +355,8 @@ message ReplaceRequest {
   // may count: then it does become one.
   bool give_up = 3;
 }
+
+message HandOverRequest {}
 
 message StandbyRequest {
   virtax.machine.Machine machine = 1;

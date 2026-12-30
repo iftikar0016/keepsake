@@ -528,6 +528,7 @@ pub(crate) fn machine(placed: &proto::Placed) -> Machine {
             virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
         }),
         waiting: placed.waiting.clone(),
+        protected: placed.protected.as_ref().is_some_and(|kept| kept.term > 0),
         nets: nets
             .iter()
             .map(|net| Net {

@@ -465,6 +465,11 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    /// The ingress node with the address `at`.
+    fn ingress(&self, _at: std::net::Ipv4Addr) -> Option<crate::peers::Ingress> {
+        None
+    }
+
     /// Whether `worker` runs `machine`, as it answers (Reach.Runs): none
     /// when it cannot tell or does not answer.
     fn runs_there(
@@ -488,6 +493,40 @@ pub trait Cluster: Send + Sync + 'static {
                 "machine {} cannot be taken over here",
                 over.machine
             ))
+        }
+    }
+
+    /// Proposes that a protected machine is handed over to this worker, which
+    /// has everything ready; answers as [`Cluster::take_over`] does.
+    fn hand_over(
+        &self,
+        over: crate::state::HandOver,
+    ) -> impl Future<Output = Result<Result<(), String>, String>> + Send {
+        async move {
+            Err(format!(
+                "machine {} cannot be handed over here",
+                over.machine
+            ))
+        }
+    }
+
+    /// Has `worker`, which `machine` was handed over from, make it stand
+    /// still: once this is answered its keepers have it as it is.
+    fn stand_still(
+        &self,
+        worker: &NodeName,
+        machine: &MachineId,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send {
+        let peer = self.peer(worker);
+        let asked = crate::proto::StandStillRequest {
+            machine: machine.0.clone(),
+            to: self.node().0.clone(),
+        };
+        async move {
+            let mut peer = peer.ok_or_else(|| anyhow::anyhow!("it is not known here"))?;
+            let answered = peer.stand_still(asked).await;
+            answered.map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+            Ok(())
         }
     }
 
@@ -572,7 +611,15 @@ pub struct Local {
     /// before, in other words.
     #[cfg(test)]
     begins_anew: Mutex<Option<Vec<u8>>>,
+    /// Where each worker takes the calls of the others, for all of them.
+    #[cfg(test)]
+    asked: Arc<Mutex<Asked>>,
+    #[cfg(test)]
+    drains: std::sync::atomic::AtomicBool,
 }
+
+#[cfg(test)]
+type Asked = std::collections::BTreeMap<NodeName, tokio::sync::mpsc::Sender<crate::peers::Asking>>;
 
 impl Local {
     pub fn open(
@@ -612,6 +659,10 @@ impl Local {
             unanswered: Default::default(),
             #[cfg(test)]
             begins_anew: Mutex::default(),
+            #[cfg(test)]
+            asked: Arc::default(),
+            #[cfg(test)]
+            drains: Default::default(),
         })
     }
 
@@ -751,7 +802,28 @@ impl Local {
             unanswered: Default::default(),
             #[cfg(test)]
             begins_anew: Mutex::default(),
+            #[cfg(test)]
+            asked: Arc::clone(&self.asked),
+            #[cfg(test)]
+            drains: Default::default(),
         }
+    }
+
+    /// The calls of the other workers on this stand-in, for this one.
+    #[cfg(test)]
+    pub fn asked(&self) -> tokio::sync::mpsc::Receiver<crate::peers::Asking> {
+        let (asking, asked) = tokio::sync::mpsc::channel(16);
+        let mut all = self.asked.lock().expect("a test's workers");
+        all.insert(self.node.clone(), asking);
+        asked
+    }
+
+    /// Has this worker drain, or serve again.
+    #[cfg(test)]
+    pub fn drains(&self, drains: bool) {
+        self.drains
+            .store(drains, std::sync::atomic::Ordering::SeqCst);
+        self.changed.send_modify(|generation| *generation += 1);
     }
 
     /// Has the next takeover go without an answer, and the machine's record
@@ -850,6 +922,7 @@ impl Local {
             | Change::Waiting { machine, .. }
             | Change::Protected { machine, .. }
             | Change::Unprotected { machine }
+            | Change::Settled { machine }
             | Change::Reached { machine, .. } => machine,
             _ => return None,
         };
@@ -862,7 +935,10 @@ impl Local {
         {
             return None;
         }
-        (*on != self.node && placed.moving.as_ref() != Some(&self.node)).then(|| {
+        let handed = placed.protected.as_ref();
+        let handed = handed.and_then(|kept| kept.hands_to.as_ref());
+        let moving = placed.moving.as_ref().or(handed);
+        (*on != self.node && moving != Some(&self.node)).then(|| {
             format!(
                 "machine {machine} is on {on}, not on {}, nor moving to it: its worker reports it",
                 self.node
@@ -884,6 +960,17 @@ impl Cluster for Local {
     #[cfg(test)]
     fn worker_at(&self, _: &NodeName) -> Option<std::net::Ipv4Addr> {
         Some(std::net::Ipv4Addr::LOCALHOST)
+    }
+
+    /// A stand-in listens at a socket beside the record, or nobody does.
+    #[cfg(test)]
+    fn ingress(&self, at: std::net::Ipv4Addr) -> Option<crate::peers::Ingress> {
+        Some(
+            crate::proto::entrances_client::EntrancesClient::with_interceptor(
+                virtax_program::unix_channel(self.path.with_file_name(at.to_string())),
+                virtax_cluster::proof::NodeProof::default().carry(),
+            ),
+        )
     }
 
     #[cfg(test)]
@@ -1116,6 +1203,49 @@ impl Cluster for Local {
         self.change(|state| state.take_over(&over))
             .map(|taken| taken.map_err(|refused| refused.to_string()))
             .map_err(|error| format!("cannot keep the state: {error:#}"))
+    }
+
+    async fn hand_over(&self, over: crate::state::HandOver) -> Result<Result<(), String>, String> {
+        #[cfg(test)]
+        if self.unanswered.swap(0, std::sync::atomic::Ordering::SeqCst) > 0 {
+            let _ = self.change(|state| state.hand_over(&over));
+            return Err(String::from("a control node did not answer in time"));
+        }
+        self.change(|state| state.hand_over(&over))
+            .map(|handed| handed.map_err(|refused| refused.to_string()))
+            .map_err(|error| format!("cannot keep the state: {error:#}"))
+    }
+
+    #[cfg(test)]
+    fn draining(&self) -> bool {
+        self.drains.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    async fn stand_still(&self, worker: &NodeName, machine: &MachineId) -> anyhow::Result<()> {
+        let asking = self
+            .asked
+            .lock()
+            .expect("a test's workers")
+            .get(worker)
+            .cloned();
+        let asking = asking.ok_or_else(|| anyhow::anyhow!("{worker} is away"))?;
+        let ((still, stands), (answer, _taken)) = (
+            tokio::sync::oneshot::channel(),
+            tokio::sync::oneshot::channel(),
+        );
+        asking
+            .send(crate::peers::Asking {
+                asked: crate::peers::Asked::StandStill {
+                    machine: machine.clone(),
+                    to: self.node.clone(),
+                    still,
+                },
+                answer,
+                since: std::time::Instant::now(),
+            })
+            .await?;
+        stands.await?.map_err(|why| anyhow::anyhow!(why))
     }
 
     async fn lend(&self, layer: &AnyLayer, count: u32, returns: u32) -> Vec<Placed> {

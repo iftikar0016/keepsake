@@ -3,6 +3,7 @@ syntax = "proto3";
 package virtax.worker;
 
 import "virtax/vmm/vmm.proto";
+import "virtax/worker/entrances.proto";
 
 service Workers {
   rpc Expect(ExpectRequest) returns (ExpectAnswer);
@@ -29,6 +30,10 @@ service Workers {
   // where it is, ahead of its hold, and once more after it runs here: what
   // this worker's packet programs need to know of them, with nothing pointed.
   rpc Carry(CarryRequest) returns (CarryAnswer);
+  // The cluster agreed that a protected machine is handed over from here to the
+  // worker that asks. Its vmm here has it stand still from now on, and this
+  // answers once two of its keepers have it as it is then.
+  rpc StandStill(StandStillRequest) returns (StandStillAnswer);
   // The assets a machine on this worker sees, by their name, as the one file
   // they are, for a worker getting ready to take the machine that does not
   // have them. Refused with NoSuchAssets for a name no machine here sees.
@@ -73,6 +78,16 @@ message CarryRequest {
   uint64 left_behind_ms = 4;
   // The machine's net addresses.
   repeated string addresses = 5;
+}
+
+message StandStillRequest {
+  string machine = 1;
+  // The worker that asks.
+  string to = 2;
+}
+
+message StandStillAnswer {
+  string machine = 1;
 }
 
 message CarryAnswer {
@@ -135,19 +150,6 @@ message Run {
   uint64 at = 1;
   uint64 len = 2;
   bool zeros = 3;
-}
-
-enum Transport {
-  TRANSPORT_TCP = 0;
-  TRANSPORT_UDP = 1;
-}
-
-message Flow {
-  string machine = 1;
-  uint32 machine_port = 2;
-  string other = 3;
-  uint32 other_port = 4;
-  Transport transport = 5;
 }
 
 message PublicFlow {
