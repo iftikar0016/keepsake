@@ -901,7 +901,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     let key = (id.clone(), to.clone());
                     if telling.contains_key(&to)
                         || told.get(&key).is_some_and(|(before, at)| {
-                            *before == connections && at.elapsed() < FLOWS_AGAIN
+                            // An ingress node that is up learns of new ones from the callers. One that was away did not
+                            // answer, and is told as soon as it does.
+                            let news = matches!(to, To::Keeper(_)) && *before != connections;
+                            !news && at.elapsed() < FLOWS_AGAIN
                         })
                     {
                         continue;
