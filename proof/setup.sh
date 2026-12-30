@@ -23,6 +23,7 @@ machine() { # machine NAME IMAGE PORT COMMAND...
   echo "MACHINE_$name=$machine"; echo "PORT_$name=$(vx --json port get "$open" | jq -r .port)"
 }
 { echo "EDGE=$(sed -n 's/^addresses = \["\([^"]*\)".*/\1/p' ~/virtax/cluster.toml | head -1)"
+  echo "EDGE_NODE=$(awk -F'"' '/^\[\[ingress\]\]/ { ingress = 1 } ingress && /^ssh/ { print $2; exit }' ~/virtax/cluster.toml)"
   echo "declare -A NODES=($(awk -F'"' '/^\[\[worker\]\]/ { worker = 1 } /^\[\[(control|ingress)\]\]/ { worker = 0 } worker && /^name/ { name = $2 } worker && /^ssh/ { printf "[%s]=%s ", name, $2 }' ~/virtax/cluster.toml))"
   echo "CONTROLS='$(awk -F'"' '/^\[\[control\]\]/ { control = 1 } /^\[\[(worker|ingress)\]\]/ { control = 0 } control && /^at/ { printf "%s ", $2 }' ~/virtax/cluster.toml)'"
   machine memory docker.io/library/python:3.13-slim 7000 python3 -u -c "$(cat teller.py)" 7000 &
