@@ -234,7 +234,8 @@ struct Held {
     given: bool,
     since: Since,
     turn: Turn,
-    /// Since when the server whose monitor has not spoken yet cannot be reached, and how often that was tried.
+    /// Since when the server whose monitor has not spoken yet cannot be reached, or does not have the machine, and how often it
+    /// was asked.
     missed: Option<(u64, u32)>,
     damaged: Option<String>,
     /// The disk failed, or the machine is dropped: nothing more is said for it.
@@ -267,7 +268,8 @@ impl Held {
         }
     }
 
-    /// Since when that monitor's server is gone, as far as one can tell from here. One try that failed says nothing yet.
+    /// Since when that monitor's server is gone, or does not have the machine, as far as one can tell from here. One try that
+    /// failed says nothing yet.
     fn gone(&self) -> Option<u64> {
         let (since, tries) = self.missed?;
         (tries > 1 && self.waits(0).is_some()).then_some(since)
@@ -733,14 +735,22 @@ impl Machine {
         wanted: For<'_>,
     ) -> Result<About, NotPromised> {
         let no = |why: String| Err(NotPromised::No(why));
-        let lost = held
-            .damaged
-            .as_ref()
-            .filter(|_| !matches!(wanted, For::Itself));
-        if let Some(why) = held.broken.as_ref().or(lost) {
-            return no(format!("what this keeper had is lost: {why}"));
+        let lost = |why: &str| no(format!("what this keeper had is lost: {why}"));
+        if let Some(why) = &held.broken {
+            return lost(why);
         }
         let about = self.known.now();
+        // Before everything else: this keeper would refuse the monitor too, whoever promised it that term.
+        if !rules::may_promise(&about.promise(), term) {
+            return Err(NotPromised::Promised(Refused {
+                why: format!("term {} was promised to {}", about.term, about.to),
+                term: about.term,
+                to: about.to,
+            }));
+        }
+        if let (Some(why), For::AClaim | For::Silence(_)) = (&held.damaged, wanted) {
+            return lost(why);
+        }
         if let For::Silence(times) = wanted {
             let since = |at: u64| Duration::from_millis(now().saturating_sub(at));
             if about.ended {
@@ -761,13 +771,6 @@ impl Machine {
             {
                 return no(format!("it was just promised to {}", about.to));
             }
-        }
-        if !rules::may_promise(&about.promise(), term) {
-            return Err(NotPromised::Promised(Refused {
-                why: format!("term {} was promised to {}", about.term, about.to),
-                term: about.term,
-                to: about.to,
-            }));
         }
         if !rules::may_ask(&about.keepers, to, knows) {
             return no(format!("{to} is no keeper of this machine any more"));
@@ -1096,12 +1099,12 @@ impl Machine {
         server.cloned()
     }
 
-    /// Somebody tried to reach that `server`, from `start` on.
-    pub fn looked(&self, server: &str, start: u64, is_there: bool) {
+    /// That `server` was asked, from `start` on, and is there and `has_it`, or not.
+    pub fn looked(&self, server: &str, start: u64, has_it: bool) {
         let mut held = lock(&self.held);
         if self.known.now().to == server {
             let (since, tries) = held.missed.unwrap_or((start, 0));
-            held.missed = (!is_there).then_some((since, tries + 1));
+            held.missed = (!has_it).then_some((since, tries + 1));
         }
     }
 
