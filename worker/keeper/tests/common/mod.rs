@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use virtax_keeper::client::Client;
@@ -60,10 +61,15 @@ impl Drop for Root {
     }
 }
 
+/// Whoever tries a port or starts a program: one at a time. A program that is just started has all that this one has open for a
+/// moment, until it is itself, and so would keep a port that was only tried from the keeper it is for.
+static OPENS: Mutex<()> = Mutex::new(());
+
 /// A port that is this test's until its process ends, also while its keeper is down: others test on the same computer, and
 /// a keeper of theirs would take part here. Not one that a connection may get as its own.
 pub fn free_port() -> u16 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let _one = OPENS.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let port = 12_000 + ((std::process::id() * 61 + next) % 20_000) as u16;
@@ -148,6 +154,7 @@ impl Server {
         } else {
             command.arg("serve");
         }
+        let _one = OPENS.lock().unwrap_or_else(PoisonError::into_inner);
         let child = command
             // However little there is where the tests run, unless a test says otherwise.
             .args(["--room-mb", "0"])
