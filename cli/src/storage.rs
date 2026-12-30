@@ -267,6 +267,12 @@ pub fn point_item(point: &virtax::Point) -> View {
         ("ID", point.id.as_str().into()),
         ("Name", named(&point.name)),
         ("Machine", point.of.as_str().into()),
+        (
+            "As it was at",
+            crate::machine::moment(point.moment.and_then(|moment| moment.was))
+                .map(shown::exactly)
+                .into(),
+        ),
         ("Ready", shown::yes(ready(point)).into()),
         ("Failed", failed.into()),
         ("Doubtful", point.doubtful.clone().into()),
