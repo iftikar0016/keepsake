@@ -119,8 +119,8 @@ impl Runs {
 }
 
 /// Every moment that is asked for at random is what the machine was then. How many there were, and how long each took.
-fn looks_back(server: &Server, was: &Was, over: &AtomicBool) -> Vec<Duration> {
-    let (client, mut dice, mut took) = (server.client(), Dice(5), Vec::new());
+fn looks_back(server: &Server, was: &Was, over: &AtomicBool, seed: u64) -> Vec<Duration> {
+    let (client, mut dice, mut took) = (server.client(), Dice(seed), Vec::new());
     while !over.load(Ordering::Acquire) {
         let since = client.state().unwrap()[0].past_since;
         let newest = *was.lock().unwrap().keys().last().unwrap();
@@ -171,7 +171,7 @@ fn any_save_of_the_past_comes_back_byte_for_byte_while_the_machine_runs_on() {
     let was = run.was.clone();
     let server = Server::new(root.path(), "a", 1, &[]);
     let (first, took) = std::thread::scope(|scope| {
-        let looking = scope.spawn(|| looks_back(&server, &was, &over));
+        let looking = scope.spawn(|| looks_back(&server, &was, &over, 5));
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(8) && !looking.is_finished() {
             run.save();
@@ -220,6 +220,44 @@ fn any_save_of_the_past_comes_back_byte_for_byte_while_the_machine_runs_on() {
     let (at, ..) = run.server.client().moment("m", None, WITHIN).unwrap();
     assert!(at.save + 2 >= run.at.save);
     assert!(run.server.client().moment("m", Some(1), WITHIN).is_err());
+}
+
+/// One moment is made after the other, without a break in between, as several ask for them again and again: the past moves on all
+/// the same, so that none of it is dropped, and everybody has their turn.
+#[test]
+fn the_past_moves_on_however_many_ask_for_moments_of_it() {
+    let root = directory();
+    let mut run = Runs::new(root.path(), &["--half-mb", "4", "--past-mb", "24"]);
+    run.until_kept();
+    let over = AtomicBool::new(false);
+    let was = run.was.clone();
+    let server = Server::new(root.path(), "a", 1, &[]);
+    let asks = |seed| looks_back(&server, &was, &over, seed);
+    let (first, took) = std::thread::scope(|scope| {
+        let asks = &asks;
+        let looking: Vec<_> = (1..9).map(|seed| scope.spawn(move || asks(seed))).collect();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(8) && !looking.iter().any(|it| it.is_finished())
+        {
+            run.save();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        over.store(true, Ordering::Release);
+        let first = run.server.client().state().unwrap()[0].clone();
+        let took: Vec<_> = looking.into_iter().map(|it| it.join().unwrap()).collect();
+        (first, took)
+    });
+    println!(
+        "{} saves, {:?} moments of the last {}, the longest in {:?}; {} MB are kept",
+        run.at.save,
+        took.iter().map(Vec::len).collect::<Vec<_>>(),
+        run.at.save - first.past_since.unwrap(),
+        took.iter().flatten().max().unwrap(),
+        first.past_bytes >> 20,
+    );
+    let log = std::fs::read_to_string(run.server.dir.join("log")).unwrap();
+    assert!(!log.contains("its past is dropped"), "{log}");
+    assert!(took.iter().all(|took| took.len() >= 5));
 }
 
 #[test]

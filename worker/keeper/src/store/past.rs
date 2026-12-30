@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,8 @@ struct Part {
     number: u64,
     size: u64,
     file: Arc<dyn File>,
+    /// The last save that is in it.
+    last: At,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +120,8 @@ struct Noted {
     /// When the last half was kept, and how long it was since the one before.
     kept_at: Option<Instant>,
     takes: Duration,
+    /// Who waits for a moment of it or makes it, as they came, and the save each of them is to have.
+    asked: VecDeque<(u64, At)>,
     stopped: bool,
     /// Why there is none, if it was dropped.
     why: String,
@@ -147,6 +151,20 @@ impl Drop for Moment {
     }
 }
 
+/// Whoever asked for a moment has it, or is told why not, once this goes.
+struct Asks<'a> {
+    past: &'a Past,
+    number: u64,
+}
+
+impl Drop for Asks<'_> {
+    fn drop(&mut self) {
+        let asked = &mut lock(&self.past.noted).asked;
+        asked.retain(|(number, _)| *number != self.number);
+        self.past.news.notify_all();
+    }
+}
+
 pub struct Past {
     name: String,
     place: Arc<dyn Place>,
@@ -160,8 +178,6 @@ pub struct Past {
     base: Mutex<Option<Files>>,
     /// What the machine is made of.
     shape: Mutex<Shape>,
-    /// How many wait for a moment of it.
-    asked: AtomicUsize,
     gives_way: GivesWay,
     /// A rule broken on purpose: some saves are not laid.
     #[cfg(test)]
@@ -192,6 +208,25 @@ impl Noted {
                 Stage::Wanted => true,
                 Stage::Begins | Stage::Kept(_) => self.spares.len() < SPARES || self.kept() > most,
             }
+    }
+
+    /// Whether the oldest half may be laid: nobody is to have a save of before its end. Unless so much is kept already that
+    /// all of it would soon be dropped otherwise.
+    fn may_move_on(&self, most: u64) -> bool {
+        let oldest = self.parts.iter().find(|part| part.size == self.half);
+        let end = oldest.map_or_else(At::default, |part| part.last);
+        self.asked.iter().all(|(_, at)| *at >= end)
+            || self.kept().saturating_add(2 * self.half) > most.saturating_mul(2)
+    }
+
+    /// Whether it is this one's turn to make its moment. They come one after the other, and in between the past moves on, if
+    /// more is kept than should be: it cannot while a moment is made of it.
+    fn is_next(&self, number: u64, most: u64) -> bool {
+        let is_first = self
+            .asked
+            .front()
+            .is_some_and(|(first, _)| *first == number);
+        is_first && !(self.kept() > most && self.may_move_on(most))
     }
 }
 
@@ -234,13 +269,13 @@ impl Past {
                 pause: AGAIN[0],
                 kept_at: None,
                 takes: Duration::ZERO,
+                asked: VecDeque::new(),
                 stopped: false,
                 why: "nothing of it was kept yet".into(),
             }),
             news: Condvar::new(),
             base: Mutex::new(None),
             shape: Mutex::default(),
-            asked: AtomicUsize::new(0),
             gives_way,
             #[cfg(test)]
             leaves_out: false.into(),
@@ -334,7 +369,14 @@ impl Past {
         };
         let (number, file) = noted.current.swap_remove(at);
         let size = file.size().unwrap_or(noted.half);
-        noted.leaving.push(Part { number, size, file });
+        let last = noted.saves.iter().rfind(|save| save.file == number);
+        let last = last.map_or_else(At::default, |save| save.at);
+        noted.leaving.push(Part {
+            number,
+            size,
+            file,
+            last,
+        });
         instead.of = number;
         self.news.notify_all();
         Some(instead)
@@ -482,7 +524,7 @@ impl Past {
     /// Returns when `done` of `all` is what is to be done by now of work that began then and may take so long. At once if
     /// somebody waits for a moment of the past, or the journal has nothing left to go on with once its next part is full.
     fn paces(&self, (began, within): (Instant, Duration), done: u64, all: u64) {
-        if self.asked.load(Ordering::Acquire) == 0 {
+        if lock(&self.noted).asked.is_empty() {
             (self.gives_way)();
             if lock(&self.noted).spares.is_empty() {
                 return;
@@ -674,15 +716,19 @@ impl Past {
             false => self.most,
         };
         self.grows(turn, most, &shape, self.within())?;
-        // While somebody makes a moment of it the past stays as it is. It may take more room then than it should for long.
-        let mut base = match self.base.try_lock() {
-            _ if !lock(&self.noted).has_work(self.most) => return Ok(()),
-            Ok(base) => base,
-            Err(_) => {
-                self.grows(turn, 2 * self.most, &shape, self.within())?;
-                std::thread::sleep(BUSY);
+        let may_move_on = {
+            let noted = lock(&self.noted);
+            if !noted.has_work(self.most) {
                 return Ok(());
             }
+            noted.may_move_on(self.most)
+        };
+        // While somebody makes a moment of it the past stays as it is. It may take more room then than it should for long.
+        let base = may_move_on.then(|| self.base.try_lock().ok()).flatten();
+        let Some(mut base) = base else {
+            self.grows(turn, 2 * self.most, &shape, self.within())?;
+            std::thread::sleep(BUSY);
+            return Ok(());
         };
         let files = base.as_mut().context("it is dropped")?;
         let spare = self.lay_oldest(turn, files)?;
@@ -692,6 +738,8 @@ impl Past {
         } else {
             noted.gone.push(spare.0);
         }
+        // Whoever waits for a moment may be next.
+        self.news.notify_all();
         Ok(())
     }
 
@@ -818,52 +866,71 @@ impl Past {
 
     /// The machine as of the newest save that is with two keepers, and was taken at `until` or before.
     pub fn moment(&self, until: Option<u64>) -> Result<Moment> {
-        self.asked.fetch_add(1, Ordering::AcqRel);
-        let made = self.make(until);
-        self.asked.fetch_sub(1, Ordering::AcqRel);
+        let number = MADE.fetch_add(1, Ordering::AcqRel);
+        // Which save it is is settled before anything else: whoever asks for the newest one means now.
+        let (turn, wanted) = {
+            let mut noted = lock(&self.noted);
+            let found = self.find(&noted, until)?;
+            noted.asked.push_back((number, found.1.at));
+            found
+        };
+        let asks = Asks { past: self, number };
+        let mut noted = lock(&self.noted);
+        while noted.turn == turn && !noted.stopped && !noted.is_next(number, self.most) {
+            let waited = self.news.wait(noted);
+            noted = waited.unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(noted);
+        let made = self.make_of(turn, wanted, number);
+        drop(asks);
         let (mut moment, files) = made?;
         moment.dir = files.hand_out(&*moment.place, "moment")?;
         Ok(moment)
     }
 
-    /// The same, in files that nobody else has.
+    /// The same at once, in files that nobody else has.
+    #[cfg(test)]
     pub fn make(&self, until: Option<u64>) -> Result<(Moment, Files)> {
+        let (turn, wanted) = self.find(&lock(&self.noted), until)?;
+        self.make_of(turn, wanted, MADE.fetch_add(1, Ordering::AcqRel))
+    }
+
+    /// The save that is meant, and which past it is of.
+    fn find(&self, noted: &Noted, until: Option<u64>) -> Result<(u64, Entry)> {
         ensure!(self.most > 0, "this keeper was started to keep no past");
-        // Which save it is is settled before anything else: whoever asks for the newest one means now.
-        let find = || -> Result<(u64, Entry)> {
-            let noted = lock(&self.noted);
-            let Some((base, first)) = noted.base else {
-                let why = match noted.stage {
-                    Stage::None(_) => noted.why.as_str(),
-                    _ => "it only begins to be kept",
-                };
-                bail!("the machine's past cannot be had now: {why}");
+        let Some((base, first)) = noted.base else {
+            let why = match noted.stage {
+                Stage::None(_) => noted.why.as_str(),
+                _ => "it only begins to be kept",
             };
-            let fits = |at: At, taken: u64, open: bool| {
-                !open && at.save <= noted.confirmed && until.is_none_or(|until| taken <= until)
-            };
-            let save = noted.saves.iter().rev();
-            let mut save = save.filter(|save| fits(save.at, save.taken, save.open));
-            if let Some(save) = save.next() {
-                return Ok((noted.turn, *save));
-            }
-            ensure!(
-                fits(base, first, false),
-                "what is kept of the machine's past begins later, at {} seconds since 1970",
-                time(first)
-            );
-            let base = Entry {
-                at: base,
-                after: base,
-                taken: first,
-                open: false,
-                file: 0,
-                offset: 0,
-                length: 0,
-            };
-            Ok((noted.turn, base))
+            bail!("the machine's past cannot be had now: {why}");
         };
-        let (asked, wanted) = find()?;
+        let fits = |at: At, taken: u64, open: bool| {
+            !open && at.save <= noted.confirmed && until.is_none_or(|until| taken <= until)
+        };
+        let save = noted.saves.iter().rev();
+        let mut save = save.filter(|save| fits(save.at, save.taken, save.open));
+        if let Some(save) = save.next() {
+            return Ok((noted.turn, *save));
+        }
+        ensure!(
+            fits(base, first, false),
+            "what is kept of the machine's past begins later, at {} seconds since 1970",
+            time(first)
+        );
+        let base = Entry {
+            at: base,
+            after: base,
+            taken: first,
+            open: false,
+            file: 0,
+            offset: 0,
+            length: 0,
+        };
+        Ok((noted.turn, base))
+    }
+
+    fn make_of(&self, asked: u64, wanted: Entry, number: u64) -> Result<(Moment, Files)> {
         let held = lock(&self.base);
         let (turn, saves) = {
             let noted = lock(&self.noted);
@@ -881,7 +948,6 @@ impl Past {
             self.has_room_for(shown.size()?, &shown.shape)?,
             "the disk of this keeper has too little room for it"
         );
-        let number = MADE.fetch_add(1, Ordering::AcqRel);
         let place = self.place.within("past")?.within(&number.to_string())?;
         // From here on it is removed, whatever happens.
         let moment = Moment {
