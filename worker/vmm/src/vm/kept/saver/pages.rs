@@ -8,7 +8,7 @@
 use std::cell::UnsafeCell;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -19,6 +19,7 @@ use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 
 use crate::vm::bus::lock;
 use crate::vm::memory::GuestMemoryMmap;
+use crate::vm::vcpu::look_again;
 
 const CAP_MANUAL_DIRTY_LOG_PROTECT2: u32 = 168;
 
@@ -136,28 +137,35 @@ impl Memory {
         self.turn.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn reads(&self) -> RwLockReadGuard<'_, u64> {
-        self.turn.read().unwrap_or_else(PoisonError::into_inner)
+    /// `None` while a save is being taken. Never waited for: that may take a second, if a machine wrote all of its memory, and
+    /// whoever sends a full copy has to go on speaking to its keeper meanwhile.
+    fn reads(&self) -> Option<RwLockReadGuard<'_, u64>> {
+        match self.turn.try_read() {
+            Ok(turn) => Some(turn),
+            Err(TryLockError::Poisoned(turn)) => Some(turn.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
-    pub fn newest(&self) -> u64 {
-        *self.reads()
+    /// `None` while the next one is being taken.
+    pub fn newest(&self) -> Option<u64> {
+        self.reads().map(|save| *save)
     }
 
     /// Reads the next run of at most [`SLICE`] pages, from page `from` on, for a full copy, and says how many it read and
-    /// which save is the newest. 0 pages: there are no more.
+    /// which save is the newest. 0 pages: there are no more. `None`: not while a save is being taken.
     ///
     /// A page that is known is read as the last save left it, never as it is now: the next save carries only what differs
     /// from that. One that is not known was not written since the log is on, or it goes whole into the next save: it may be
     /// read as it is, even half written. What is read must be sent before any save newer than the one said here.
-    pub fn slice(&self, from: u64, into: &mut [u8; SLICE * PAGE]) -> (usize, u64) {
-        let save = self.reads();
+    pub fn slice(&self, from: u64, into: &mut [u8; SLICE * PAGE]) -> Option<(usize, u64)> {
+        let save = self.reads()?;
         let Some(slot) = self
             .slots
             .iter()
             .find(|slot| (slot.first..slot.first + slot.pages as u64).contains(&from))
         else {
-            return (0, *save);
+            return Some((0, *save));
         };
         let first = (from - slot.first) as usize;
         let count = SLICE.min(slot.pages - first);
@@ -173,7 +181,7 @@ impl Memory {
                 std::ptr::copy_nonoverlapping(from.add(page * PAGE), into.as_mut_ptr(), PAGE);
             }
         }
-        (count, *save)
+        Some((count, *save))
     }
 }
 
@@ -316,7 +324,7 @@ impl Share {
 
     fn wait(&self, count: usize) {
         while self.done.load(Ordering::Acquire) < count {
-            std::hint::spin_loop();
+            look_again();
         }
     }
 }
@@ -429,7 +437,7 @@ impl Work {
                     _ => self.compare(thread),
                 }
             }
-            std::hint::spin_loop();
+            look_again();
         }
     }
 }

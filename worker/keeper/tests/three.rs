@@ -717,6 +717,55 @@ fn a_keeper_claims_only_while_its_worker_listens() {
     assert!(cluster.client(0).watch().is_ok());
 }
 
+/// A machine begins to be protected, and its monitor says nothing for long while the first copy of it is under way. No keeper
+/// has anything to go on from yet: none claims it, and its monitor is not turned away for that.
+#[test]
+fn a_machine_that_no_keeper_has_yet_is_claimed_by_none() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let options = ["--half-mb", "2", "--started-ms", "0", "--taken-ms", "100"];
+    let cluster = Cluster::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let _workers = [0, 1, 2].map(|server| cluster.client(server).watch().unwrap());
+    let begin = Begin {
+        token: "one".into(),
+        keepers: cluster.keepers(),
+    };
+    let claimed = cluster.client(0).claim("m", Some(begin), ms(5000)).unwrap();
+    let image = Image::new(PAGES, SECTORS);
+    let open = Open {
+        machine: "m".into(),
+        token: "one".into(),
+        term: claimed.term,
+        on: "a".into(),
+        keepers: cluster.keepers(),
+        memory: image.memory_runs(),
+        disks: image.disks(),
+    };
+    let begins = Piece {
+        disk: 0,
+        first: 0,
+        count: 1,
+        data: None,
+    };
+    let mut streams = [0, 1, 2].map(|server| {
+        let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
+        assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
+        send(&mut stream, &frame(Kind::Beat, 0, &[])).unwrap();
+        send(&mut stream, &begins.frame(Kind::Pages)).unwrap();
+        stream
+    });
+    sleep(ms(1500));
+    for (server, stream) in streams.iter_mut().enumerate() {
+        send(stream, &frame(Kind::Beat, 0, &[])).unwrap();
+        stream.set_read_timeout(Some(ms(100))).unwrap();
+        let said = receive(stream).map(|(head, _)| head.kind);
+        let silent = said.is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+        assert!(silent, "keeper {server} ends the connection");
+        let state = &cluster.client(server).state().unwrap()[0];
+        assert_eq!((state.promised, state.promised_to.as_str()), (1, "a"));
+    }
+}
+
 /// The end of being kept, on three keepers of which some are away: nobody goes on from what is over, and nobody takes for over
 /// what goes on.
 #[test]

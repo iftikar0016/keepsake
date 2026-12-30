@@ -565,7 +565,7 @@ impl Vm {
             stopper: self.processors.stopper(),
             devices,
             bell: self.bell.clone(),
-            state: Box::new(move |shuts| reader.read(shuts)),
+            state: Box::new(move |shuts, help| reader.read(shuts, help)),
         })
     }
 

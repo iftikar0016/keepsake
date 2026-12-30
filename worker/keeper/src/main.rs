@@ -21,7 +21,7 @@ virtax-keeper serve [OPTIONS]        keeps the saves of protected machines
   --line-ms N          and so much later by the second keeper in line (150)
   --closed-ms N        after its connection was closed without a last word (1000)
   --taken-ms N         after the machine was promised to a server and did not speak from there (10000)
-  --started-ms N       after this keeper started (10000)
+  --started-ms N       after this keeper started (3000)
 virtax-keeper state [--socket PATH]  shows what it has
 virtax-keeper drop MACHINE [--socket PATH]  removes everything kept of a machine, on all its keepers";
 

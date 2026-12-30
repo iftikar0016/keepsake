@@ -192,7 +192,8 @@ impl Saver {
         let _ = self.subject.bell.answered();
         self.shut_us.push(us(shutting));
         let reading = Instant::now();
-        let state = (self.subject.state)(&shuts);
+        let nothing: Arc<dyn Fn() + Send + Sync> = Arc::new(|| ());
+        let state = (self.subject.state)(&shuts, &nothing);
         self.state_us.push(us(reading));
         let mut writes = Vec::new();
         for (device, shut) in &mut shuts {

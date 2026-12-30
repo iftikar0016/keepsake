@@ -23,15 +23,16 @@ use virtax_keeper::proof::Key;
 use virtax_keeper::wire::{self, At, Packet, PageHead, SaveHead, Write};
 
 use super::gate::Bell;
+use super::state::Help;
 use super::{Device, Part, Shuts};
 use crate::proto;
 use crate::proto::saved;
 use crate::vm::memory::GuestMemoryMmap;
-use crate::vm::vcpu::{Errand, Stopper};
+use crate::vm::vcpu::{Stopper, look_again};
 use links::{Links, Place};
 use pages::{Finder, Memory};
 
-type State = Box<dyn FnMut(&Shuts<'_>) -> anyhow::Result<saved::State> + Send>;
+type State = Box<dyn FnMut(&Shuts<'_>, &Help) -> anyhow::Result<saved::State> + Send>;
 
 /// What the saver needs of a machine.
 pub struct Subject {
@@ -41,8 +42,8 @@ pub struct Subject {
     pub stopper: Stopper,
     pub devices: Vec<Device>,
     pub bell: Bell,
-    /// Reads what of the machine is not memory. Called with the processors stopped and every device shut. It only reads: what
-    /// it wrote into the machine's memory would be missing in the save.
+    /// Reads what of the machine is not memory, and helps while it waits. Called with the processors stopped and every device
+    /// shut. It only reads: what it wrote into the machine's memory would be missing in the save.
     pub state: State,
 }
 
@@ -362,8 +363,8 @@ struct Taker {
     machine: String,
     memory: Arc<Memory>,
     finder: Finder,
-    /// What the processors' threads do for a save that has much to copy.
-    helping: Errand,
+    /// Copies pages until none is left.
+    help: Help,
     devices: Arc<Vec<Device>>,
     stopper: Arc<Stopper>,
     bell: Bell,
@@ -380,10 +381,11 @@ impl Taker {
     /// KVM's log is on when this returns.
     fn new(subject: Subject, save: u64, wiped: bool, runs: bool) -> anyhow::Result<(Self, Place)> {
         let memory = Arc::new(Memory::new(&subject.guest, save)?);
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .div_ceil(2)
-            .clamp(1, 4);
+        // The processors' own threads help too. Where the server has no more cores than they take, another one would only keep
+        // them from coming to a stand.
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let spare = cores.saturating_sub(subject.stopper.processors());
+        let threads = cores.div_ceil(2).min(spare).clamp(1, 4);
         let finder = Finder::start(subject.vm, memory.clone(), threads, runs)?;
         let devices = Arc::new(subject.devices);
         let place = Place {
@@ -391,12 +393,12 @@ impl Taker {
             devices: devices.clone(),
             bell: subject.bell.clone(),
         };
-        let help = finder.helping();
+        let help = Arc::new(finder.helping());
         let taker = Self {
             machine: subject.machine,
             memory,
             finder,
-            helping: Arc::new(move |_, _| help()),
+            help,
             devices,
             stopper: Arc::new(subject.stopper),
             bell: subject.bell,
@@ -429,7 +431,7 @@ impl Taker {
                         self.finder.wake(true);
                     }
                     while Instant::now() < next {
-                        std::hint::spin_loop();
+                        look_again();
                     }
                 }
                 let _ = self.bell.rings(last + pace.most);
@@ -544,11 +546,8 @@ impl Taker {
         // Before the save, with every device shut: what rings after this is for the next one.
         let _ = self.bell.answered();
         self.finder.copy()?;
-        let state = (self.state)(&shuts);
-        match self.finder.compared >= MUCH {
-            true => self.stopper.with(&self.helping, || self.finder.copied()),
-            false => self.finder.copied(),
-        }
+        let state = (self.state)(&shuts, &self.help);
+        self.finder.copied();
         let state = match state {
             Ok(state) => state,
             Err(error) if last => {

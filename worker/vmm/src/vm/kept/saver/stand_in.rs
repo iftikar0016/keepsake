@@ -70,6 +70,8 @@ pub struct StandIn {
     pub refuses: AtomicBool,
     /// It does not forget the machine.
     pub remembers: AtomicBool,
+    /// The longest that it heard nothing on an open connection.
+    pub quiet_us: AtomicU64,
     stream: Mutex<Option<TcpStream>>,
 }
 
@@ -114,6 +116,7 @@ impl StandIn {
             slow_ms: AtomicU64::new(0),
             refuses: AtomicBool::new(false),
             remembers: AtomicBool::new(false),
+            quiet_us: AtomicU64::new(0),
             stream: Mutex::new(None),
         });
         let serving = keeper.clone();
@@ -242,7 +245,10 @@ impl StandIn {
         // The newest save that came with a full copy that is not whole yet.
         let mut came: Option<At> = None;
         loop {
+            let waits = Instant::now();
             let (head, body) = hear(&mut stream)?;
+            let quiet = waits.elapsed().as_micros() as u64;
+            self.quiet_us.fetch_max(quiet, Ordering::AcqRel);
             if self.refuses.load(Ordering::Acquire) {
                 return self.refuse(&mut stream);
             }

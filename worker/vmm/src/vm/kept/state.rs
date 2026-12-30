@@ -29,10 +29,13 @@ pub struct Reader {
     pub gone: Arc<AtomicBool>,
 }
 
+/// Work that is left to do while the machine stands still, for whoever is through with its own: returns once there is none.
+pub type Help = Arc<dyn Fn() + Send + Sync>;
+
 /// The processors, each read by its own thread.
 pub struct Processors {
     read: Arc<Vec<Mutex<Read>>>,
-    errand: Errand,
+    host: Arc<arch::Host>,
 }
 
 #[derive(Default)]
@@ -43,22 +46,29 @@ struct Read {
 
 impl Processors {
     pub fn new(count: usize, host: Arc<arch::Host>) -> Self {
-        let read: Arc<Vec<_>> = Arc::new((0..count).map(|_| Mutex::default()).collect());
-        let of = read.clone();
         Self {
-            read,
-            errand: Arc::new(move |id, vcpu| {
-                if let Some(read) = of.get(id) {
-                    let read = &mut *lock(read);
-                    read.state = Some(arch::save_again(vcpu, &host, &mut read.known));
-                }
-            }),
+            read: Arc::new((0..count).map(|_| Mutex::default()).collect()),
+            host,
         }
     }
 
-    /// The state of each processor that is `present`.
-    fn state(&self, gate: &Gate, present: &[bool]) -> anyhow::Result<Vec<saved::Processor>> {
-        gate.each(&self.errand);
+    /// The state of each processor that is `present`. Its thread goes on to `help`, as this one does meanwhile: being woken for
+    /// each of the two would take longer than either.
+    fn state(
+        &self,
+        gate: &Gate,
+        present: &[bool],
+        help: &Help,
+    ) -> anyhow::Result<Vec<saved::Processor>> {
+        let (of, host, helps) = (self.read.clone(), self.host.clone(), help.clone());
+        let errand: Errand = Arc::new(move |id, vcpu| {
+            if let Some(read) = of.get(id) {
+                let read = &mut *lock(read);
+                read.state = Some(arch::save_again(vcpu, &host, &mut read.known));
+            }
+            helps();
+        });
+        gate.with(&errand, || help());
         self.read
             .iter()
             .zip(present)
@@ -77,7 +87,7 @@ impl Processors {
 
 impl Reader {
     /// Called with the processors stopped and every device shut.
-    pub fn read(&mut self, shuts: &Shuts<'_>) -> anyhow::Result<saved::State> {
+    pub fn read(&mut self, shuts: &Shuts<'_>, help: &Help) -> anyhow::Result<saved::State> {
         anyhow::ensure!(
             !self.gone.load(Ordering::Acquire),
             "the machine starts again"
@@ -106,7 +116,7 @@ impl Reader {
         // processor's own state, and never in neither.
         let early = arch::chips_early(&self.vm, &self.irqchip)?;
         let present = self.gate.present();
-        let processors = self.processors.state(&self.gate, &present)?;
+        let processors = self.processors.state(&self.gate, &present, help)?;
         let chips = arch::save_chips(&self.vm, &self.irqchip, early)?;
         let (clock_index, clock_setting) = {
             let clock = lock(&self.clock);

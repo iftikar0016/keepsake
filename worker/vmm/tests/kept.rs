@@ -236,6 +236,8 @@ struct Try {
     memory: u64,
     /// How many MiB of it the guest fills with something else than zeros.
     fill: u64,
+    /// The keepers claim the machine by themselves, too.
+    watched: bool,
 }
 
 impl Try {
@@ -261,6 +263,7 @@ impl Try {
             monitors: 0,
             memory,
             fill: 0,
+            watched: false,
             dir,
             net: Net::new(),
         };
@@ -300,7 +303,26 @@ impl Try {
             "3600000",
         ]
         .map(str::to_owned);
-        Program(start(&keeper, &arguments, &home.join("log")))
+        let given = if self.watched {
+            arguments.len() - 4
+        } else {
+            arguments.len()
+        };
+        Program(start(&keeper, &arguments[..given], &home.join("log")))
+    }
+
+    /// Has the keepers claim the machine as on servers, as soon as they do not hear from it: a worker listens on each. As long
+    /// as nobody has to, nothing comes of what they say.
+    fn watch(&mut self) -> Vec<virtax_keeper::client::Watch> {
+        self.watched = true;
+        self.keepers.clear();
+        self.keepers = (0..3).map(|number| self.start_keeper(number)).collect();
+        (0..3)
+            .map(|number| {
+                self.keeper_is_up(number);
+                self.keeper(number).watch().unwrap()
+            })
+            .collect()
     }
 
     fn keeper_is_up(&self, number: usize) {
@@ -657,9 +679,10 @@ async fn protection_ends_though_a_save_is_under_way() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "as the others"]
 async fn nobody_waits_as_a_machine_begins_to_be_protected() {
-    for (memory, fill) in [(256, 0), (2048, 1600)] {
+    for (memory, fill) in [(256, 0), (2048, 1600), (4096, 0)] {
         let mut trial = Try::new(memory << 20);
         trial.fill = fill;
+        let _workers = trial.watch();
         let mut monitor = trial.up(None).await;
         trial.goes_on("its boot").await;
         let began = Instant::now();

@@ -840,6 +840,8 @@ impl Machine {
         if held.broken.is_some()
             || about.forgotten.is_some()
             || about.ended
+            // It has nothing to go on from: the machine only begins to be protected, or another keeper has it and claims it.
+            || held.newest.is_none()
             || held.open
             || about.to == me
             || self.working.load(Ordering::Acquire)

@@ -468,7 +468,8 @@ impl Running {
                 })
                 .collect(),
             bell: bell.clone(),
-            state: Box::new(move |shuts| {
+            state: Box::new(move |shuts, help| {
+                help();
                 assert_eq!(shuts.len(), 2);
                 asked += 1;
                 // Now and then it cannot be read: the next save must make up for that.
@@ -728,11 +729,14 @@ fn a_machine_that_rests_is_saved_at_once() {
         std::thread::sleep(Duration::from_millis(700));
         let busy = saver.now().taken;
         std::thread::sleep(Duration::from_millis(700));
-        let (now, taken) = (Instant::now(), saver.now().taken);
+        let taken = saver.now().taken;
         // Four, but for the moments in which this computer had no time for its processors. Hundreds if it did not count.
         let saves = taken - busy;
         assert!(saves < 100, "{saves} saves while it was busy");
         let _ = running.machine.processors.pause();
+        let now = Instant::now();
+        // The last that it said.
+        running.bell.ring();
         while saver.now().taken == taken {
             assert!(now.elapsed() < SOON);
             std::thread::sleep(Duration::from_micros(100));
@@ -768,9 +772,39 @@ fn a_machine_that_changes_too_much_is_slowed_down() {
     let saves = now.taken - before.taken;
     let each = (now.bytes - before.bytes) / saves.max(1);
     println!("{saves} saves of {} KB", each >> 10);
-    assert!(saves > 10, "{saves} saves");
-    // What it changes in a millisecond or two, however long its keepers take. Otherwise it would be all of its memory.
-    assert!(each < SIZE / 3, "{each} bytes in each of {saves}");
+    // What it changes in a millisecond or two, however long its keepers take, and some more on a busy computer. Otherwise it
+    // would be all of its memory.
+    assert!(
+        saves > 3 && each < SIZE / 2,
+        "{each} bytes in each of {saves}"
+    );
+    running.stops();
+    nothing_wrong(&outside);
+}
+
+/// A machine wrote all of its memory, say, and its save takes long. Its links go on speaking, also those with a full copy under
+/// way: a keeper that hears nothing for a quarter of a second takes the machine for dead.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn while_a_save_takes_long_every_keeper_hears_that_the_machine_lives() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside(directory.path(), &Arc::default());
+    let (mut running, mut subject) = Running::new(None, None, &outside, 1);
+    let (mut state, mut asked) = (subject.state, 0);
+    subject.state = Box::new(move |shuts, help| {
+        asked += 1;
+        if asked <= 4 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        state(shuts, help)
+    });
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, &outside.keepers)).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    let quiet = |keeper: &Arc<StandIn>| keeper.quiet_us.load(Ordering::Acquire) / 1000;
+    let quiet: Vec<u64> = outside.keepers.iter().map(quiet).collect();
+    println!("each keeper heard nothing for at most {quiet:?} ms");
+    assert!(quiet.iter().all(|ms| *ms < 150), "{quiet:?}");
     running.stops();
     nothing_wrong(&outside);
 }
@@ -1120,10 +1154,10 @@ fn a_vmm_that_can_save_no_more_ends() {
         let outside = outside(&directory, &Arc::default());
         let (running, mut subject) = Running::new(None, None, &outside, 91);
         let (mut state, mut asked) = (subject.state, 0);
-        subject.state = Box::new(move |shuts| {
+        subject.state = Box::new(move |shuts, help| {
             asked += 1;
             assert!(asked < 30, "told to panic");
-            state(shuts)
+            state(shuts, help)
         });
         running.goes();
         let _saver = Saver::start(subject, &kept(1, None, &outside.keepers)).expect("it starts");

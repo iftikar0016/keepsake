@@ -56,14 +56,47 @@ struct Errands {
     turn: AtomicU64,
     /// How many parked processors still have it to do.
     left: AtomicUsize,
-    /// `GateState::held`, for those who look without the lock.
+    /// `GateState::held` and `GateState::parked`, for those who look without
+    /// the lock.
     held: AtomicBool,
+    parked: AtomicUsize,
 }
 
 /// How long a processor held for a save looks out for its errand and for its
 /// leave to go on before it sleeps: a save takes less, and being woken takes
 /// longer than most of a save.
 const LOOKS_OUT: Duration = Duration::from_millis(1);
+
+/// How long it does so while another one is late. After that it sleeps: on a
+/// server that has no more cores than the machine has processors, that one
+/// may be waiting for a core, and gets one once this one is idle.
+const ONE_IS_LATE: Duration = Duration::from_micros(80);
+
+/// Looks again in a moment. Whoever waits for this very core has it first.
+pub(crate) fn look_again() {
+    for _ in 0..30 {
+        std::hint::spin_loop();
+    }
+    std::thread::yield_now();
+}
+
+impl Errands {
+    /// Looks out, without sleeping, for an errand after `turn` and for the
+    /// leave to go on: false once it is better to sleep. `all` is how many
+    /// processors there are to park.
+    fn come(&self, turn: u64, all: usize) -> bool {
+        let began = std::time::Instant::now();
+        while self.turn.load(Ordering::Acquire) == turn && self.held.load(Ordering::Acquire) {
+            look_again();
+            let late =
+                self.parked.load(Ordering::Acquire) < all || self.left.load(Ordering::Acquire) != 0;
+            if began.elapsed() > if late { ONE_IS_LATE } else { LOOKS_OUT } {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 impl Gate {
     pub fn new(wanted: Wanted, present: Vec<bool>) -> Self {
@@ -137,6 +170,7 @@ impl Gate {
     fn park_with(&self, id: usize, run: impl Fn(&Errand)) -> Wanted {
         let mut state = lock(&self.state);
         state.parked += 1;
+        self.errands.parked.store(state.parked, Ordering::Release);
         self.changed.notify_all();
         let mut turn = self.errands.turn.load(Ordering::Acquire);
         let mut looks_out = true;
@@ -159,15 +193,9 @@ impl Gate {
                 continue;
             }
             if state.held && looks_out {
+                let all = state.present.len() - state.ended;
                 drop(state);
-                let until = std::time::Instant::now() + LOOKS_OUT;
-                while self.errands.turn.load(Ordering::Acquire) == turn
-                    && self.errands.held.load(Ordering::Acquire)
-                    && looks_out
-                {
-                    std::hint::spin_loop();
-                    looks_out = std::time::Instant::now() < until;
-                }
+                looks_out = self.errands.come(turn, all);
                 state = lock(&self.state);
                 continue;
             }
@@ -175,12 +203,14 @@ impl Gate {
                 .changed
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            looks_out = true;
             #[cfg(test)]
             {
                 state.woken += 1;
             }
         }
         state.parked -= 1;
+        self.errands.parked.store(state.parked, Ordering::Release);
         self.changed.notify_all();
         state.wanted
     }
@@ -203,9 +233,10 @@ impl Gate {
     }
 
     /// Has every parked processor's own thread run `errand`, all at once,
-    /// and returns once each has.
-    pub fn each(&self, errand: &Errand) {
+    /// while the caller does `meanwhile`, and returns once each has.
+    pub fn with(&self, errand: &Errand, meanwhile: impl FnOnce()) {
         self.begin(errand);
+        meanwhile();
         self.finish();
     }
 
@@ -222,13 +253,8 @@ impl Gate {
     }
 
     fn finish(&self) {
-        let mut looked = 0u32;
         while self.errands.left.load(Ordering::Acquire) != 0 {
-            looked += 1;
-            match looked.is_multiple_of(1000) {
-                true => std::thread::yield_now(),
-                false => std::hint::spin_loop(),
-            }
+            look_again();
         }
         *lock(&self.errands.what) = None;
     }
@@ -511,13 +537,6 @@ impl Stopper {
 
     pub fn go(&self) {
         self.gate.hold(false);
-    }
-
-    /// Has the threads of the processors, which stand still, run `errand` while the caller does `meanwhile`.
-    pub fn with(&self, errand: &Errand, meanwhile: impl FnOnce()) {
-        self.gate.begin(errand);
-        meanwhile();
-        self.gate.finish();
     }
 
     /// How many processors there are.

@@ -27,6 +27,8 @@ const BEHIND: usize = 8 << 20;
 pub const HEAVY: usize = 4 << 20;
 /// A keeper hears something at least this often.
 const BEAT: Duration = Duration::from_millis(20);
+/// Until a full copy is tried to go on with, while a save is being taken.
+const SHORTLY: Duration = Duration::from_micros(50);
 /// Between two attempts to reach a keeper.
 const PAUSE: Duration = Duration::from_millis(100);
 /// How long the third keeper is waited for once two know that the machine ended.
@@ -816,7 +818,11 @@ impl Links {
                         break Next::Save(frame.number, frame.bytes.clone());
                     }
                     if copy.as_ref().is_some_and(|copy| !copy.read) {
-                        break Next::Copy;
+                        // A long run of zeros is looked through and never sent: the keeper would take the machine for dead.
+                        break match spoke.elapsed() < BEAT {
+                            true => Next::Copy,
+                            false => Next::Beat(talk.confirmed),
+                        };
                     }
                     if link.ended {
                         return Ok(());
@@ -840,6 +846,7 @@ impl Links {
                     talk = self.wait(&self.news, talk, left);
                 }
             };
+            let mut speaks = true;
             match next {
                 Next::Save(save, frame) => {
                     stream.write_all(&frame)?;
@@ -855,7 +862,7 @@ impl Links {
                 }
                 Next::Copy => {
                     if let Some(copy) = &mut copy {
-                        self.copy(index, stream, copy, &mut slice)?;
+                        speaks = self.copy(index, stream, copy, &mut slice)?;
                     }
                 }
                 Next::Beat(confirmed) => {
@@ -866,20 +873,23 @@ impl Links {
                     told = Some(Instant::now());
                 }
             }
-            spoke = Instant::now();
+            if speaks {
+                spoke = Instant::now();
+            }
         }
     }
 
-    /// Sends the next slice of a full copy. The first frame of a copy is always one of its own kinds, which tells the keeper
-    /// that the saves after it belong to a copy.
+    /// Sends the next slice of a full copy, and says whether there was anything to send. The first frame of a copy is always
+    /// one of its own kinds, which tells the keeper that the saves after it belong to a copy.
     fn copy(
         &self,
         index: usize,
         stream: &mut TcpStream,
         copy: &mut Copying,
         slice: &mut [u8; SLICE * PAGE],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let place = self.place();
+        let mut speaks = false;
         if !copy
             .disks_of
             .as_ref()
@@ -888,7 +898,10 @@ impl Links {
             copy.disks_of = Some(place.devices.clone());
             (copy.device, copy.sector) = (0, 0);
         }
-        let (count, newest) = place.memory.slice(copy.page, slice);
+        let Some((count, newest)) = place.memory.slice(copy.page, slice) else {
+            std::thread::sleep(SHORTLY);
+            return Ok(false);
+        };
         if copy.page == 0 {
             // From here on it gets every save: the newest one's changes are in what was just read.
             lock(&self.talk).links[index].next = newest + 1;
@@ -899,6 +912,7 @@ impl Links {
                 data: None,
             };
             stream.write_all(&begins.frame(Kind::Pages))?;
+            speaks = true;
         }
         if count > 0 {
             let mut left = &slice[..count * PAGE];
@@ -916,11 +930,12 @@ impl Links {
                         data: Some(&left[zeros..zeros + data]),
                     };
                     stream.write_all(&piece.frame(Kind::Pages))?;
+                    speaks = true;
                 }
                 first += ((zeros + data) / PAGE) as u64;
                 left = &left[zeros + data..];
             }
-            return Ok(());
+            return Ok(speaks);
         }
         while let Some(device) = place.devices.get(copy.device) {
             if let Part::Disk { number, .. } = device.part {
@@ -939,7 +954,7 @@ impl Links {
                         data: Some(&data),
                     };
                     stream.write_all(&piece.frame(Kind::Blocks))?;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             copy.device += 1;
@@ -947,11 +962,15 @@ impl Links {
         }
         // A page may have been read half written, and a disk with writes that no save has yet. A save taken after all that
         // was read has them.
+        let Some(newest) = place.memory.newest() else {
+            std::thread::sleep(SHORTLY);
+            return Ok(speaks);
+        };
         copy.read = true;
-        lock(&self.talk).links[index].stage = Stage::Closing(place.memory.newest());
+        lock(&self.talk).links[index].stage = Stage::Closing(newest);
         self.moved.notify_all();
         place.bell.ring();
-        Ok(())
+        Ok(speaks)
     }
 }
 
