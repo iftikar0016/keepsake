@@ -486,8 +486,8 @@ fn a_takeover_is_refused_whenever_another_may_run_the_machine_or_its_volumes_are
             over("w1", "w2", 8),
         ),
         (
-            "being unprotected",
-            after(vec![unprotect()]),
+            "being unprotected, and its volumes written to",
+            after(vec![unprotect(), says("w1", 4, kept(0))]),
             over("w1", "w2", 2),
         ),
         ("stopping", after(vec![stop()]), over("w1", "w2", 2)),
@@ -983,5 +983,7 @@ fn a_point_its_worker_cannot_make_fails_and_says_why() {
     assert_eq!(keeping(&state).past_from, None, "w2 has a past of its own");
 }
 
+#[path = "protect/ending_tests.rs"]
+mod ending;
 #[path = "protect/heal_tests.rs"]
 mod heal;

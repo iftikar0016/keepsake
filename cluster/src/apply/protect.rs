@@ -387,7 +387,10 @@ pub(super) fn ended(state: &mut State, machine: &str) -> Applied {
 }
 
 /// Whether the state is as it has to be for `to` to go on with `machine`; why
-/// not, when it is not.
+/// not, when it is not. One whose protection is to end may be gone on with for
+/// as long as it has a term: its worker writes nothing to its volumes before
+/// the record took its word of that ([`said`]), which it takes only from the
+/// worker the machine is on. The one that goes on with it ends its protection.
 fn expected<'s>(
     state: &'s State,
     machine: &str,
@@ -396,15 +399,12 @@ fn expected<'s>(
 ) -> Result<&'s proto::Protected, &'static str> {
     let machine = machine_at(state, machine).map_err(|_| "no such machine")?;
     let Some(kept) = machine.protected.as_ref().filter(|kept| kept.term > 0) else {
-        return Err("the machine is not protected");
+        return Err(
+            "the machine is not protected, or its worker writes to its volumes what was kept, which is not all there yet",
+        );
     };
     if machine.on.as_deref() != Some(from) {
         return Err("the machine is not on the worker it is taken over from");
-    }
-    if kept.ending {
-        return Err(
-            "the machine is being unprotected: what its worker writes to its volumes now is not all there",
-        );
     }
     if (machine.phase(), machine.wanted()) != (Phase::Running, Phase::Running) {
         return Err("the machine is not wanted running, or does not run");

@@ -1113,6 +1113,8 @@ struct Held {
     why_ended: Option<String>,
     /// How it keeps its machine, while it does.
     kept: Option<vmm::Kept>,
+    /// How it kept its machine until it was told to do so no more.
+    kept_before: Option<vmm::Kept>,
     /// The newest of its saves that two keepers have.
     confirmed: u64,
     /// It stands by for its machine, and does not run it.
@@ -1841,7 +1843,10 @@ impl Vmm for FakeVmm {
         if self.6.restarting.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Status::failed_precondition("the machine is not protected"));
         }
-        self.0.lock().unwrap().kept = None;
+        {
+            let mut held = self.0.lock().unwrap();
+            held.kept_before = held.kept.take();
+        }
         self.busy()
     }
 

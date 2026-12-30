@@ -220,3 +220,39 @@ fn a_repeated_digest_the_disk_was_resolved_to_or_a_disk_no_longer_made_was_agree
         assert!(!refused(&outcome), "{outcome:?}");
     }
 }
+
+/// Taken for agreed, this worker would write to volumes that another one has.
+#[test]
+fn a_repeated_word_that_volumes_are_written_to_counts_only_if_the_record_shows_it() {
+    let word = cluster::Reported {
+        reported: Some(cluster::reported::Reported::Protected(
+            cluster::reported::Kept {
+                machine: String::from("mch_a"),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let kept = |on: Option<&str>, term: Option<u64>| {
+        let mut machine = machine(on, None, None);
+        machine.protected = term.map(|term| cluster::Protected {
+            term,
+            ending: true,
+            ..Default::default()
+        });
+        with(vec![machine])
+    };
+    for (agreed, was_refused) in [
+        (kept(Some(ME), Some(0)), false),
+        (kept(Some(ME), None), false),
+        (kept(None, Some(0)), false),
+        (with(Vec::new()), false),
+        (kept(Some(TO), Some(2)), true),
+        (kept(Some(TO), Some(0)), true),
+        (kept(Some(TO), None), true),
+        (kept(Some(ME), Some(3)), true),
+    ] {
+        let outcome = judged(&agreed, ME, &word, virtax_cluster::told::repeated());
+        assert_eq!(refused(&outcome), was_refused, "{outcome:?}");
+    }
+}

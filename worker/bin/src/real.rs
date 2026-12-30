@@ -1217,7 +1217,10 @@ async fn held_until_reached(
 ///   machine is resumed here only when the agreed state has it here for this
 ///   very move, and anywhere else this worker lets its copy go;
 /// - an image's digest was refused when the disk is still being made and has
-///   no digest, or another one.
+///   no digest, or another one;
+/// - that a machine's volumes are about to be written to was refused when
+///   another worker has the machine, or its record still says where they end:
+///   another one may open them from there.
 ///
 /// Any other outcome is as the cluster answered.
 fn judged(
@@ -1255,6 +1258,13 @@ fn judged(
             .table::<Makings>()
             .get(&resolved.disk)
             .is_none_or(|making| making.digest == resolved.digest),
+        Some(cluster::reported::Reported::Protected(kept)) if kept.term == 0 => agreed
+            .table::<virtax_cluster::state::Machines>()
+            .get(&kept.machine)
+            .is_none_or(|machine| {
+                machine.on.as_deref().is_none_or(|on| on == me)
+                    && machine.protected.as_ref().is_none_or(|it| it.term == 0)
+            }),
         _ => {
             tracing::warn!(
                 ?reported,

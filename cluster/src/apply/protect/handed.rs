@@ -144,14 +144,18 @@ pub(in crate::apply) fn hand_over(state: &mut State, over: &proto::HandOver) -> 
     given(&over.machine, "the machine that is handed over")?;
     let machine = machine_at(state, &over.machine)?;
     let moving = machine.moving.as_deref() == Some(over.to.as_str());
-    let leaves = machine
-        .protected
-        .as_ref()
-        .is_some_and(|kept| kept.leaving.as_ref() == Some(&over.to));
-    let volumes = match (moving, leaves) {
-        (true, false) => expected(state, &over.machine, &over.from, &over.to),
-        (true, true) => Err("the worker is to keep the machine no more"),
-        (false, _) => Err("the machine is not moving to that worker"),
+    let is = |what: fn(&proto::Protected, &str) -> bool| {
+        let kept = machine.protected.as_ref();
+        kept.is_some_and(|kept| what(kept, &over.to))
+    };
+    let volumes = if !moving {
+        Err("the machine is not moving to that worker")
+    } else if is(|kept, _| kept.ending) {
+        Err("the machine is being unprotected")
+    } else if is(|kept, to| kept.leaving.as_deref() == Some(to)) {
+        Err("the worker is to keep the machine no more")
+    } else {
+        expected(state, &over.machine, &over.from, &over.to)
     }
     .map_err(|why| not_taken_over(&over.machine, why))?
     .volumes

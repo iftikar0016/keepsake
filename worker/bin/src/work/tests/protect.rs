@@ -927,6 +927,101 @@ async fn a_machine_unprotected_runs_on_with_its_disks_taking_writes_and_no_keepe
     three.end().await;
 }
 
+/// Its server dies after it was asked for and before the cluster knows that its volumes are written to: another one of its
+/// keepers goes on with it and ends its protection there. The first one comes back, and writes nothing.
+#[tokio::test]
+async fn a_machine_whose_server_dies_as_it_is_to_be_unprotected_goes_on_elsewhere_and_is_so_there()
+{
+    for lifted in [false, true] {
+        let mut three = Three::protected().await;
+        let resumed = |three: &Three, side: usize| {
+            let orders = three.sides[side].disk_orders();
+            orders.contains(&("resume", String::from("m.root")))
+        };
+        three.sides[0].stop().await;
+        three.change(|m| {
+            let kept = m.protected.as_mut().unwrap();
+            kept.ending = true;
+            kept.lifted_for = lifted.then(|| String::from("a resize"));
+        });
+        three.keepers.claims("worker-1", "m", "worker-0");
+        three
+            .until("its protection ends where it went on", |three| {
+                three.m().protected.is_none_or(|kept| !kept.ending)
+            })
+            .await;
+        assert_eq!(three.m().on, Some("worker-1".into()));
+        assert_eq!(three.m().protected.is_some(), lifted);
+        assert_eq!(three.sides[1].vmms("m"), [None], "it runs on there");
+        let kept_before = {
+            let running = three.sides[1].processes.running.lock().unwrap();
+            let mut vmms = running.values().map(|(_, vmm)| vmm.0.lock().unwrap());
+            vmms.find_map(|held| held.kept_before.clone())
+        };
+        let kept_before = kept_before.expect("it was kept there first");
+        assert_eq!(kept_before.term, 2);
+        assert!(kept_before.goes_on.is_some(), "it was not booted");
+        assert!(resumed(&three, 1));
+        // Its vmm still has everything it kept, and its worker what it was told: it is let go as it is.
+        three.sides[0].start().await;
+        three
+            .until("nothing is left where it was", |three| {
+                three.sides[0].vmms("m").is_empty()
+                    && three.sides[0]
+                        .disk_orders()
+                        .contains(&("give up", String::from("m.root")))
+            })
+            .await;
+        assert!(!resumed(&three, 0), "its disk took no write there");
+        assert!(three.sides[0].processes.settled.lock().unwrap().is_empty());
+        assert_eq!(three.sides[0].drops(), 0);
+        three.end().await;
+    }
+}
+
+/// The word of the worker it was on comes too late: the cluster refuses it, and nothing is written.
+#[tokio::test]
+async fn a_worker_whose_machine_goes_on_elsewhere_does_not_end_its_protection() {
+    let mut three = Three::protected().await;
+    three.sides[1].stop().await;
+    three.sides[0].stop().await;
+    let before = three.m();
+    let over = crate::state::TakeOver {
+        machine: MachineId::from("m"),
+        from: "worker-0".into(),
+        to: "worker-1".into(),
+        term: 2,
+    };
+    three.change(|m| m.protected.as_mut().unwrap().ending = true);
+    three.local.take_over(over.clone()).await.unwrap().unwrap();
+    let late = |term| Change::Protected {
+        machine: MachineId::from("m"),
+        term,
+        volumes: Vec::new(),
+        token: String::new(),
+        behind: Vec::new(),
+        keepers: Default::default(),
+    };
+    assert!(three.sides[0].local.decide(late(0)).await.is_err());
+    let shared = three.sides[0].shared.clone().unwrap();
+    let id = MachineId::from("m");
+    assert!(shared.write_back_kept(&id, &before).await.is_err());
+    assert!(three.sides[0].processes.settled.lock().unwrap().is_empty());
+    assert_eq!(three.term(), 2);
+
+    // From the word of the one that has it on, nobody takes it over.
+    three.sides[1].local.decide(late(0)).await.unwrap();
+    let (from, to) = ("worker-1".into(), "worker-2".into());
+    let over = crate::state::TakeOver {
+        from,
+        to,
+        term: 3,
+        ..over
+    };
+    assert!(three.local.take_over(over).await.unwrap().is_err());
+    three.end().await;
+}
+
 #[tokio::test]
 async fn a_machine_that_ended_before_its_keepers_had_it_whole_boots() {
     let mut three = Three::protected().await;
