@@ -147,11 +147,11 @@ mod tests {
         let mut again = save_again(&vcpu, &host, &mut known).expect("read again");
         whole(&mut again);
         let mut first = save_processor(&vcpu, &host).expect("read whole");
-        // The TSC, and Hyper-V's count of the time, go on by themselves.
+        // The TSC, and Hyper-V's counts of the time and of how long the processor ran, go on by themselves.
         for processor in [&mut again, &mut first] {
             processor
                 .msrs
-                .retain(|msr| ![0x10, 0x4000_0020].contains(&msr.index));
+                .retain(|msr| ![0x10, 0x4000_0010, 0x4000_0020].contains(&msr.index));
         }
         assert_eq!(again, first);
     }
