@@ -845,6 +845,60 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
     assert_eq!(claim().unwrap().at, at, "what was confirmed is gone");
 }
 
+/// A monitor has a save confirmed by the two other keepers, and dies before its own server's keeper hears of it. That one is
+/// asked again: what it said before is no answer any more.
+#[test]
+fn what_a_claim_was_answered_is_not_said_again() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let never = "600000";
+    let mut options = vec!["--half-mb", "2"];
+    for time in ["--silence-ms", "--closed-ms", "--taken-ms", "--started-ms"] {
+        options.extend([time, never]);
+    }
+    let cluster = Cluster::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let first = cluster.begin("one");
+    cluster.goes_on("the beginning");
+    // All three have its last save then.
+    first.quiet.store(true, Ordering::Release);
+    let newest = |server: usize| cluster.client(server).state().unwrap()[0].newest;
+    let start = Instant::now();
+    while (0..3).any(|server| newest(server) != Some(first.now.lock().unwrap().at)) {
+        assert!(start.elapsed() < ms(5000), "they are not even");
+        sleep(ms(5));
+    }
+    first.kill();
+    sleep(ms(50));
+    let claim = || cluster.client(0).claim("m", None, ms(10_000)).unwrap();
+    let claimed = claim();
+    let mut image = Image::read(&claimed.dir);
+    let at = At {
+        term: claimed.term,
+        save: claimed.at.save + 1,
+    };
+    let save = image.save(at, claimed.at, 0, 3, 3, &mut Dice(7));
+    let open = Open {
+        machine: "m".into(),
+        token: "one".into(),
+        term: claimed.term,
+        on: "a".into(),
+        keepers: claimed.keepers.clone(),
+        memory: image.memory_runs(),
+        disks: image.disks(),
+    };
+    for server in [1, 2] {
+        let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
+        let (_, body) = receive(&mut stream).unwrap();
+        assert_eq!(said::<Opened>(&body).unwrap().newest, Some(claimed.at));
+        send(&mut stream, &save).unwrap();
+        assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Have);
+    }
+    let again = claim();
+    assert_eq!(again.at, at, "what was confirmed is gone");
+    assert!(again.term > claimed.term);
+    assert!(Image::read(&again.dir) == image);
+}
+
 /// The disks of two keepers are nearly full. The machine waits, since one keeper confirms nothing. But nobody takes its server for
 /// dead, and nobody gives up what was confirmed: whoever claims it goes on from there, and once there is room it runs on.
 #[test]

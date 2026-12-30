@@ -194,6 +194,8 @@ struct Held {
     followers: Vec<Follower>,
     /// Claimed for this server, and no monitor has opened it yet.
     claimed: Option<Claimed>,
+    /// This server's worker was answered with that one.
+    given: bool,
     since: Since,
     damaged: Option<String>,
     /// The disk failed, or the machine is dropped: nothing more is said for it.
@@ -316,6 +318,7 @@ impl Machine {
                 connections: 0,
                 followers: Vec::new(),
                 claimed: None,
+                given: false,
                 since: Since::Started(now()),
                 damaged,
                 broken: None,
@@ -817,6 +820,14 @@ impl Machine {
         lock(&self.held).claimed.clone()
     }
 
+    /// The claim that is there for this server's worker, which gets it once. A monitor of that term may have had saves confirmed
+    /// by the two other keepers since, and died before this one heard of it: asked again, a claim asks them again.
+    pub fn gives_claimed(&self) -> Option<Claimed> {
+        let mut held = lock(&self.held);
+        let given = std::mem::replace(&mut held.given, true);
+        held.claimed.clone().filter(|_| !given)
+    }
+
     /// Whether this is another reason than the one before it.
     pub fn is_news(&self, why: &str) -> bool {
         let mut said = lock(&self.why_not);
@@ -838,6 +849,7 @@ impl Machine {
         );
         held.since = Since::Promised(now());
         held.claimed = Some(claimed.clone());
+        held.given = false;
         lock(&self.why_not).clear();
         Ok(())
     }

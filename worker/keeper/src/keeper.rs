@@ -969,7 +969,11 @@ impl Keeper {
     /// `was`: the server that fell silent, if this keeper claims by itself for that.
     fn claim(&self, machine: &Arc<Machine>, begin: bool, was: Option<&str>) -> Result<Got> {
         let _one = lock(&machine.claim);
-        if let Some(claimed) = machine.claimed() {
+        let there = match was {
+            Some(_) => machine.claimed(),
+            None => machine.gives_claimed(),
+        };
+        if let Some(claimed) = there {
             return Ok(Got::Claimed(claimed));
         }
         if machine.known.now().forgotten == Some(FOR_GOOD) {
@@ -981,7 +985,8 @@ impl Keeper {
         }
         let me = &self.options.name;
         let before = machine.known.now();
-        let mut silent = was.is_some();
+        let was_silent = was.is_some();
+        let mut silent = was_silent;
         if silent && before.to == *me {
             // A claim for silence that got as far as its own promise, and failed then: it goes on, and may insist.
             ensure!(!machine.is_connected(), "its monitor runs here");
@@ -1005,7 +1010,14 @@ impl Keeper {
             let term = above.max(about.term) + 1;
             let was = was.map(str::to_owned);
             match self.try_claim(machine, term, &others, begin, silent, was) {
-                Ok(claimed) => return Ok(Got::Claimed(claimed)),
+                Ok(claimed) => {
+                    if was_silent {
+                        return Ok(Got::Claimed(claimed));
+                    }
+                    let given = machine.gives_claimed();
+                    let given = given.context("somebody else was promised a later term")?;
+                    return Ok(Got::Claimed(given));
+                }
                 Err(NotClaimed::Higher(there, error)) => {
                     above = above.max(there);
                     why = error;
