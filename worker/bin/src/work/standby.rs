@@ -52,6 +52,29 @@ pub(super) struct StandsBy<P: Processes> {
     token: String,
 }
 
+impl<P: Processes> StandsBy<P> {
+    /// Fails unless it says that it has all of the machine.
+    async fn is_ready(&mut self) -> anyhow::Result<()> {
+        let holding =
+            tokio::time::timeout(SAYING, self.orders.holding(vmm::HoldingRequest::default()))
+                .await
+                .context("it does not answer")?
+                .map_err(refused("say how far it is"))?
+                .into_inner()
+                .holding;
+        let ready = match holding {
+            Some(vmm::holding_answer::Holding::Busy(busy)) => {
+                busy.standby.is_some_and(|standby| standby.ready)
+            }
+            _ => false,
+        };
+        if !ready {
+            bail!("it does not have the machine yet");
+        }
+        Ok(())
+    }
+}
+
 impl<P: Processes> Standing<P> {
     /// What makes a copy of what it copies no copy of `machine` as it is now, if anything does. Which worker it runs on, and in which term, makes
     /// no difference. Nor does what its init is told as it boots, `begin`: a machine that goes on booted long ago, and the
@@ -95,13 +118,17 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
             return;
         }
         let node = self.shared.node();
+        // A worker that drains is to hold nothing, and no machine goes to it.
+        let serves = !self.shared.parts.cluster.draining();
+        let wants_standby = |machine: &Machine| serves && wants_standby(machine, &node);
         let mut standbys = lock(&self.shared.standbys);
         for (id, standing) in standbys.iter() {
             let why = match state.machines.get(id) {
                 None => String::from("the machine is no more"),
                 // Its start here takes the copy, and judges whether it will do. Ended meanwhile, it would be missing there.
                 Some(machine) if goes_on_here(machine, &node) => continue,
-                Some(machine) if !wants_standby(machine, &node) => String::from(
+                Some(_) if !serves => String::from("this worker drains"),
+                Some(machine) if !wants_standby(machine) => String::from(
                     "the machine is not wanted running, is protected no more, or has other keepers",
                 ),
                 Some(machine) => match standing.differs(machine) {
@@ -124,7 +151,7 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
             (of(false), of(true))
         };
         let wanting = state.machines.iter().filter(|(id, machine)| {
-            wants_standby(machine, &node) && !self.slots.contains_key(*id) && !own.contains(id)
+            wants_standby(machine) && !self.slots.contains_key(*id) && !own.contains(id)
         });
         let leaving = left.iter().filter_map(|id| {
             let machine = state.machines.get(id)?;
@@ -148,7 +175,7 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
                 by: tokio::sync::Mutex::new(None),
                 of: machine,
             });
-            if !wants_standby(&standing.of, &node) {
+            if !wants_standby(&standing.of) {
                 standing.leave.cancel();
             }
             // Never in the place of another one, whose vmm nobody would know any more. One that was left here by an earlier
@@ -247,6 +274,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             }
         }
         let _ = self.wake.send(());
+    }
+
+    /// Fails unless the copy of machine `id` that stands by here has all of it.
+    pub(super) async fn copy_is_ready(&self, id: &MachineId) -> anyhow::Result<()> {
+        let standing = lock(&self.standbys).get(id).cloned();
+        let standing = standing.context("no copy of the machine stands by here")?;
+        let mut by = standing.by.try_lock().context("the copy of the machine is still being made here")?;
+        let stood = by.as_mut().context("the copy of the machine is still being made here")?;
+        stood.is_ready().await
     }
 
     /// Lets go of what a copy of machine `id` had here, if anything here is a copy's.
@@ -461,23 +497,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if self.shared.handed(id, wanted, taps, None).0 != stood.asked {
             bail!("the machine is another one now");
         }
-        let holding =
-            tokio::time::timeout(SAYING, stood.orders.holding(vmm::HoldingRequest::default()))
-                .await
-                .context("it does not answer")?
-                .map_err(refused("say how far it is"))?
-                .into_inner()
-                .holding;
-        let ready = match holding {
-            Some(vmm::holding_answer::Holding::Busy(busy)) => {
-                busy.standby.is_some_and(|standby| standby.ready)
-            }
-            _ => false,
-        };
-        if !ready {
-            bail!("it does not have the machine yet");
-        }
-        Ok(())
+        stood.is_ready().await
     }
 
     /// The machine goes on in the vmm that stood by for it.

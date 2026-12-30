@@ -297,6 +297,26 @@ pub struct Protected {
     /// Those of its keepers that are away or still get their copy.
     #[serde(default)]
     pub behind: Vec<NodeName>,
+    /// Another one of its keepers, whose worker is to go on with it while the
+    /// one it is on lives. A machine that moves so has no `moving`, which
+    /// stands for a move that copies it.
+    #[serde(default)]
+    pub hands_to: Option<NodeName>,
+    /// The worker that handed it over, until it runs where it is now.
+    #[serde(default)]
+    pub handed_from: Option<NodeName>,
+    /// What its protection is, or is to be, lifted for; it is there again once
+    /// the machine settled.
+    #[serde(default)]
+    pub lifted_for: Option<String>,
+}
+
+/// A protected machine goes on on `to`, whose worker claims it next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandOver {
+    pub machine: MachineId,
+    pub from: NodeName,
+    pub to: NodeName,
 }
 
 /// A protected machine goes on on `to`, whose keeper claimed it in `term`.
@@ -775,6 +795,11 @@ pub enum Change {
     Unprotected {
         machine: MachineId,
     },
+    /// From the sixteenth rules: the machine, whose protection was lifted, ran
+    /// for a moment with nothing asked of it.
+    Settled {
+        machine: MachineId,
+    },
 }
 
 impl State {
@@ -799,17 +824,54 @@ impl State {
             )));
         };
         kept.term = over.term;
-        for (name, left) in &kept.volumes {
-            if let Some(volume) = self.volumes.get_mut(name) {
-                volume.open = Some(over.to.clone());
-                volume.held = Some(over.to.clone());
-                volume.left = Some(left.clone());
+        kept.handed_from = None;
+        self.goes_on_at(&over.machine, &over.to);
+        Ok(())
+    }
+
+    /// Applies `over` as the cluster does: as a takeover, but in the term the
+    /// machine runs in, since it is claimed only now.
+    pub fn hand_over(&mut self, over: &HandOver) -> Result<(), Refused> {
+        let found = self
+            .machines
+            .get_mut(&over.machine)
+            .ok_or_else(|| Refused::NoSuchMachine(over.machine.clone()))?;
+        let as_expected = found.on.as_ref() == Some(&over.from)
+            && (found.phase, found.wanted) == (Phase::Running, Phase::Running);
+        let Some(kept) = found.protected.as_mut().filter(|kept| {
+            as_expected
+                && !kept.ending
+                && kept.term > 0
+                && kept.hands_to.as_ref() == Some(&over.to)
+        }) else {
+            return Err(Refused::Wrong(String::from(
+                "the machine cannot be handed over as the cluster is",
+            )));
+        };
+        kept.handed_from = Some(over.from.clone());
+        self.goes_on_at(&over.machine, &over.to);
+        Ok(())
+    }
+
+    /// Protected machine `id` is on `to`, and its volumes are open there from
+    /// their ends.
+    fn goes_on_at(&mut self, id: &MachineId, to: &NodeName) {
+        let Some(found) = self.machines.get_mut(id) else {
+            return;
+        };
+        if let Some(kept) = &mut found.protected {
+            kept.hands_to = None;
+            for (name, left) in &kept.volumes {
+                if let Some(volume) = self.volumes.get_mut(name) {
+                    volume.open = Some(to.clone());
+                    volume.held = Some(to.clone());
+                    volume.left = Some(left.clone());
+                }
             }
         }
-        found.on = Some(over.to.clone());
+        found.on = Some(to.clone());
         found.regions.clear();
         self.forget_unreferenced_memory();
-        Ok(())
     }
 
     /// Applies `switch` as the cluster does: the machine is on the worker
@@ -1827,10 +1889,14 @@ impl State {
                 doing: Doing::Move,
                 ..
             } => {
-                self.machines
+                let found = self
+                    .machines
                     .get_mut(machine)
-                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?
-                    .moving = None;
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                found.moving = None;
+                if let Some(kept) = &mut found.protected {
+                    kept.hands_to = None;
+                }
                 Ok(())
             }
             Change::Stayed {
@@ -1943,6 +2009,9 @@ impl State {
                     .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
                 match &mut found.protected {
                     Some(kept) if *term == 0 || !kept.ending => {
+                        if *term > kept.term {
+                            kept.handed_from = None;
+                        }
                         kept.term = *term;
                         kept.volumes.clone_from(volumes);
                         kept.token.clone_from(token);
@@ -1959,8 +2028,21 @@ impl State {
                     .machines
                     .get_mut(machine)
                     .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
-                if found.protected.as_ref().is_some_and(|kept| kept.ending) {
-                    found.protected = None;
+                if let Some(kept) = found.protected.take_if(|kept| kept.ending) {
+                    found.protected = kept.lifted_for.map(|why| Protected {
+                        lifted_for: Some(why),
+                        ..Protected::default()
+                    });
+                }
+                Ok(())
+            }
+            Change::Settled { machine } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if let Some(kept) = found.protected.as_mut().filter(|kept| !kept.ending) {
+                    kept.lifted_for = None;
                 }
                 Ok(())
             }

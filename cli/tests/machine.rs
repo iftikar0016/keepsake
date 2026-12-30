@@ -209,6 +209,7 @@ fn guarded() -> Placed {
     if guarded.1 > 1 {
         match &mut guarded.0 {
             Some(kept) if kept.ending => guarded.0 = None,
+            Some(kept) if !kept.lifted_for.is_empty() => {}
             Some(kept) => kept.term = 1,
             None => {}
         }
@@ -611,7 +612,18 @@ impl m::machine_server::Machine for Fake {
         }))
     }
 
-    async fn resize(&self, _: Request<m::ResizeRequest>) -> Result<Response<Placed>, Status> {
+    async fn resize(
+        &self,
+        request: Request<m::ResizeRequest>,
+    ) -> Result<Response<Placed>, Status> {
+        if request.into_inner().machine == "m-guarded" {
+            return Ok(Response::new(guard(Some(
+                virtax_cluster_proto::Protected {
+                    lifted_for: "another size".to_owned(),
+                    ..Default::default()
+                },
+            ))));
+        }
         let what = "changing a running machine's processors and memory is not built yet";
         Err(virtax_program::failure(
             Code::Unavailable,
@@ -2381,6 +2393,14 @@ async fn a_machine_is_protected_and_unprotected_and_says_by_whom() {
     assert!(
         now.contains("Protected: by worker-1 (runs it), worker-3 and worker-2\n"),
         "{now}"
+    );
+    let resized = vx(api, &["machine", "resize", "m-guarded", "--cpus", "2"], b"").await;
+    let told = text(&resized.stderr);
+    assert!(told.contains("protected again by itself"), "{told}");
+    let lifted = said(&get).await;
+    assert!(
+        lifted.contains("Protected: not just now, for another size: "),
+        "{lifted}"
     );
     assert_eq!(
         said(&["machine", "unprotect", "m-guarded", "--wait"]).await,

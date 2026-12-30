@@ -72,12 +72,24 @@ pub(super) struct GoesOn<P: Processes> {
 
 /// A machine this worker's keeper claimed: what of a takeover nobody outside sees is done while the cluster decides.
 pub(super) struct ComingOver {
-    term: u64,
-    volumes: Vec<VolumeName>,
+    pub(super) term: u64,
+    pub(super) volumes: Vec<VolumeName>,
     /// What the keeper answers the claim with, once the disks are open too or cannot be from here.
-    ready: tokio::task::JoinHandle<Option<Answer>>,
+    pub(super) ready: tokio::task::JoinHandle<Option<Answer>>,
     /// The cluster agreed.
-    agreed: bool,
+    pub(super) agreed: bool,
+}
+
+impl ComingOver {
+    /// One that nobody claimed yet.
+    pub(super) fn new(term: u64, volumes: Vec<VolumeName>) -> Self {
+        Self {
+            term,
+            volumes,
+            ready: tokio::spawn(std::future::ready(None)),
+            agreed: false,
+        }
+    }
 }
 
 fn to_the_vmm(keepers: &[Keeper]) -> Vec<vmm::Keeper> {
@@ -90,7 +102,7 @@ fn to_the_vmm(keepers: &[Keeper]) -> Vec<vmm::Keeper> {
         .collect()
 }
 
-fn claim_of(id: &MachineId) -> Ask {
+pub(super) fn claim_of(id: &MachineId) -> Ask {
     Ask::Claim {
         machine: id.0.clone(),
         begin: None,
@@ -146,7 +158,7 @@ pub(super) fn superseded(state: &State, id: &MachineId, node: &NodeName, kept: b
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
-    async fn keeper(&self, ask: &Ask) -> anyhow::Result<Answer> {
+    pub(super) async fn keeper(&self, ask: &Ask) -> anyhow::Result<Answer> {
         let at = self
             .keeper
             .as_ref()
@@ -279,7 +291,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// Looks at machine `id` again after `wait`, though nothing of it changed.
-    fn look_again(self: &Arc<Self>, id: &MachineId, wait: Duration) {
+    pub(super) fn look_again(self: &Arc<Self>, id: &MachineId, wait: Duration) {
         // One look is enough, however often it is asked for: each look may ask for the next one.
         if !lock(&self.looking_again).insert(id.clone()) {
             return;
@@ -409,9 +421,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         )
     }
 
-    /// Whether this worker could go on with a machine now: it follows the cluster, and the storage server said what it holds.
+    /// Whether this worker could go on with a machine now: it follows the cluster, does not drain, and the storage server said
+    /// what it holds.
     fn could_go_on(&self) -> bool {
         self.parts.cluster.follows_now()
+            && !self.parts.cluster.draining()
             && !self.parts.link.heard.read(crate::link::Heard::warms_wait)
     }
 
@@ -594,7 +608,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// The takeover of `term` does not happen: the disks opened for it are let go, and followed again.
-    async fn not_coming_over(&self, id: &MachineId, term: u64) {
+    pub(super) async fn not_coming_over(&self, id: &MachineId, term: u64) {
         let Some(coming) = self.came_over(id, term) else {
             return;
         };
@@ -626,7 +640,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Opens a protected machine's disks from where they ended, `ends`, by what was followed of them here: nothing of their logs is
     /// read again. They take no write until they are resumed. Fails when one was not followed to its end.
-    async fn open_from_ends(
+    pub(super) async fn open_from_ends(
         &self,
         id: &MachineId,
         ends: &[(VolumeName, LiveLeft)],
@@ -702,7 +716,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     pub(super) fn follow_kept(self: &Arc<Self>, state: &State) {
         self.forget_coming_over();
         let node = self.node();
-        let ahead = |machine: &Machine| kept_ahead(machine, &node);
+        let serves = !self.parts.cluster.draining();
+        let ahead = |machine: &Machine| serves && kept_ahead(machine, &node);
         let now: BTreeSet<MachineId> = state
             .machines
             .iter()
@@ -980,7 +995,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Before the first processor of a machine taken over runs here: its open connections are known here, and what is sent
     /// to it comes here. A connection answered before would be dropped as one nobody opened.
-    fn point_here(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+    pub(super) fn point_here(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
         let nets = self.nets_of(id, wanted);
         // Left there: a start that fails is tried again.
         let told = self.noted_flows(id);

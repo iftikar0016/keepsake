@@ -259,12 +259,12 @@ pub(crate) async fn grown(agrees: &impl Agrees, request: GrowRequest) -> Result<
             what: Some(virtax_machine::proto::not_ready::What::Disk(request.disk)),
         }));
     }
-    agrees
-        .propose(Change::GrowDisk(GrowDisk {
-            disk: request.disk,
-            size: request.size,
-        }))
-        .await
+    let why = format!("the growing of disk {}", request.disk);
+    let change = Change::GrowDisk(GrowDisk {
+        disk: request.disk,
+        size: request.size,
+    });
+    crate::lifting::proposed(agrees, &why, change).await
 }
 
 #[cfg(test)]
@@ -278,16 +278,16 @@ pub(crate) async fn copied(agrees: &impl Agrees, request: CopyRequest) -> Result
     if let Some(refusal) = virtax_cluster::apply::lost::lost(&agrees.state(), &request.disk) {
         return Err(crate::failure::refused(&refusal));
     }
-    agrees
-        .propose(Change::CopyDisk(CopyDisk {
-            id: new_id(Kind::Disk)?,
-            made: Some(now()),
-            disk: request.disk,
-            described: request.described,
-            live: new_id(Kind::Layer)?,
-            source_live: new_id(Kind::Layer)?,
-        }))
-        .await
+    let why = format!("a copy of disk {}", request.disk);
+    let change = Change::CopyDisk(CopyDisk {
+        id: new_id(Kind::Disk)?,
+        made: Some(now()),
+        disk: request.disk,
+        described: request.described,
+        live: new_id(Kind::Layer)?,
+        source_live: new_id(Kind::Layer)?,
+    });
+    crate::lifting::proposed(agrees, &why, change).await
 }
 
 /// Whether a machine has `disk` as a block.

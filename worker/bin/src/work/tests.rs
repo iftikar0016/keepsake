@@ -1119,6 +1119,8 @@ struct Held {
     stands_by: bool,
     /// It went on with its machine after it stood by for it.
     went_on: bool,
+    /// It was told to have the machine stand still, for another worker.
+    stands_still: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1785,6 +1787,14 @@ impl Vmm for FakeVmm {
             self.0.lock().unwrap().confirmed = 0;
             return Err(Status::unavailable("two keepers do not have it yet"));
         }
+        self.busy()
+    }
+
+    async fn hand_over(
+        &self,
+        _: Request<vmm::HandOverRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        self.0.lock().unwrap().stands_still = true;
         self.busy()
     }
 

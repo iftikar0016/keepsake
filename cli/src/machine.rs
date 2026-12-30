@@ -60,7 +60,7 @@ pub enum Machine {
     Move(Move),
     #[command(
         about = "Protect a machine: it is saved to three workers up to a hundred times a second, and goes on on another one when its own dies",
-        long_about = "Protect a machine: it is saved to three workers up to a hundred times a second, and goes on on another one when its own dies.\n\nA copy of it stands by on each of the other two workers, so that going on takes no longer for a large machine than for a small one. Each copy takes as much memory there as the machine has: protecting one is refused while no two other workers have that much room. While it is protected, a machine is not paused, hibernated, captured, moved, resized or given other disks and nets."
+        long_about = "Protect a machine: it is saved to three workers up to a hundred times a second, and goes on on another one when its own dies.\n\nA copy of it stands by on each of the other two workers, so that going on takes no longer for a large machine than for a small one. Each copy takes as much memory there as the machine has: protecting one is refused while no two other workers have that much room. A protected machine moves to one of those two in a moment. To pause, hibernate or resize it, or to plug, copy or grow its disks, its protection is lifted for a while, and is there again by itself. It is not captured."
     )]
     Protect(Lifecycled),
     #[command(about = "Protect a machine no more; it goes on running")]
@@ -278,6 +278,9 @@ fn called_off(off: &CalledOff) -> String {
 
 /// Who has a protected machine, or why it is not protected yet.
 fn protected(kept: &virtax::Protected, on: Option<&virtax::NodeName>) -> String {
+    if let Some(why) = &kept.lifted_for {
+        return format!("not just now, for {why}: it is again by itself once nothing changes");
+    }
     if kept.ending {
         return String::from("being ended: what was kept is written to its disks");
     }
@@ -484,8 +487,15 @@ fn becomes(doing: &str, wanted: &Wanted) -> View {
     View::Text(format!("{doing} machine {}", wanted.machine))
 }
 
+/// After what cannot be done to a protected machine: that it is not protected for a while.
+const LIFTED: &str = "Its protection was lifted for this. It is protected again by itself, once nothing more changes for some seconds.";
+
 fn placed_answer(cx: &Cx, machine: &Placed, view: View) -> Ran {
     cx.out.answer(answer(machine), view);
+    let kept = machine.protected.as_ref();
+    if kept.is_some_and(|kept| kept.lifted_for.is_some()) {
+        cx.out.status(Status::Warning, LIFTED);
+    }
     Ok(0)
 }
 

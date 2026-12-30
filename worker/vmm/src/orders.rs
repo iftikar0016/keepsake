@@ -2452,6 +2452,34 @@ impl vmm_server::Vmm for Orders {
         }
     }
 
+    async fn hand_over(
+        &self,
+        _request: Request<proto::HandOverRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        self.blocking(|shared| {
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            if held.ending {
+                return Err(ending());
+            }
+            let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
+                return Err(wrong_phase(held.phase));
+            };
+            let began = std::time::Instant::now();
+            vm.hand_over().map_err(|error| {
+                Status::unavailable(format!("the machine runs on here: {error:#}"))
+            })?;
+            tracing::info!(
+                took_us = began.elapsed().as_micros(),
+                "the machine stands still, and its keepers have it as it is: another server goes on with it"
+            );
+            Ok(Response::new(busy(held)))
+        })
+        .await
+    }
+
     async fn unprotect(
         &self,
         _request: Request<proto::UnprotectRequest>,

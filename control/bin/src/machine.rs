@@ -345,12 +345,12 @@ pub(crate) async fn resized(
     }
     let resizing = request.machine.clone();
     let (cpus, memory) = (request.cpus, request.memory);
-    agrees
-        .propose(Change::ResizeMachine(ResizeMachine {
-            machine: request.machine,
-            cpus: request.cpus,
-            memory: request.memory,
-        }))
+    let change = Change::ResizeMachine(ResizeMachine {
+        machine: request.machine,
+        cpus: request.cpus,
+        memory: request.memory,
+    });
+    crate::lifting::proposed(agrees, "another size", change)
         .await
         .map_err(|status| {
             let state = agrees.state();
@@ -383,12 +383,12 @@ pub(crate) async fn unplugged(
     {
         return Err(refusal);
     }
-    agrees
-        .propose(Change::UnplugDevice(UnplugDevice {
-            machine: request.machine,
-            name: request.name,
-        }))
-        .await
+    let why = format!("the unplugging of {}", request.name);
+    let change = Change::UnplugDevice(UnplugDevice {
+        machine: request.machine,
+        name: request.name,
+    });
+    crate::lifting::proposed(agrees, &why, change).await
 }
 
 /// The refusal of a move, a resize, a plug or an unplug of `machine` while
@@ -728,9 +728,13 @@ impl Service for Api {
     async fn pause(&self, request: Request<PauseRequest>) -> Result<Response<Wanted>, Status> {
         crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
-        self.propose(Change::PauseMachine(PauseMachine { machine }))
-            .await
-            .map(Response::new)
+        crate::lifting::proposed(
+            self,
+            "a pause",
+            Change::PauseMachine(PauseMachine { machine }),
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn resume(&self, request: Request<ResumeRequest>) -> Result<Response<Wanted>, Status> {
@@ -747,9 +751,13 @@ impl Service for Api {
     ) -> Result<Response<Wanted>, Status> {
         crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
-        self.propose(Change::HibernateMachine(HibernateMachine { machine }))
-            .await
-            .map(Response::new)
+        crate::lifting::proposed(
+            self,
+            "a hibernation",
+            Change::HibernateMachine(HibernateMachine { machine }),
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn wake(&self, request: Request<WakeRequest>) -> Result<Response<Wanted>, Status> {
@@ -889,11 +897,12 @@ impl Service for Api {
             return Err(refusal);
         }
         let device = self.new_devices(&state, kinds)?.pop();
-        self.propose(Change::PlugDevice(PlugDevice {
+        let change = Change::PlugDevice(PlugDevice {
             machine: request.machine,
             device,
-        }))
-        .await
+        });
+        crate::lifting::proposed(self, "a device that is plugged", change)
+            .await
         .map(crate::answered::answer)
     }
 

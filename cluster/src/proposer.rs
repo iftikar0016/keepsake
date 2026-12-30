@@ -263,7 +263,9 @@ impl Lane {
         if matches!(
             change.change,
             Some(
-                crate::proto::change::Change::Switch(_) | crate::proto::change::Change::TakeOver(_)
+                crate::proto::change::Change::Switch(_)
+                    | crate::proto::change::Change::TakeOver(_)
+                    | crate::proto::change::Change::HandOver(_)
             )
         ) {
             return None;
@@ -952,6 +954,7 @@ fn report_kind(change: &Change) -> Option<&'static str> {
         Some(Reported::Found(_)) => "Found",
         Some(Reported::Protected(_)) => "Protected",
         Some(Reported::Unprotected(_)) => "Unprotected",
+        Some(Reported::Settled(_)) => "Settled",
     })
 }
 

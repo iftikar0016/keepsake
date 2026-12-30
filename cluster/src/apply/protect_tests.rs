@@ -2,6 +2,9 @@
 use super::super::*;
 use super::*;
 
+#[path = "protect/moves_tests.rs"]
+mod moves;
+
 const LIVE: &str = "d1-live";
 
 fn change(change: Change) -> proto::Change {
@@ -293,7 +296,7 @@ fn below_the_sixteenth_rules_nothing_of_it_is_there() {
     }
 }
 
-/// Each change that would write to the volume, freeze it or move the machine.
+/// Each change that would write to the volume, freeze it or give the machine another shape.
 fn what_must_not_happen() -> Vec<Change> {
     let machine = || String::from("m1");
     vec![
@@ -310,11 +313,6 @@ fn what_must_not_happen() -> Vec<Change> {
                 live: String::from("d1-next"),
             }],
         }),
-        Change::MoveMachine(proto::MoveMachine {
-            machine: machine(),
-            to: String::from("w2"),
-            ..Default::default()
-        }),
         Change::ResizeMachine(proto::ResizeMachine {
             machine: machine(),
             cpus: Some(1),
@@ -322,11 +320,13 @@ fn what_must_not_happen() -> Vec<Change> {
         }),
         Change::PlugDevice(proto::PlugDevice {
             machine: machine(),
-            device: None,
-        }),
-        Change::UnplugDevice(proto::UnplugDevice {
-            machine: machine(),
-            name: String::from("eth0"),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("more"),
+                    disk: String::from("d9"),
+                    ..Default::default()
+                })),
+            }),
         }),
         Change::CopyDisk(proto::CopyDisk {
             id: String::from("d2"),
@@ -342,8 +342,34 @@ fn what_must_not_happen() -> Vec<Change> {
     ]
 }
 
+/// With another disk, d9, that is no machine's.
+fn with_a_disk_to_plug(mut state: State) -> State {
+    done(
+        &mut state,
+        Change::CreateDisk(proto::CreateDisk {
+            id: String::from("d9"),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: String::from("d9-live"),
+            base: String::from("d9-base"),
+        }),
+    );
+    done(
+        &mut state,
+        Change::Reported(proto::Reported {
+            reported: Some(Reported::Ready(proto::ReadyDisk {
+                disk: String::from("d9"),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }),
+    );
+    state
+}
+
 #[test]
-fn what_would_write_to_a_protected_machines_volumes_freeze_them_or_move_it_is_refused() {
+fn what_would_write_to_a_protected_machines_volumes_or_freeze_them_is_refused() {
     let mut ending = protected_now();
     done(&mut ending, unprotect());
     for (state, says) in [
@@ -351,6 +377,7 @@ fn what_would_write_to_a_protected_machines_volumes_freeze_them_or_move_it_is_re
         (protected_now(), "unprotect it first"),
         (ending, "still being unprotected"),
     ] {
+        let state = with_a_disk_to_plug(state);
         for change in what_must_not_happen() {
             let refusal = refused_as(&state, change, "virtax.cluster.MachineProtected");
             assert!(refusal.reason.contains(says), "{}", refusal.reason);
@@ -361,29 +388,6 @@ fn what_would_write_to_a_protected_machines_volumes_freeze_them_or_move_it_is_re
     done(&mut stopped, is("w1", 4, Phase::Stopped));
     let grow = what_must_not_happen().pop().unwrap();
     done(&mut stopped, grow);
-}
-
-#[test]
-fn a_protected_machine_stays_on_its_draining_worker_and_says_why() {
-    let mut state = protected_now();
-    done(
-        &mut state,
-        Change::Drain(proto::DrainNode {
-            node: String::from("w1"),
-        }),
-    );
-    done(
-        &mut state,
-        Change::MoveMachine(proto::MoveMachine {
-            machine: String::from("m1"),
-            draining: String::from("w1"),
-            ..Default::default()
-        }),
-    );
-    let machine = m1(&state);
-    assert_eq!((machine.on.as_deref(), machine.moving), (Some("w1"), None));
-    let waiting = machine.waiting.unwrap();
-    assert!(waiting.starts_with(DRAIN_STAYS) && waiting.contains("unprotect it first"));
 }
 
 #[test]

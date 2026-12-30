@@ -75,6 +75,13 @@ pub enum Asked {
         request: wire::CarryRequest,
         carried: oneshot::Sender<Result<u64, String>>,
     },
+    /// A protected machine was handed over to the worker `to`: it stands
+    /// still here from now on. Answered by a task of its own.
+    StandStill {
+        machine: MachineId,
+        to: NodeName,
+        still: oneshot::Sender<Result<(), String>>,
+    },
     Pushed {
         request: wire::PushedRequest,
         followed: oneshot::Sender<Result<wire::PushedAnswer, String>>,
@@ -614,6 +621,25 @@ impl Workers for Peers {
             machine,
             carried_us,
         }))
+    }
+
+    async fn stand_still(
+        &self,
+        request: Request<wire::StandStillRequest>,
+    ) -> Result<Response<wire::StandStillAnswer>, Status> {
+        let wire::StandStillRequest { machine, to } = request.into_inner();
+        let (still, answered) = oneshot::channel();
+        self.ask(Asked::StandStill {
+            machine: machine.as_str().into(),
+            to: to.as_str().into(),
+            still,
+        })
+        .await?;
+        answered
+            .await
+            .map_err(|_| Status::unavailable("this worker stopped before the machine stood still"))?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(wire::StandStillAnswer { machine }))
     }
 
     async fn pushed(

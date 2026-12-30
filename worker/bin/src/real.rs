@@ -1899,6 +1899,36 @@ fn after_refusal(
 }
 
 impl Real {
+    /// Has the cluster decide that a protected machine goes on on this worker,
+    /// by `change`.
+    async fn goes_on(
+        &self,
+        change: cluster::change::Change,
+    ) -> Result<Result<(), String>, String> {
+        let change = cluster::Change {
+            change: Some(change),
+        };
+        let proposer = Arc::clone(self.cluster.proposer());
+        let (at, outcome) = proposer
+            .propose(change)
+            .await
+            .map_err(|error| format!("the cluster did not take it: {error}"))?;
+        if let Err(held) = self.cluster.repository().reached(at).await {
+            tracing::warn!(at = at.0, "that a machine goes on here is decided by control's answer alone: {held}");
+        }
+        self.changed.send_modify(|generation| *generation += 1);
+        match outcome {
+            Some(virtax_cluster::apply::Outcome::Done(_)) => Ok(Ok(())),
+            Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
+                let why = refusal
+                    .decode::<cluster::NotTakenOver>()
+                    .map_or(refusal.reason, |not| not.why);
+                Ok(Err(why))
+            }
+            None => Err(String::from("the cluster did not say how it decided")),
+        }
+    }
+
     /// Proposes `reported` at once, outside this worker's reports in order, and
     /// waits until the cluster has taken or refused it: an ask for room must not
     /// wait behind the grants it is asked for.
@@ -3060,33 +3090,22 @@ impl Cluster for Real {
     }
 
     async fn take_over(&self, over: crate::state::TakeOver) -> Result<Result<(), String>, String> {
-        let change = cluster::Change {
-            change: Some(cluster::change::Change::TakeOver(cluster::TakeOver {
-                machine: over.machine.0.clone(),
-                from: over.from.0.clone(),
-                to: over.to.0.clone(),
-                term: over.term,
-            })),
-        };
-        let proposer = Arc::clone(self.cluster.proposer());
-        let (at, outcome) = proposer
-            .propose(change)
-            .await
-            .map_err(|error| format!("the cluster did not take it: {error}"))?;
-        if let Err(held) = self.cluster.repository().reached(at).await {
-            tracing::warn!(machine = %over.machine, at = at.0, "the takeover is decided by control's answer alone: {held}");
-        }
-        self.changed.send_modify(|generation| *generation += 1);
-        match outcome {
-            Some(virtax_cluster::apply::Outcome::Done(_)) => Ok(Ok(())),
-            Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
-                let why = refusal
-                    .decode::<cluster::NotTakenOver>()
-                    .map_or(refusal.reason, |not| not.why);
-                Ok(Err(why))
-            }
-            None => Err(String::from("the cluster did not say how it decided")),
-        }
+        self.goes_on(cluster::change::Change::TakeOver(cluster::TakeOver {
+            machine: over.machine.0,
+            from: over.from.0,
+            to: over.to.0,
+            term: over.term,
+        }))
+        .await
+    }
+
+    async fn hand_over(&self, over: crate::state::HandOver) -> Result<Result<(), String>, String> {
+        self.goes_on(cluster::change::Change::HandOver(cluster::HandOver {
+            machine: over.machine.0,
+            from: over.from.0,
+            to: over.to.0,
+        }))
+        .await
     }
 
     async fn bring_back(
@@ -3543,6 +3562,7 @@ fn left_of(left: &cluster::LiveLeft) -> crate::state::LiveLeft {
 }
 
 fn protected_of(kept: &cluster::Protected) -> crate::state::Protected {
+    let said = |text: &String| (!text.is_empty()).then(|| text.clone());
     crate::state::Protected {
         keepers: kept
             .keepers
@@ -3565,6 +3585,9 @@ fn protected_of(kept: &cluster::Protected) -> crate::state::Protected {
             .iter()
             .map(|keeper| NodeName::from(keeper.as_str()))
             .collect(),
+        hands_to: None,
+        handed_from: said(&kept.handed_from).map(NodeName::from),
+        lifted_for: said(&kept.lifted_for),
     }
 }
 
@@ -3631,6 +3654,12 @@ fn machine_of(
     let unfilled = begun
         .as_ref()
         .and_then(|begun| crate::inside::not_started(&begun.gone));
+    let mut protected = placed.protected.as_ref().map(protected_of);
+    let mut moving = placed.moving.as_deref().map(NodeName::from);
+    // One that is kept moves by being handed over: nothing of it is copied.
+    if let Some(kept) = protected.as_mut().filter(|kept| !kept.keepers.is_empty()) {
+        kept.hands_to = moving.take();
+    }
     let machine = Machine {
         shape,
         most: placed
@@ -3647,7 +3676,7 @@ fn machine_of(
         phase: phase(placed.phase),
         wanted: phase(placed.wanted),
         from: placed.from.as_deref().map(PointId::from),
-        moving: placed.moving.as_deref().map(NodeName::from),
+        moving,
         gently: placed.gently.map(Duration::from_secs),
         held_still_at_most: placed.held_still_at_most.map(Duration::from_millis),
         ended: placed.ended.clone().map(|ended| match ended {
@@ -3665,7 +3694,7 @@ fn machine_of(
             .map(memory_region)
             .collect(),
         interrupt_controller: interrupt_controller(placed),
-        protected: placed.protected.as_ref().map(protected_of),
+        protected,
     };
     (machine, unfilled)
 }

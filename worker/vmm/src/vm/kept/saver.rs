@@ -107,7 +107,7 @@ const MUCH: usize = 64;
 /// A machine that cannot be saved for this long is better off going on from its last save than held back for ever.
 const HOPELESS: Duration = Duration::from_secs(10);
 /// How long the end of a machine waits for two keepers.
-const LAST: Duration = Duration::from_secs(10);
+pub const LAST: Duration = Duration::from_secs(10);
 /// How long it waits for two of them to write down that they need it no more.
 const FORGET: Duration = Duration::from_secs(5);
 
@@ -307,12 +307,12 @@ impl Saver {
 
     /// Takes a save and waits until it is confirmed: then the keepers have all of the machine as it is now, if its processors
     /// are paused. It goes on being saved.
-    pub fn last(&self) -> anyhow::Result<()> {
+    pub fn last(&self, within: Duration) -> anyhow::Result<()> {
         let save = self.links.next();
         self.bell.ring();
         anyhow::ensure!(
-            self.links.sure(save, LAST),
-            "two keepers did not have the machine as it is within {LAST:?}"
+            self.links.sure(save, within),
+            "two keepers did not have the machine as it is within {within:?}"
         );
         Ok(())
     }

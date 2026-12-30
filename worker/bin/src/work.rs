@@ -1464,6 +1464,12 @@ struct Shared<C, P: Processes> {
     /// The keepers of each machine that runs here that are behind, or behind
     /// no more, and since when, until the cluster's record says so.
     lagging: Mutex<BTreeMap<MachineId, (Vec<NodeName>, Instant)>>,
+    /// The protected machines that are being handed over to this worker.
+    taking_handed: Mutex<BTreeSet<MachineId>>,
+    /// Those that are to be handed over from here, to whom and since when.
+    handing: Mutex<BTreeMap<MachineId, (NodeName, Instant)>>,
+    /// Those whose protection was lifted, and since when they are as they are.
+    settling: Mutex<BTreeMap<MachineId, (Machine, Instant)>>,
     /// The disks opened here from where a protected machine's ended.
     opened_kept: Mutex<BTreeMap<VolumeName, crate::state::LiveLeft>>,
     /// Closed when this worker's stop begins: from then on it ends no vmm and
@@ -3726,6 +3732,7 @@ fn asked_about(asked: &crate::peers::Asked) -> MachineId {
         Asked::Pushed { request, .. } => MachineId::from(request.machine.as_str()),
         Asked::Redirect { request, .. } => MachineId::from(request.machine.as_str()),
         Asked::Carry { request, .. } => MachineId::from(request.machine.as_str()),
+        Asked::StandStill { machine, .. } => machine.clone(),
     }
 }
 
@@ -4314,6 +4321,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 asked_to_stand_by: Mutex::default(),
                 coming_over: Mutex::default(),
                 lagging: Mutex::default(),
+                taking_handed: Mutex::default(),
+                handing: Mutex::default(),
+                settling: Mutex::default(),
                 opened_kept: Mutex::default(),
             }),
             slots: BTreeMap::new(),
@@ -4705,6 +4715,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Asked::Carry { request, carried } => Box::pin(async move {
                 let done = shared.carried_here(&request);
                 let _ = carried.send(done.map_err(|error| format!("{error:#}")));
+            }),
+            Asked::StandStill { machine, to, still } => Box::pin(async move {
+                let done = shared.stands_still(&machine, &to).await;
+                let _ = still.send(done.map_err(|error| format!("{error:#}")));
             }),
             Asked::Run {
                 machine,
@@ -5945,6 +5959,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.unchain_what_the_state_dropped(&state);
         self.make_disks(&state);
         self.shared.follow_kept(&state);
+        self.shared.take_handed(&state);
         self.mind_standbys(&state);
         self.route();
         self.shared
@@ -9412,6 +9427,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.shared.is_kept_here(id),
                 ) =>
             {
+                self.is_taken_from_here(id).await;
                 if let Err(error) = self.leave_to_its_keeper(id).await {
                     tracing::error!(%id, "{error:#}");
                 }
@@ -9777,7 +9793,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             | Asked::Run { .. }
             | Asked::Pushed { .. }
             | Asked::Redirect { .. }
-            | Asked::Carry { .. } => {
+            | Asked::Carry { .. }
+            | Asked::StandStill { .. } => {
                 bail!(
                     "a moving machine's last, its run, its disks and its packets are handled by tasks of their own"
                 )
@@ -10641,6 +10658,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 if (wanted.phase, phase) == (Phase::Running, Phase::Running) {
                     self.keep_protected(id, wanted).await?;
+                    self.shared.settles(id, wanted).await;
+                    self.shared.waits_to_be_taken(id, wanted).await;
                 }
             }
         }
@@ -15746,8 +15765,10 @@ mod disks;
 pub(crate) mod durable;
 mod forgotten;
 mod guard;
+mod handed;
 mod laying;
 mod left_over;
+mod lifted;
 mod module_calls;
 mod protect;
 mod redirect;

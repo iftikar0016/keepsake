@@ -299,6 +299,7 @@ impl Serialize for crate::Protected {
         out.field("term", &self.term)?;
         out.field("ending", &self.ending)?;
         out.field("behind", &self.behind)?;
+        out.maybe("liftedFor", self.lifted_for.as_ref())?;
         out.end()
     }
 }

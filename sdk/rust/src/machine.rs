@@ -1208,6 +1208,9 @@ pub struct Protected {
     /// Those of the three that are away, or still get their copy, and have for some seconds. It is protected all the same, but
     /// if another one fails before they are back, it may have to wait.
     pub behind: Vec<NodeName>,
+    /// What its protection is lifted for, or about to be: something that cannot be done to a protected machine. It is
+    /// protected again by itself, once nothing more was asked of it for some seconds.
+    pub lifted_for: Option<String>,
 }
 
 impl Protected {
@@ -1253,6 +1256,7 @@ impl Machine {
                 term: kept.term,
                 ending: kept.ending,
                 behind: kept.behind.into_iter().map(NodeName::from).collect(),
+                lifted_for: Some(kept.lifted_for).filter(|why| !why.is_empty()),
             }),
         })
     }
