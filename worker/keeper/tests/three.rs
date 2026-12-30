@@ -1952,13 +1952,14 @@ fn what_a_failed_claim_was_promised_keeps_nobody_from_a_machine_whose_keepers_ch
             knows: (1, 1),
         };
         // c promises, and d is not asked. Unless b was faster.
-        while !out_of_reach {
+        let waits = || {
             let (kind, body) = ask(&cluster.at(2), &promise);
-            let waits = kind == Kind::Answer && matches!(said(&body).unwrap(), Answer::No { .. });
-            if !waits {
-                break;
+            kind == Kind::Answer && matches!(said(&body).unwrap(), Answer::No { .. })
+        };
+        if !out_of_reach {
+            while waits() {
+                sleep(ms(1));
             }
-            sleep(ms(1));
         }
         let took = cluster.goes_on("the server was lost as the keepers changed");
         println!("c out of b's reach: {out_of_reach}: it goes on after {took:?}");
