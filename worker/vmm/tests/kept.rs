@@ -399,6 +399,7 @@ impl Try {
             }),
             pace: None,
             node_key: None,
+            looks_at: 0,
         }
     }
 

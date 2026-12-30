@@ -93,7 +93,7 @@ struct Platter {
     writes: u64,
     through: Vec<u64>,
     flushes: u64,
-    /// The power is off: nothing is taken in and nothing is answered.
+    /// The power is off: nothing is answered.
     stopped: bool,
 }
 
@@ -145,6 +145,8 @@ struct Plugged {
     ours: UnixStream,
     serves: JoinHandle<()>,
     does: JoinHandle<()>,
+    /// Held until nothing of this use of the device is left: one that is taken before then has errors of the use before.
+    _alone: File,
 }
 
 /// What of a disk is there after a cut.
@@ -286,7 +288,7 @@ impl Disk {
         Ok(())
     }
 
-    /// The power is off: from here on nothing is taken in and nothing answered. Whoever waits for the disk goes on waiting.
+    /// The power is off: from here on nothing is flushed and nothing answered. Whoever waits for the disk goes on waiting.
     pub fn stops(&mut self) {
         let mut platter = lock(&self.platter);
         platter.stopped = true;
@@ -392,8 +394,14 @@ impl Disk {
         let after = self.device;
         let does = std::thread::spawn(move || does(after, theirs.into(), &says));
         let taken = hears.recv().map_err(io::Error::other)?;
-        self.plugged = Some(Plugged { ours, serves, does });
-        self.device = taken?;
+        let (device, alone) = taken?;
+        self.device = device;
+        self.plugged = Some(Plugged {
+            ours,
+            serves,
+            does,
+            _alone: alone,
+        });
         let about = PathBuf::from(format!("/sys/block/nbd{}", self.device));
         let began = Instant::now();
         let is_there = || {
@@ -463,7 +471,7 @@ impl Drop for Disk {
 }
 
 /// Takes the first device after number `after` that nobody has, says which, and is what drives it until its connection ends.
-fn does(after: usize, theirs: OwnedFd, says: &std::sync::mpsc::Sender<io::Result<usize>>) {
+fn does(after: usize, theirs: OwnedFd, says: &std::sync::mpsc::Sender<io::Result<(usize, File)>>) {
     let ioctl = |device: &File, what: libc::c_ulong, with: libc::c_ulong| {
         // SAFETY: each of these takes a number or nothing.
         match unsafe { libc::ioctl(device.as_raw_fd(), what, with) } {
@@ -474,10 +482,12 @@ fn does(after: usize, theirs: OwnedFd, says: &std::sync::mpsc::Sender<io::Result
     let there = |number: &usize| Path::new(&format!("/sys/block/nbd{number}")).exists();
     let many = (0..).take_while(there).count();
     let began = Instant::now();
-    let (number, device) = loop {
+    let (number, device, alone) = loop {
         let mut taken = (1..=many)
             .map(|next| (after + next) % many)
             .filter_map(|number| {
+                let alone = File::open(format!("/sys/block/nbd{number}")).ok()?;
+                alone.try_lock().ok()?;
                 let device = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -485,7 +495,7 @@ fn does(after: usize, theirs: OwnedFd, says: &std::sync::mpsc::Sender<io::Result
                     .ok()?;
                 // Refused if somebody else has it.
                 ioctl(&device, SET_SOCK, theirs.as_raw_fd() as libc::c_ulong).ok()?;
-                Some((number, device))
+                Some((number, device, alone))
             });
         if let Some(taken) = taken.next() {
             break taken;
@@ -501,7 +511,7 @@ fn does(after: usize, theirs: OwnedFd, says: &std::sync::mpsc::Sender<io::Result
         .and_then(|()| ioctl(&device, SET_SIZE_BLOCKS, (SIZE / SECTOR) as libc::c_ulong))
         .and_then(|()| ioctl(&device, SET_FLAGS, HAS_FLAGS_FLUSH_AND_FUA));
     let is_set = set.is_ok();
-    let _ = says.send(set.map(|()| number));
+    let _ = says.send(set.map(|()| (number, alone)));
     if is_set {
         let _ = ioctl(&device, DO_IT, 0);
     }
@@ -528,7 +538,11 @@ fn serve(platter: &Mutex<Platter>, mut stream: UnixStream) -> io::Result<()> {
         // Held until it is answered: a disk that stopped has answered everything it took in.
         let mut platter = lock(platter);
         if platter.stopped {
-            return Ok(());
+            // It was on its way as the power went: some of it may have got there, whatever it asked for.
+            if what & 0xffff == 1 {
+                platter.writes(at, data, false);
+            }
+            continue;
         }
         match what & 0xffff {
             0 => {

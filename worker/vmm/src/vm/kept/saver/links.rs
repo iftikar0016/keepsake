@@ -796,6 +796,7 @@ impl Links {
             follow: those(&|link| talk.follows(link)),
             keepers: talk.settled.clone(),
             coming: coming.map(|keeper| keeper.name.clone()),
+            looked: 0,
             copying: those(&|link| matches!(link.stage, Stage::Copying | Stage::Closing(_))),
         }
     }

@@ -403,6 +403,9 @@ message Kept {
   repeated Keeper next = 9;
   // Where those listen that were its keepers before, as the claim says it.
   repeated string before = 10;
+  // For tests: so many pages are looked at after each save, whether one was
+  // written that the next save misses. That ends the vmm. 0: none.
+  uint32 looks_at = 11;
 }
 
 message Keeper {
@@ -453,4 +456,6 @@ message KeptNow {
   optional string coming = 12;
   // Which of them all, the one that comes too, get their copy now.
   repeated string copying = 13;
+  // How many pages were looked at for `Kept.looks_at`.
+  uint64 looked = 14;
 }

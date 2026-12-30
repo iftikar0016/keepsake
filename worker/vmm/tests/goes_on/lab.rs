@@ -24,6 +24,9 @@ const REFUSED: i32 = 86;
 /// A look at everything that goes on, and the next step where one is due.
 const TICK: Duration = Duration::from_micros(300);
 
+/// So many pages are looked at after each save, whether the next one misses any.
+const LOOKS_AT: u32 = 256;
+
 type Outcome<T = ()> = Result<T, String>;
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -323,6 +326,8 @@ struct Lab {
     /// Which save every claim was answered with, and the newest confirmed one of each term.
     claims: BTreeMap<u64, At>,
     confirmed: BTreeMap<u64, u64>,
+    /// How many pages the monitor of each term looked at (`Kept.looks_at`).
+    looked: BTreeMap<u64, u64>,
     claiming: Vec<Claiming>,
     /// Answered, and not told to a monitor yet.
     claimed: Vec<(usize, Claimed)>,
@@ -414,6 +419,7 @@ impl Lab {
             terms: VecDeque::from([first]),
             claims: BTreeMap::from([(1, At::default())]),
             confirmed: BTreeMap::new(),
+            looked: BTreeMap::new(),
             claiming: Vec::new(),
             claimed: Vec::new(),
             connection,
@@ -621,8 +627,10 @@ impl Lab {
                 ));
                 // A claim that came to nothing may still have been promised a later term by some.
                 if !stands_by && code != Some(REFUSED) {
+                    let log = self.trial.logs();
+                    let last = log.lines().rfind(|line| line.contains("ERROR"));
                     return Err(format!(
-                        "the monitor of term {term} on server {on} ended by itself: {ended}"
+                        "the monitor of term {term} on server {on} ended by itself: {ended}, {last:?}"
                     ));
                 }
                 self.retires(on);
@@ -817,6 +825,7 @@ impl Lab {
             let scratch = self.trial.dir.path().join(format!("scratch-of-{term}"));
             let kept = Kept {
                 scratch: scratch.display().to_string(),
+                looks_at: LOOKS_AT,
                 ..self.trial.kept(&claimed, on)
             };
             let is_there = self.round.stands_by && stands_by;
@@ -892,7 +901,11 @@ impl Lab {
                 return Err(format!("the guest in term {number}: {wrong}"));
             }
             let busy = lock(&term.now);
-            if let Some(kept) = busy.as_ref().and_then(|busy| busy.kept.as_ref())
+            let kept = busy.as_ref().and_then(|busy| busy.kept.as_ref());
+            if let Some(kept) = kept.filter(|kept| kept.looked > 0) {
+                self.looked.insert(number, kept.looked);
+            }
+            if let Some(kept) = kept
                 && kept.term == number
                 // Until then it is the one it went on from.
                 && (self.claims.get(&number)).is_some_and(|from| kept.confirmed > from.save)
@@ -1285,6 +1298,7 @@ impl Lab {
                 println!("  {line}");
             }
         }
+        let pages: u64 = self.looked.values().sum();
         let asked = self.connection.asked.load(Ordering::SeqCst);
         let longest = Duration::from_micros(self.connection.waited.load(Ordering::SeqCst));
         if self.connection.speaking.is_finished() || failed.is_none() {
@@ -1326,7 +1340,7 @@ impl Lab {
             tally.refused_claims
         );
         println!(
-            "virtax-try: the canaries were right each time: {} disks forgot what was not flushed, {} kept a part of it or were flushed by others; {} times all three keepers were compared",
+            "virtax-try: the canaries were right each time: {} disks forgot what was not flushed, {} kept a part of it or were flushed by others; {} times all three keepers were compared; {pages} pages were looked at, whether a save misses one",
             tally.forgot, tally.kept, tally.compared
         );
         println!(
@@ -1335,7 +1349,7 @@ impl Lab {
             took(90)
         );
         println!(
-            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three}],\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"answers\":{asked},\"longest_ms\":{},\"failed\":{}}}",
+            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three}],\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
             self.seed,
             tally.takeovers,
             tally.stood_by,
