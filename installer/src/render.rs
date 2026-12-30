@@ -225,10 +225,7 @@ fn build_common_table(
         common.insert("elect_after".to_owned(), toml::Value::Float(elect_after));
     }
     if let Some(after) = spec.cluster.replace_keeper_after {
-        common.insert(
-            "replace_keeper_after".to_owned(),
-            toml::Value::Float(after),
-        );
+        common.insert("replace_keeper_after".to_owned(), toml::Value::Float(after));
     }
     if let Some(move_still) = spec.cluster.move_still {
         common.insert("move_still".to_owned(), toml::Value::Float(move_still));

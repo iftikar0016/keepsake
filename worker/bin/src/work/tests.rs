@@ -1363,10 +1363,12 @@ struct StartsOf {
     away: Mutex<BTreeSet<String>>,
     /// The keeper that is to leave and the one that comes, as the vmms were
     /// asked last, how often they were, and whether that one counts by now.
-    exchange: Mutex<(Option<(String, String)>, usize, bool)>,
+    exchange: Mutex<Exchange>,
     /// What these vmms were asked and their worker made ready, in order.
     events: Mutex<Vec<String>>,
 }
+
+type Exchange = (Option<(String, String)>, usize, bool);
 
 type Starts = Arc<StartsOf>;
 

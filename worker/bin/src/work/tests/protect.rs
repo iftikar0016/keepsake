@@ -472,10 +472,10 @@ impl Three {
     }
 
     async fn protected() -> Self {
-        Self::new().await.is_protected().await
+        Self::new().await.once_protected().await
     }
 
-    async fn is_protected(self) -> Self {
+    async fn once_protected(self) -> Self {
         let three = self;
         three.protect();
         three
@@ -2024,7 +2024,7 @@ async fn a_keeper_away_for_too_long_is_exchanged_for_the_one_the_cluster_chooses
     let after = Duration::from_millis(1500);
     let three = Three::replacing_after(Some(after))
         .await
-        .is_protected()
+        .once_protected()
         .await;
     let starts = &three.sides[0].processes.starts;
     let away = |who: &[&str]| {

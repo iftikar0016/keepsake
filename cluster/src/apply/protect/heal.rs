@@ -120,7 +120,7 @@ pub(super) fn said(state: &mut State, said: &proto::reported::Kept) -> Result<()
         && kept.leaving.as_ref().is_some_and(|leaving| {
             said.replace.as_ref() != Some(leaving)
                 && !said.behind.contains(leaving)
-                && place::may_be_put_on(state, leaving)
+                && super::worker_at(state, leaving).is_ok_and(crate::state::takes_machines)
         });
     change_machine(state, &said.machine, |machine| {
         let Some(kept) = &mut machine.protected else {

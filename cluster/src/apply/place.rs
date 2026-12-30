@@ -1109,13 +1109,6 @@ pub fn pick(
     })
 }
 
-/// Whether machines may be put on `worker`: it is there, and neither drained nor dead.
-pub fn may_be_put_on(state: &State, worker: &str) -> bool {
-    let members = state.table::<Members>();
-    let mut taking = members.by_in_order::<MemberTakingMachines>(true..=true);
-    taking.any(|member| member_name(member) == Some(worker))
-}
-
 /// The first `count` workers but `not` that can take a machine of `need`, those
 /// with the most room first, as [`pick`] would pick them.
 pub fn others(state: &State, need: &Need, not: &str, count: usize) -> Vec<String> {

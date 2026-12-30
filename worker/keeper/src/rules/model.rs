@@ -969,7 +969,8 @@ fn explore(scope: Scope) -> Result<[usize; 3], String> {
             let threads: Vec<_> = threads.collect();
             threads.into_iter().map(|it| it.join().unwrap()).collect()
         });
-        if let Some(why) = wrong.lock().unwrap().take() {
+        let why = wrong.lock().unwrap().take();
+        if let Some(why) = why {
             return Err(why);
         }
         left = found.concat();

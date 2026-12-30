@@ -377,7 +377,8 @@ impl Links {
 
     /// Waits for the threads of the keepers that came later. It is over.
     pub fn join(&self) {
-        for link in std::mem::take(&mut *lock(&self.later)) {
+        let later = std::mem::take(&mut *lock(&self.later));
+        for link in later {
             let _ = link.join();
         }
     }
