@@ -1185,18 +1185,23 @@ mod tests {
                 })
                 .collect()
         };
-        let read = |changes: Changes| {
-            let bytes = save(1, &SaveHead::default(), b"", &[changes], &[], &[]);
+        let read = |(changes, says): (Changes, u32)| {
+            let at = HEAD + SAVE_HEAD + changes.heads.len() * 16;
+            let mut bytes = save(1, &SaveHead::default(), b"", &[changes], &[], &[]);
+            bytes[at..at + 4].copy_from_slice(&says.to_le_bytes());
             let read = Save::read(&bytes[HEAD..]).map(|_| ());
             let unpacked = Save::read(&bytes[HEAD..])
                 .and_then(|save| save.blocks().try_for_each(|block| block.map(drop)));
             (read.is_ok(), unpacked.is_ok())
         };
         let data = lz4_flex::block::compress(&[7; 4 * PAGE]);
-        let lies = |count: u64, says: u32, data: &[u8]| Changes {
-            heads: pages(count),
-            chunks: data.to_vec(),
-            blocks: vec![(says, data.len() as u32)],
+        let lies = |count: u64, says: u32, data: &[u8]| {
+            let changes = Changes {
+                heads: pages(count),
+                chunks: data.to_vec(),
+                blocks: vec![(count as u32, data.len() as u32)],
+            };
+            (changes, says)
         };
         assert_eq!(read(lies(4, 4, &data)), (true, true));
         assert_eq!(read(lies(5, 5, &data)), (true, false), "a page more");
