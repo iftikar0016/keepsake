@@ -374,6 +374,31 @@ pub fn join_start(start: Option<&inside::JoinStart>) -> Result<(), Status> {
     filled(&start.exec, &at.then("exec"))
 }
 
+/// The longest an attempt may take, in seconds: all that time the machine says nothing to anybody, and who is connected to it
+/// waits.
+pub const ATTEMPT_LONGEST: u64 = 120;
+
+impl Given for inside::AttemptRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        if self.command.is_empty() {
+            return Err(not_given(&of("command")));
+        }
+        if self.env.contains_key("") {
+            return Err(not_given(&of("env").key("")));
+        }
+        some_filled(self.user.as_ref(), &of("user"))?;
+        let within = self.within.unwrap_or(1);
+        more_than_nothing(within, &of("within"))?;
+        match within <= ATTEMPT_LONGEST {
+            true => Ok(()),
+            false => Err(Status::invalid_argument(format!(
+                "an attempt may take {ATTEMPT_LONGEST} s at most"
+            ))),
+        }
+    }
+}
+
 /// What is typed into an exec after its opening: a message that says
 /// nothing, or an end that is not one, ends the call.
 pub fn typed(typed: &inside::Typed) -> Result<&inside::typed::Typed, Status> {

@@ -16,6 +16,9 @@ service Inside {
   // the answer; a call with no chunk said has no message, and an operation that takes one
   // empty message is called with one chunk of no bytes.
   rpc Call(stream CallRequest) returns (stream Chunk);
+  // Runs one command in a protected machine and says, once it is over, whether all it did counts or the machine is as it was
+  // before it.
+  rpc Attempt(AttemptRequest) returns (virtax.machine.Attempted);
   rpc Environment(EnvironmentRequest) returns (virtax.cluster.Placed);
   rpc Services(ServicesRequest) returns (virtax.cluster.Placed);
 }
@@ -50,6 +53,16 @@ message Exec {
   optional string as = 7;
   // Leave the command running when whoever asked for it goes away.
   optional bool keep = 8;
+}
+
+message AttemptRequest {
+  string machine = 1;
+  repeated string command = 2;
+  optional string cwd = 3;
+  map<string, string> env = 4;
+  optional string user = 5;
+  // In seconds, at most 120: a command that is not over by then failed. 30 unless given.
+  optional uint64 within = 6;
 }
 
 message Resize {

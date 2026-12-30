@@ -5,11 +5,12 @@ use tonic::{Request, Response, Status, Streaming};
 use virtax_cluster::proto::{Placed, SetEnvironment, SetServices, change::Change};
 use virtax_control_api::inside::inside_server::Inside as Service;
 use virtax_control_api::inside::{
-    CallRequest, Chunk, EnvironmentRequest, ExecRequest, JoinRequest, Line, LogsRequest,
-    ServicesRequest, TunnelRequest, Written, call_request, exec_request, join_request,
+    AttemptRequest, CallRequest, Chunk, EnvironmentRequest, ExecRequest, JoinRequest, Line,
+    LogsRequest, ServicesRequest, TunnelRequest, Written, call_request, exec_request, join_request,
     tunnel_request, tunnel_start, typed,
 };
 use virtax_init_proto::init;
+use virtax_machine::proto::Attempted;
 
 use crate::api::Api;
 use crate::reach::Pieces;
@@ -259,6 +260,15 @@ impl Service for Api {
                 refusals,
             ),
         ))))
+    }
+
+    async fn attempt(
+        &self,
+        request: Request<AttemptRequest>,
+    ) -> Result<Response<Attempted>, Status> {
+        let request = request.into_inner();
+        crate::given::Given::given(&request)?;
+        Api::attempt(self, request).await.map(Response::new)
     }
 
     async fn environment(

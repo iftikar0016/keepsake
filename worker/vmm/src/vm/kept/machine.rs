@@ -14,6 +14,7 @@ use vm_memory::{GuestAddress, GuestMemoryBackend};
 use super::claim::Claim;
 use super::disk::{Disk, Written};
 use super::gate::{Bell, Kept as _};
+use super::saver::attempt::Attempt;
 use super::saver::{LAST, Saver, Subject, pages};
 use super::state::{Processors, Reader};
 use super::{Device, Kit, Part};
@@ -229,6 +230,15 @@ impl Built {
     }
 }
 
+/// See `Vm::is_silent`.
+pub struct Silent(tokio::sync::watch::Sender<bool>);
+
+impl Drop for Silent {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
+
 impl Vm {
     /// Builds the machine as the claim has it. It is held: what it does next is to be saved (`Vm::keep`), and so nothing runs
     /// before its saver does.
@@ -360,6 +370,26 @@ impl Vm {
             .replace(asked)
     }
 
+    /// Begins an attempt (`Attempt`).
+    pub fn attempts(&self) -> anyhow::Result<Attempt> {
+        let saver = lock(&self.saver);
+        let kept = saver.as_ref().context("the machine is not protected")?;
+        kept.tries()
+    }
+
+    /// Fails while an attempt is under way.
+    pub fn undisturbed(&self) -> anyhow::Result<()> {
+        lock(&self.saver)
+            .as_ref()
+            .map_or(Ok(()), Saver::undisturbed)
+    }
+
+    /// What the machine says is held back for long: whoever waits for init to answer goes on waiting until this is dropped.
+    pub fn is_silent(&self) -> Silent {
+        self.paused.send_replace(true);
+        Silent(self.paused.clone())
+    }
+
     /// The machine's devices as its saver sees them, for what is done with them while the machine goes on.
     pub fn kept_devices(&self) -> Vec<Arc<dyn super::gate::Kept>> {
         lock(&self.root)
@@ -380,6 +410,7 @@ impl Vm {
             drop(saver.take());
             return self.exchange_back(machine, fittings, true);
         }
+        kept.undisturbed()?;
         let _ = self.processors.pause();
         let over = kept
             .last(LAST)
@@ -414,6 +445,7 @@ impl Vm {
             .as_ref()
             .filter(|kept| !kept.is_open())
             .context("the machine is not protected")?;
+        kept.undisturbed()?;
         let _ = self.processors.pause();
         kept.last(HANDED_OVER).inspect_err(|_| {
             self.processors.resume();

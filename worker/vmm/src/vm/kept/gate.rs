@@ -28,6 +28,15 @@ pub trait Kept: Send + Sync {
     /// out now, and from then on at once.
     fn hold(&self, _on: bool) {}
 
+    /// An attempt begins, or is over and the next save has all of it: while one is under way no save is taken, and the device
+    /// must not wait for one. Called while no save is taken.
+    fn attempts(&self, _on: bool) {}
+
+    /// Whether the attempt under way did more here than one save is to have. The device may wait then: the attempt has failed.
+    fn is_full(&self) -> bool {
+        false
+    }
+
     /// The machine goes on from a save, and these packets were sealed in it or shortly before: whether they ever went out is
     /// not known, so they are said again. Not at once: the save they come from may never have been confirmed. They are part of
     /// the next save, and go out with it before anything else. Whoever gets one twice throws the second away, as with any

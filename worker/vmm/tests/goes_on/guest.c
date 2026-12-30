@@ -281,6 +281,16 @@ int main(int count, char **words) {
         fill();
         return 0;
     }
+    // Our own init beside it, where the test gave it one: it runs commands.
+    if (!access("/bin/virtax-init", X_OK) && !fork()) {
+        mkdir("/tmp", 01777);
+        setenv("PATH", "/bin", 1);
+        // The console is the test's: each line there has its sum.
+        int log = open("/tmp/init.log", O_CREAT | O_WRONLY | O_APPEND, 0644);
+        for (int at = 0; at < 3; at++) dup2(log, at);
+        execl("/bin/virtax-init", "virtax-init", "--library", "library.so", "--assets", "/assets", (char *)0);
+        broken("init", 0, 0);
+    }
     int processors = pairs();
     fcntl(console, F_SETFL, O_NONBLOCK);
     for (;;) {

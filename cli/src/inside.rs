@@ -339,6 +339,92 @@ impl Exec {
 }
 
 #[derive(Args)]
+pub struct Attempt {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(help = "the command and its arguments; put -- before them when one starts with -")]
+    pub words: Vec<String>,
+    #[arg(long, value_parser = words::pair, help = "a variable for this command, NAME=VALUE, over the machine's own; give it once for each")]
+    pub env: Vec<(String, String)>,
+    #[arg(long, help = "the directory it runs in")]
+    pub cwd: Option<String>,
+    #[arg(long, help = "the user it runs as")]
+    pub user: Option<String>,
+    #[arg(long, value_parser = words::span, help = "it failed when it has not ended by then; 30s unless given, and 2m at most")]
+    pub within: Option<u64>,
+}
+
+impl Attempt {
+    /// Ends with 0 when it counts, with 1 when it never was, and as an exec that could not be run when nothing was attempted or
+    /// nobody knows.
+    pub async fn run(self, cx: &mut Cx) -> Ran {
+        match self.attempt(cx).await {
+            Ok(code) => Ok(code),
+            Err(failure) => {
+                cx.out.problem(&failure);
+                Ok(EXEC_FAILED)
+            }
+        }
+    }
+
+    async fn attempt(self, cx: &mut Cx) -> Ran {
+        use virtax_machine::proto::attempted::Outcome;
+        if self.words.is_empty() {
+            return Err(Failure::invalid("give the command to run"));
+        }
+        let machine = self.machine.clone();
+        let request = api::AttemptRequest {
+            machine: self.machine,
+            command: self.words,
+            cwd: self.cwd,
+            env: self.env.into_iter().collect(),
+            user: self.user,
+            within: self.within,
+        };
+        let mut inside = cx.control().await?.inside.clone();
+        let said = inside.attempt(request).await.map_err(|status| {
+            // Only then is it the way there that broke, and not a refusal.
+            let broke = status.code() == tonic::Code::Unavailable;
+            let mut failure = Failure::from(status);
+            if broke {
+                failure.reason = format!(
+                    "no word came on the attempt, and it may count or not: look at what it was to do in {machine} ({})",
+                    failure.reason
+                );
+            }
+            failure
+        })?;
+        let said = said.into_inner();
+        let (word, code) = match said.outcome() {
+            Outcome::Counts => ("The attempt worked. All it did counts.".to_owned(), 0),
+            Outcome::Failed => (
+                format!(
+                    "The attempt failed ({}). {machine} is as it was before it.",
+                    said.why
+                ),
+                1,
+            ),
+            Outcome::Unknown => (
+                format!(
+                    "Nobody can say yet whether the attempt counts ({}). {machine} has all of it or nothing.",
+                    said.why
+                ),
+                EXEC_FAILED,
+            ),
+        };
+        if !cx.out.json {
+            Passed::to(Side::Stdout, Terminal::Kept).write(&said.output);
+            Passed::to(Side::Stderr, Terminal::Kept).write(&said.errors);
+        }
+        cx.out.answer(
+            json::of(&said, "virtax.machine.Attempted"),
+            View::Text(word),
+        );
+        Ok(code)
+    }
+}
+
+#[derive(Args)]
 pub struct Logs {
     #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
     pub machine: String,

@@ -28,6 +28,61 @@ pub fn kernel() -> String {
 
 /// The guest, compiled and packed in `dir`.
 pub fn guest(dir: &Path) -> PathBuf {
+    guest_with(dir, &[])
+}
+
+/// The same, with our own init in it and a busybox for the commands it runs. `VIRTAX_TRY_INIT` is the directory they were
+/// built in: `cargo build --profile quick -p virtax-init`.
+pub fn guest_with_init(dir: &Path) -> PathBuf {
+    let built = PathBuf::from(std::env::var_os("VIRTAX_TRY_INIT").expect("VIRTAX_TRY_INIT"));
+    let run = |program: &str, arguments: &[&str]| {
+        let done = std::process::Command::new(program)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{program}: {done:?}");
+        String::from_utf8(done.stdout).unwrap()
+    };
+    let mut files: Vec<(String, u32, Vec<u8>)> = Vec::new();
+    let mut directories = std::collections::BTreeSet::new();
+    let mut linked = std::collections::BTreeSet::new();
+    for (name, at) in [
+        ("virtax-init", "bin/virtax-init"),
+        ("libvirtax_init.so", "assets/init/library.so"),
+    ] {
+        let (from, to) = (built.join(name), dir.join(name));
+        let (from, to) = (from.to_str().unwrap(), to.to_str().unwrap());
+        run("strip", &["-o", to, from]);
+        files.push((at.to_owned(), 0o100_755, std::fs::read(to).unwrap()));
+        let needs = run("ldd", &[from]);
+        let words = needs
+            .split_whitespace()
+            .filter(|word| word.starts_with('/'));
+        linked.extend(words.map(str::to_owned));
+    }
+    for library in linked {
+        let data = std::fs::read(&library).unwrap();
+        files.push((library[1..].to_owned(), 0o100_755, data));
+    }
+    let busybox = std::fs::read("/usr/bin/busybox").expect("a static busybox");
+    files.push(("bin/busybox".to_owned(), 0o100_755, busybox));
+    for name in run("/usr/bin/busybox", &["--list"]).lines() {
+        if name != "busybox" {
+            files.push((format!("bin/{name}"), 0o120_777, b"busybox".to_vec()));
+        }
+    }
+    for (name, _, _) in &files {
+        let above = Path::new(name).ancestors().skip(1);
+        directories.extend(above.map(|dir| dir.to_str().unwrap().to_owned()));
+    }
+    directories.remove("");
+    let directories = directories
+        .into_iter()
+        .map(|name| (name, 0o040_755, Vec::new()));
+    guest_with(dir, &directories.chain(files).collect::<Vec<_>>())
+}
+
+fn guest_with(dir: &Path, files: &[(String, u32, Vec<u8>)]) -> PathBuf {
     let init = dir.join("init");
     let compiled = std::process::Command::new("cc")
         .args(["-O2", "-mavx2", "-static", "-o"])
@@ -40,7 +95,7 @@ pub fn guest(dir: &Path) -> PathBuf {
         .expect("a C compiler");
     assert!(compiled.success());
     let archive = dir.join("initramfs");
-    std::fs::write(&archive, initramfs(&std::fs::read(&init).unwrap())).unwrap();
+    std::fs::write(&archive, initramfs(&std::fs::read(&init).unwrap(), files)).unwrap();
     archive
 }
 
@@ -166,7 +221,7 @@ impl storage_server::Storage for Served {
 }
 
 /// An archive as the kernel unpacks it before it starts anything: `/init`, and the console it opens for it.
-fn initramfs(init: &[u8]) -> Vec<u8> {
+fn initramfs(init: &[u8], files: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
     let mut archive = Vec::new();
     let mut add = |name: &str, mode: u32, device: (u32, u32), data: &[u8]| {
         let fields = [
@@ -197,6 +252,9 @@ fn initramfs(init: &[u8]) -> Vec<u8> {
     add("dev", 0o040_755, (0, 0), b"");
     add("dev/console", 0o020_600, (5, 1), b"");
     add("init", 0o100_755, (0, 0), init);
+    for (name, mode, data) in files {
+        add(name, *mode, (0, 0), data);
+    }
     add("TRAILER!!!", 0, (0, 0), b"");
     archive
 }

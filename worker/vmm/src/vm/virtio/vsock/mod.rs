@@ -67,6 +67,15 @@ impl Kept for Shared {
         self.held.hold(back);
         self.signal();
     }
+
+    fn attempts(&self, on: bool) {
+        self.held.attempts(on);
+        self.signal();
+    }
+
+    fn is_full(&self) -> bool {
+        self.held.is_full()
+    }
 }
 
 struct Worker {
@@ -562,6 +571,9 @@ fn transmitted<M: GuestMemory>(
     }
     let owed = usize::from(QUEUE_SIZE);
     let mut more = taking == Taking::Open;
+    for (header, payload) in held.may_be_heard() {
+        lock(connections).receive(&header, &payload);
+    }
     let mut pass = ring::Pass::budgeted(stop, queue);
     while more {
         let mut inside = held.door.enter();
@@ -587,8 +599,11 @@ fn transmitted<M: GuestMemory>(
             Some(header) => {
                 // All that came after the header: the connections judge it
                 // against the length the header says.
+                let aside = held.lays_aside(&header, &bytes[HEADER..]);
                 let mut connections = lock(connections);
-                connections.receive(&header, &bytes[HEADER..]);
+                if !aside {
+                    connections.receive(&header, &bytes[HEADER..]);
+                }
                 more = connections.takes_more(owed);
             }
             None => tracing::debug!("a vsock packet too short for its header"),
@@ -727,7 +742,24 @@ impl Connector {
     }
 
     pub async fn connect(&self, port: u32) -> io::Result<Stream> {
-        let key = lock(&self.shared.connections).connect(port)?;
+        self.connects(port, false).await
+    }
+
+    /// The one connection that is heard while the machine attempts something.
+    pub async fn connect_heard(&self, port: u32) -> io::Result<Stream> {
+        self.connects(port, true).await
+    }
+
+    async fn connects(&self, port: u32, heard: bool) -> io::Result<Stream> {
+        let key = {
+            let mut connections = lock(&self.shared.connections);
+            let key = connections.connect(port)?;
+            // Before the machine is asked, and so before it can answer.
+            if heard {
+                self.shared.held.hears(key);
+            }
+            key
+        };
         self.shared.signal();
         let stream = Stream {
             shared: self.shared.clone(),

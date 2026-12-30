@@ -718,6 +718,26 @@ impl i::inside_server::Inside for Fake {
         )]))))
     }
 
+    async fn attempt(
+        &self,
+        request: Request<i::AttemptRequest>,
+    ) -> Result<Response<virtax_machine::proto::Attempted>, Status> {
+        let request = request.into_inner();
+        let outcome = match request.command[0].as_str() {
+            "true" => 1,
+            "false" => 2,
+            "nobody" => 0,
+            _ => return Err(Status::unavailable("the control node is gone")),
+        };
+        Ok(Response::new(virtax_machine::proto::Attempted {
+            outcome,
+            why: format!("within {:?}", request.within),
+            output: b"out\n".to_vec(),
+            errors: b"err\n".to_vec(),
+            missed: 0,
+        }))
+    }
+
     async fn exec(
         &self,
         request: Request<Streaming<i::ExecRequest>>,
@@ -1408,6 +1428,34 @@ async fn exec_passes_bytes_and_exits_as_the_command() {
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[1]["errors"], "b29wcw==");
     assert_eq!(lines[2]["exited"]["code"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_says_whether_it_counts_and_exits_so() {
+    let api = serve(5).await;
+    for (command, code, word) in [
+        ("true", 0, "All it did counts."),
+        (
+            "false",
+            1,
+            "The attempt failed (within Some(90)). m-1 is as it was before it.",
+        ),
+        ("nobody", 125, "Nobody can say yet"),
+        ("cut", 125, ""),
+    ] {
+        let asked = [
+            "machine", "attempt", "m-1", "--within", "90s", "--", command,
+        ];
+        let output = vx(api, &asked, b"").await;
+        assert_eq!(output.status.code(), Some(code), "{command}");
+        assert!(text(&output.stdout).contains(word), "{output:?}");
+        if command == "cut" {
+            assert!(
+                text(&output.stderr).contains("may count or not"),
+                "{output:?}"
+            );
+        }
+    }
 }
 
 /// A file read to a standard output that cannot be written, as a full

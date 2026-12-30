@@ -699,6 +699,15 @@ async fn inside_and_file_requests_name_what_they_leave_out() {
     );
 
     case!("machine", i.logs(inside::LogsRequest::default()));
+    let attempt = |machine: &str, command: &[&str], within| inside::AttemptRequest {
+        machine: s(machine),
+        command: command.iter().map(|word| s(word)).collect(),
+        within,
+        ..Default::default()
+    };
+    case!("machine", i.attempt(attempt("", &["true"], None)));
+    case!("command", i.attempt(attempt("mch_x", &[], None)));
+    case!("within", i.attempt(attempt("mch_x", &["true"], Some(0))));
     case!(
         "machine",
         i.environment(inside::EnvironmentRequest::default())

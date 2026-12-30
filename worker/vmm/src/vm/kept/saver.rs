@@ -4,6 +4,7 @@
 //! it was before (`pages`). While the machine stands still only what must be is done; the frame is put together and sent
 //! while it runs again.
 
+pub mod attempt;
 mod links;
 pub(in crate::vm) mod pages;
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -110,6 +111,9 @@ const HOPELESS: Duration = Duration::from_secs(10);
 pub const LAST: Duration = Duration::from_secs(10);
 /// How long it waits for two of them to write down that they need it no more.
 const FORGET: Duration = Duration::from_secs(5);
+
+/// Why an attempt fails that one save cannot have.
+const TOO_MUCH: &str = "it changed more than one save can have, which is about 1 GB";
 
 pub struct Saver {
     links: Arc<Links>,
@@ -240,6 +244,11 @@ impl Saver {
         Ok(self)
     }
 
+    /// Fails while the machine attempts something: whoever wants another save, or other keepers, has to wait.
+    pub fn undisturbed(&self) -> anyhow::Result<()> {
+        self.links.undisturbed()
+    }
+
     /// Whether the machine only begins to be protected.
     pub fn is_open(&self) -> bool {
         self.links.is_open()
@@ -287,6 +296,7 @@ impl Saver {
 
     /// Takes no save until the machine's next run (`Saver::rebooted`) or its `end`: its processors are about to go.
     pub fn rests(&mut self) {
+        self.gives_way("the machine started again before it was over");
         self.rests = self.no_more();
     }
 
@@ -305,6 +315,7 @@ impl Saver {
     /// confirmed, and tells every keeper that nobody is to take the machine over. Fails after a while without two keepers that
     /// wrote that down.
     pub fn end(mut self) -> anyhow::Result<()> {
+        self.gives_way("the machine was stopped or ended before it was over");
         self.no_more()
             .context("the thread that saves the machine ended")?
             .take(&self.links, true)
@@ -326,6 +337,7 @@ impl Saver {
     /// Takes a save and waits until it is confirmed: then the keepers have all of the machine as it is now, if its processors
     /// are paused. It goes on being saved.
     pub fn last(&self, within: Duration) -> anyhow::Result<()> {
+        self.links.undisturbed()?;
         let save = self.links.next();
         self.bell.ring();
         anyhow::ensure!(
@@ -339,6 +351,7 @@ impl Saver {
     /// two did: then nobody goes on from what the third may still have, and no more saves are taken. Otherwise the machine
     /// is still protected, and a keeper that did forget it gets a full copy.
     pub fn forget(&self) -> anyhow::Result<()> {
+        self.links.undisturbed()?;
         anyhow::ensure!(
             self.links.forget(FORGET),
             "two keepers did not forget the machine within {FORGET:?}"
@@ -553,6 +566,10 @@ impl Taker {
             return Ok(None);
         };
         let memory = self.memory.clone();
+        if links.is_whole() && self.finder.written()? as u64 > wire::MOST / wire::PAGE as u64 {
+            links.fails(TOO_MUCH);
+            return Ok(None);
+        }
         // A full copy that is being read is waited for before the machine stands still, not while it does.
         let mut turn = memory.take();
         let taken = SystemTime::now();

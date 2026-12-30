@@ -132,6 +132,22 @@ struct Waits {
     bytes: usize,
 }
 
+/// An attempt is in one save or in none. While one is under way no save begins, whoever asks for it: this alone says so, and
+/// every save's number is given by `Links::begins`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Trying {
+    Not,
+    /// It is under way.
+    On,
+    /// It is to count: the next save has all of it.
+    Closes,
+    /// It does not count, and why. No save is taken by this vmm any more.
+    Failed(String),
+}
+
+/// What is refused while an attempt is under way.
+const MEANWHILE: &str = "an attempt is under way in the machine: ask again once it is over";
+
 struct Talk {
     recent: VecDeque<Frame>,
     held: usize,
@@ -151,6 +167,8 @@ struct Talk {
     /// The keepers are asked to forget the machine: until it is known whether they did, no save is taken and no connection
     /// opened.
     forgetting: bool,
+    /// Whether what the machine does now is an attempt.
+    trying: Trying,
     /// When each unconfirmed save was taken.
     waiting: VecDeque<Waits>,
     /// When a slow save was last told of.
@@ -259,6 +277,9 @@ impl Talk {
         let closes =
             |link: &Link| matches!(link.stage, Stage::Closing(at) if at >= self.taken.save);
         let copies = |link: &Link| matches!(link.stage, Stage::Copying | Stage::Closing(_));
+        if matches!(self.trying, Trying::On | Trying::Failed(_)) {
+            return false;
+        }
         self.taken.save.saturating_sub(self.confirmed) < 2
             || self.links.iter().any(closes)
             || self.links.iter().filter(|link| !link.left).any(copies)
@@ -341,6 +362,7 @@ impl Links {
                 over: Over::Not,
                 closing: None,
                 forgetting: false,
+                trying: Trying::Not,
                 waiting: VecDeque::new(),
                 told: None,
                 still: VecDeque::new(),
@@ -392,6 +414,7 @@ impl Links {
             talk.over == Over::Not && !talk.forgetting,
             "the machine ends, or is about to be protected no more"
         );
+        anyhow::ensure!(talk.trying == Trying::Not, MEANWHILE);
         let same = |of: &Coming| of.keeper == coming && of.leaving == leaving;
         if talk.coming.as_ref().is_some_and(same) || talk.keepers.stays(&coming.name) {
             return Ok(());
@@ -437,6 +460,10 @@ impl Links {
         drop(talk);
         self.wake();
         Ok(())
+    }
+
+    pub fn devices(&self) -> Arc<Vec<Device>> {
+        self.place().devices.clone()
     }
 
     fn place(&self) -> Arc<Place> {
@@ -513,6 +540,17 @@ impl Links {
     /// gets a full copy.
     pub fn send(&self, save: u64, frame: Vec<u8>, bytes: usize, began: Instant, still: Duration) {
         let mut talk = lock(&self.talk);
+        if talk.trying != Trying::Not {
+            // An attempt is never in two saves, nor in none that a keeper then gets in pieces.
+            if talk.trying == Trying::Closes && (frame.len() - HEAD) as u64 > wire::MOST {
+                talk.trying = Trying::Failed(super::TOO_MUCH.to_owned());
+            }
+            // It failed as this was taken: nobody is ever told of it.
+            if talk.trying != Trying::Closes {
+                return;
+            }
+            talk.trying = Trying::Not;
+        }
         let after = talk.taken;
         talk.taken = At {
             term: self.open.term,
@@ -549,12 +587,95 @@ impl Links {
     pub fn begins(&self) -> Option<(u64, MutexGuard<'_, ()>)> {
         let taking = lock(&self.taking);
         let talk = lock(&self.talk);
-        if talk.forgetting {
+        if talk.forgetting || matches!(talk.trying, Trying::On | Trying::Failed(_)) {
             return None;
         }
         let save = talk.taken.save + 1;
         self.begun.store(save, Ordering::Release);
         Some((save, taking))
+    }
+
+    /// Fails while an attempt is under way.
+    pub fn undisturbed(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(lock(&self.talk).trying == Trying::Not, MEANWHILE);
+        Ok(())
+    }
+
+    /// From here on the machine attempts something. Returns the save it goes back to, which may not be confirmed yet.
+    pub fn tries(&self) -> anyhow::Result<u64> {
+        // No save is under way.
+        let _taking = lock(&self.taking);
+        let mut talk = lock(&self.talk);
+        anyhow::ensure!(talk.trying == Trying::Not, MEANWHILE);
+        anyhow::ensure!(
+            talk.over == Over::Not && !talk.forgetting,
+            "the machine ends, or is about to be protected no more"
+        );
+        anyhow::ensure!(
+            self.protected(&talk) != 0,
+            "the machine only begins to be protected"
+        );
+        let copies = |link: &Link| matches!(link.stage, Stage::Copying | Stage::Closing(_));
+        anyhow::ensure!(
+            talk.coming.is_none()
+                && talk.keepers.next.is_empty()
+                && !talk.links.iter().any(|link| !link.left && copies(link)),
+            "one of the machine's keepers gets a full copy: ask again once it has it"
+        );
+        talk.trying = Trying::On;
+        Ok(talk.taken.save)
+    }
+
+    /// The attempt is to count: the next save has all of it. Returns that save. Or why it can count no more.
+    pub fn counts(&self) -> Result<u64, String> {
+        let mut talk = lock(&self.talk);
+        if let Trying::Failed(why) = &talk.trying {
+            return Err(why.clone());
+        }
+        talk.trying = Trying::Closes;
+        let save = talk.taken.save + 1;
+        drop(talk);
+        self.moved.notify_all();
+        Ok(save)
+    }
+
+    /// The attempt can count no more, unless its save is on its way already: whether it can't. The first reason stays.
+    pub fn fails(&self, why: &str) -> bool {
+        let mut talk = lock(&self.talk);
+        match talk.trying {
+            Trying::Not => return false,
+            Trying::On | Trying::Closes => talk.trying = Trying::Failed(why.to_owned()),
+            Trying::Failed(_) => {}
+        }
+        drop(talk);
+        self.moved.notify_all();
+        true
+    }
+
+    /// Why the attempt can count no more, if so.
+    pub fn failed(&self) -> Option<String> {
+        match &lock(&self.talk).trying {
+            Trying::Failed(why) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the save that is about to be taken is one that an attempt is to count by.
+    pub fn is_whole(&self) -> bool {
+        lock(&self.talk).trying == Trying::Closes
+    }
+
+    /// Waits until the devices were told that `save` is confirmed, and thus until all it has was let go. Not if the attempt
+    /// fails meanwhile.
+    pub fn is_out(&self, save: u64, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        while *lock(&self.let_go) < save {
+            if Instant::now() >= until || self.failed().is_some() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        true
     }
 
     /// The first save that has everything that is so now.
@@ -1076,7 +1197,8 @@ impl Links {
                             .context("it is too far behind, and gets a full copy")?;
                         break Next::Save(frame.number, frame.bytes.clone());
                     }
-                    if copy.as_ref().is_some_and(|copy| !copy.read) {
+                    // A full copy has what the machine's memory is now, and an attempt is nobody's to know: it waits.
+                    if copy.as_ref().is_some_and(|copy| !copy.read) && talk.trying == Trying::Not {
                         // A long run of zeros is looked through and never sent: the keeper would take the machine for dead.
                         break match spoke.elapsed() < BEAT {
                             true => Next::Copy,
