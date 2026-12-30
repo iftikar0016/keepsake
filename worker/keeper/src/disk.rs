@@ -3,7 +3,7 @@
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -47,6 +47,40 @@ pub trait File: Send + Sync {
     fn ahead(&self, at: u64, length: u64) -> io::Result<()>;
     fn sync(&self) -> io::Result<()>;
     fn size(&self) -> io::Result<u64>;
+    /// Makes `to`, a new file of the same size, hold what this one does. After each piece it calls `step` with where that is and
+    /// how long, and gives up when that fails. What is written to this file meanwhile may be in the copy or not.
+    fn copy_to(&self, to: &dyn File, step: &dyn Fn(u64, u64) -> io::Result<()>) -> io::Result<()>;
+    /// Where the next bytes are, from `at` on, that may not be zeros.
+    fn data_from(&self, at: u64) -> io::Result<u64> {
+        Ok(at)
+    }
+    fn fd(&self) -> Option<RawFd> {
+        None
+    }
+}
+
+/// A file is copied in pieces of this size.
+const PIECE: u64 = 1 << 20;
+
+/// [`File::copy_to`] by reading and writing. What is zeros is not written.
+pub fn copy_by_pieces(
+    from: &dyn File,
+    to: &dyn File,
+    step: &dyn Fn(u64, u64) -> io::Result<()>,
+) -> io::Result<()> {
+    let size = from.size()?;
+    let mut part = vec![0; PIECE as usize];
+    let mut at = from.data_from(0)?;
+    while at < size {
+        let part = &mut part[..PIECE.min(size - at) as usize];
+        from.read_at(at, part)?;
+        if part.iter().any(|byte| *byte != 0) {
+            to.write_at(at, part)?;
+            step(at, part.len() as u64)?;
+        }
+        at = from.data_from(at + part.len() as u64)?;
+    }
+    Ok(())
 }
 
 /// The directory of one machine.
@@ -79,6 +113,14 @@ pub trait Place: Send + Sync {
     }
     /// The machine is dropped. Its directory may soon be another one's: nothing is made or removed in it from here on.
     fn close(&self) {}
+    /// A place within this one, made if it is not there. None of its names is one of this place's.
+    fn within(&self, name: &str) -> io::Result<Arc<dyn Place>>;
+    /// Removes this place with everything in it, and the places within.
+    fn clear(&self) -> io::Result<()>;
+    /// How many bytes the disk has left.
+    fn room(&self) -> io::Result<u64> {
+        Ok(u64::MAX)
+    }
 }
 
 /// Memory in whole blocks at addresses that a disk can read from by itself.
@@ -197,6 +239,22 @@ impl Place for Dir {
 
     fn close(&self) {
         self.1.store(true, Ordering::Release);
+    }
+
+    fn within(&self, name: &str) -> io::Result<Arc<dyn Place>> {
+        self.is_open()?;
+        Ok(Arc::new(Self::new(self.0.join(name))?))
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        match fs::remove_dir_all(&self.0) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn room(&self) -> io::Result<u64> {
+        room(&self.0)
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
@@ -344,6 +402,36 @@ impl File for Real {
 
     fn size(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    fn copy_to(&self, to: &dyn File, step: &dyn Fn(u64, u64) -> io::Result<()>) -> io::Result<()> {
+        if let Some(fd) = to.fd() {
+            // Whoever writes to this file waits while it is cloned, and that begins with flushing it: so most of that is done
+            // before.
+            self.ahead(0, self.size()?)?;
+            // SAFETY: a plain system call on two open files, with no memory given to it.
+            if unsafe { libc::ioctl(fd, libc::FICLONE, self.file.as_raw_fd()) } == 0 {
+                return Ok(());
+            }
+        }
+        copy_by_pieces(self, to, step)
+    }
+
+    fn data_from(&self, at: u64) -> io::Result<u64> {
+        // SAFETY: a plain system call on a file of ours, with no memory given to it. Nobody uses the file's own position.
+        let found =
+            unsafe { libc::lseek(self.file.as_raw_fd(), at.cast_signed(), libc::SEEK_DATA) };
+        match u64::try_from(found) {
+            Ok(found) => Ok(found),
+            Err(_) => match io::Error::last_os_error() {
+                error if error.raw_os_error() == Some(libc::ENXIO) => self.size(),
+                error => Err(error),
+            },
+        }
+    }
+
+    fn fd(&self) -> Option<RawFd> {
+        Some(self.file.as_raw_fd())
     }
 }
 

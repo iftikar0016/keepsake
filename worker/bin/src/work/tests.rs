@@ -3495,6 +3495,16 @@ impl Maker for FakeMaker {
                     settled: true,
                 })
             }
+            // The records of the tests that make one have no pool.
+            Source::Written { data, map } => {
+                assert!(std::fs::metadata(map)?.len() > 0);
+                hooks.whole(layer);
+                Ok(MadeDisk {
+                    size: std::fs::metadata(data)?.len(),
+                    says: None,
+                    settled: true,
+                })
+            }
             Source::Image { .. } | Source::Url { .. } => bail!("no such image"),
         }
     }

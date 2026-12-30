@@ -239,6 +239,7 @@ message Change {
     TakeOver take_over = 127;
     HandOver hand_over = 128;
     LiftProtection lift_protection = 129;
+    CaptureMoment capture_moment = 130;
   }
 }
 
@@ -322,6 +323,9 @@ message Protected {
   // it the machine has no keepers for now. They are chosen again once its worker
   // says that nothing changed for a moment.
   string lifted_for = 8;
+  // It can be captured as it was at any moment from then on, as its worker
+  // last said. Absent while it cannot.
+  optional google.protobuf.Timestamp past_from = 11;
 }
 
 message KeptVolume {
@@ -713,6 +717,24 @@ message Reported {
     string token = 4;
     repeated string behind = 5;
   }
+  // From rules 16: a point of a protected machine's past is taken: the
+  // machine was so at `was`.
+  message MomentTaken {
+    TakenHere taken = 1;
+    google.protobuf.Timestamp was = 2;
+  }
+  // From rules 16: a point of a protected machine's past cannot be made, and
+  // never will be.
+  message NotTaken {
+    string point = 1;
+    string why = 2;
+  }
+  // From rules 16: from when on a protected machine's past is kept where it
+  // runs; absent, none is.
+  message PastFrom {
+    string machine = 1;
+    optional google.protobuf.Timestamp from = 2;
+  }
   oneof reported {
     Transition transition = 1;
     Granted granted = 2;
@@ -753,6 +775,9 @@ message Reported {
     // From rules 16: a machine, by its id, whose protection was lifted, and that
     // ran for a moment with nothing asked of it.
     string settled = 31;
+    NotTaken not_taken = 32;
+    PastFrom past_from = 33;
+    MomentTaken moment_taken = 34;
   }
   string by = 100;
   uint64 incarnation = 101;

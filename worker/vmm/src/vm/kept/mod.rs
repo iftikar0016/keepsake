@@ -5,7 +5,7 @@
 //! knows everything it ever said.
 //!
 //! `gate` is what its devices share with the saver, `door` a simple device's side of it, `disk` and `net` are the devices
-//! made for it, `state` reads the rest of the machine, `claim` is what it goes on from, `standby` has it
+//! made for it, `state` reads the rest of the machine, `claim` is what it goes on from, `past` a save as a point, `standby` has it
 //! ready on another server, with the `copy` of its memory, and `saver` takes the saves and speaks with the keepers.
 
 pub mod claim;
@@ -15,6 +15,7 @@ pub mod door;
 pub mod gate;
 mod machine;
 pub mod net;
+pub mod past;
 pub mod saver;
 pub mod standby;
 pub mod state;

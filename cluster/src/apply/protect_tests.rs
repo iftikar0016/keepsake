@@ -791,3 +791,193 @@ fn a_worker_that_keeps_a_protected_machine_does_not_leave_dead_or_alive() {
     done(&mut state, protect());
     assert!(!keeping(&state).keepers.contains(&left));
 }
+
+/// Protected as a worker does it: what the disk's live layer had is frozen and whole in the pool, and the next one, which has
+/// nothing, stands still.
+fn protected_with_nothing_unfrozen() -> State {
+    let mut state = asked();
+    let frozen = proto::reported::Frozen {
+        frozen: String::from("d1"),
+        live: String::from("d1-next"),
+    };
+    done(&mut state, says("w1", 3, Reported::Frozen(frozen)));
+    done(&mut state, says("w1", 4, Reported::Whole(disk_layer(LIVE))));
+    let Reported::Protected(mut kept) = kept(1) else {
+        unreachable!()
+    };
+    kept.volumes[0].left = Some(proto::LiveLeft {
+        layer: String::from("d1-next"),
+        ..Default::default()
+    });
+    done(&mut state, says("w1", 5, Reported::Protected(kept)));
+    state
+}
+
+fn time(seconds: i64) -> Option<prost_types::Timestamp> {
+    Some(prost_types::Timestamp { seconds, nanos: 5 })
+}
+
+fn capture(at: Option<prost_types::Timestamp>) -> Change {
+    let capture = proto::CaptureMachine {
+        machine: String::from("m1"),
+        point: String::from("p1"),
+        made: time(100),
+        described: None,
+        disks: vec![proto::CapturedDisk {
+            name: String::from("boot"),
+            disk: String::from("d2"),
+            live: String::from("d2-written"),
+        }],
+    };
+    match at {
+        None => Change::CaptureMachine(capture),
+        at => Change::CaptureMoment(proto::CaptureMoment {
+            capture: Some(capture),
+            at,
+        }),
+    }
+}
+
+fn p1(state: &State) -> model::Point {
+    let point = state.table::<Points>().get(&String::from("p1"));
+    point.expect("there is a point").clone()
+}
+
+/// What its worker says of the point p1: its memory, and when the machine was so.
+fn point_taken(sequence: u64) -> Change {
+    let taken = proto::TakenHere {
+        point: String::from("p1"),
+        machine: String::from("m1"),
+        of: Some(proto::Taken {
+            memory: vec![proto::MemoryRegion {
+                at: 0,
+                size: 1 << 30,
+                layers: vec![String::from("p1-memory")],
+            }],
+            disks: vec![proto::TakenDisk {
+                name: String::from("boot"),
+                volume: String::from("d2"),
+                ..Default::default()
+            }],
+        }),
+    };
+    let taken = proto::reported::MomentTaken {
+        taken: Some(taken),
+        was: time(90),
+    };
+    says("w1", sequence, Reported::MomentTaken(taken))
+}
+
+/// A point of a protected machine leaves the machine and its volume as they are, takeover and all, and is ready once
+/// everything of it is in the pool.
+#[test]
+fn a_point_of_a_protected_machines_past_touches_neither_it_nor_its_volume() {
+    let mut state = protected_with_nothing_unfrozen();
+    let (machine, volume) = (m1(&state), super::volume(&state, "d1").unwrap().clone());
+    done(&mut state, capture(time(95)));
+    let moment = p1(&state).moment.expect("it is of its past");
+    assert_eq!((moment.asked, moment.was), (time(95), None));
+    let chain = |state: &State, disk: &str| -> Vec<(String, bool)> {
+        let chain = super::volume(state, disk).unwrap().chain.iter();
+        let chain = chain.map(|layer| (layer.layer.clone(), layer.is() == Is::Live));
+        chain.collect()
+    };
+    let named = |names: &[(&str, bool)]| -> Vec<(String, bool)> {
+        let names = names.iter();
+        names
+            .map(|(name, live)| (String::from(*name), *live))
+            .collect()
+    };
+    let wants = named(&[("d1-base", false), (LIVE, false), ("d2-written", false)]);
+    assert_eq!(chain(&state, "d2"), wants);
+    assert_eq!(m1(&state), machine);
+    assert!(*super::volume(&state, "d1").unwrap() == volume);
+
+    // The machine goes on elsewhere meanwhile, from where its volume ends.
+    let mut gone = state.clone();
+    done(&mut gone, over("w1", "w2", 2));
+
+    let place = |at: u64, to: proto::StoredLayerName| {
+        Reported::Granted(proto::reported::Granted {
+            granted: Some(proto::Segment {
+                on: String::from("pool"),
+                at,
+                r#use: None,
+            }),
+            to: Some(to),
+            by: String::from("w1"),
+            ..Default::default()
+        })
+    };
+    let state_of = proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::State(String::from("p1"))),
+    };
+    done(
+        &mut state,
+        says("w1", 6, place(20, disk_layer("d2-written"))),
+    );
+    done(
+        &mut state,
+        says("w1", 7, Reported::Whole(disk_layer("d2-written"))),
+    );
+    done(&mut state, point_taken(8));
+    assert_eq!(p1(&state).moment.unwrap().was, time(90));
+    done(&mut state, says("w1", 9, place(21, state_of)));
+    done(
+        &mut state,
+        says("w1", 10, Reported::Kept(String::from("p1"))),
+    );
+    assert!(!p1(&state).ready, "its memory is not in the pool yet");
+    let memory = memory_layer("p1-memory");
+    done(&mut state, says("w1", 11, place(22, memory.clone())));
+    done(&mut state, says("w1", 12, Reported::Whole(memory)));
+    assert!(p1(&state).ready);
+    assert!(disk_at(&state, "d2").unwrap().ready);
+    assert_eq!(m1(&state), machine);
+    assert!(*super::volume(&state, "d1").unwrap() == volume);
+}
+
+/// It is refused where there is no past: before the machine is protected, as that ends, and with a time for one that is not.
+#[test]
+fn only_a_protected_machine_has_a_past() {
+    let state = asked();
+    refused_as(&state, capture(None), "virtax.cluster.MachineProtected");
+    refused_as(&state, capture(time(1)), "virtax.cluster.MachineProtected");
+    let mut ending = protected_with_nothing_unfrozen();
+    done(&mut ending, unprotect());
+    refused_as(&ending, capture(None), "virtax.cluster.MachineProtected");
+    refused_as(&running(), capture(time(1)), "virtax.cluster.NotProtected");
+    // Writes that are in no frozen layer would be missing in the point.
+    refused_as(
+        &protected_now(),
+        capture(None),
+        "virtax.cluster.MachineProtected",
+    );
+}
+
+#[test]
+fn a_point_its_worker_cannot_make_fails_and_says_why() {
+    let mut state = protected_with_nothing_unfrozen();
+    done(&mut state, capture(None));
+    let not = |sequence| {
+        let not = proto::reported::NotTaken {
+            point: String::from("p1"),
+            why: String::from("the past goes back to noon only"),
+        };
+        says("w1", sequence, Reported::NotTaken(not))
+    };
+    done(&mut state, not(6));
+    let failed = p1(&state).failed.expect("it failed");
+    assert_eq!(failed, "the past goes back to noon only");
+    assert!(disk_at(&state, "d2").unwrap().failed.is_some());
+
+    let from = |sequence, from| {
+        let machine = String::from("m1");
+        let past = proto::reported::PastFrom { machine, from };
+        says("w1", sequence, Reported::PastFrom(past))
+    };
+    done(&mut state, from(7, time(50)));
+    assert_eq!(keeping(&state).past_from, time(50));
+    done(&mut state, over("w1", "w2", 2));
+    assert_eq!(keeping(&state).past_from, None, "w2 has a past of its own");
+}

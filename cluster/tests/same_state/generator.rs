@@ -3316,6 +3316,22 @@ pub const NOT_MADE: &[(&str, &str)] = &[
         "of the sixteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 16",
     ),
     (
+        "Reported::NotTaken",
+        "of the sixteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 16",
+    ),
+    (
+        "Reported::PastFrom",
+        "of the sixteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 16",
+    ),
+    (
+        "Reported::MomentTaken",
+        "of the sixteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 16",
+    ),
+    (
+        "CaptureMoment",
+        "of the sixteenth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; apply's protect tests apply it at 16",
+    ),
+    (
         "Reported::HoldsNothing",
         "of the tenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before",
     ),

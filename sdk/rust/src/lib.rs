@@ -91,7 +91,7 @@ pub use nodes::{
     Node, NodeHandle, Nodes, Overcommit, Placement, Worker,
 };
 pub use point::{
-    ListPoints, PinPoint, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint,
+    ListPoints, Moment, PinPoint, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint,
     UpdatePoint,
 };
 pub use ports::{

@@ -845,8 +845,10 @@ fn without_taken_of_failed(
     use crate::proto::change::Change as C;
     use crate::proto::reported::Reported;
     let failed = |reported: &crate::proto::Reported| -> Option<crate::apply::Refusal> {
-        let Some(Reported::Taken(taken)) = reported.reported.as_ref() else {
-            return None;
+        let taken = match reported.reported.as_ref()? {
+            Reported::Taken(taken) => taken,
+            Reported::MomentTaken(moment) => moment.taken.as_ref()?,
+            _ => return None,
         };
         crate::apply::taken_of_failed(state, &taken.point)
     };
@@ -955,6 +957,9 @@ fn report_kind(change: &Change) -> Option<&'static str> {
         Some(Reported::Protected(_)) => "Protected",
         Some(Reported::Unprotected(_)) => "Unprotected",
         Some(Reported::Settled(_)) => "Settled",
+        Some(Reported::NotTaken(_)) => "NotTaken",
+        Some(Reported::PastFrom(_)) => "PastFrom",
+        Some(Reported::MomentTaken(_)) => "MomentTaken",
     })
 }
 

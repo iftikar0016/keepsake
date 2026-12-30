@@ -275,6 +275,7 @@ impl Image {
             term: at.term,
             after,
             confirmed,
+            taken: at.save,
             wiped,
             ..SaveHead::default()
         };

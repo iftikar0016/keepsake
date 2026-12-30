@@ -478,6 +478,7 @@ impl MachineHandle {
             client: self.client.clone(),
             id: self.id.clone(),
             described: Describing::default(),
+            when: None,
         }
     }
 
@@ -1350,9 +1351,25 @@ pub struct Capture {
     client: Client,
     id: MachineId,
     described: Describing,
+    when: Option<api::capture_request::When>,
 }
 
 impl Capture {
+    /// The machine as it was then, rather than as it is: of a protected machine, as far back as
+    /// [`Protected::past_from`](crate::Protected::past_from) says. The point is of the last save until then, some milliseconds
+    /// before: [`Moment::was`](crate::Moment::was). The machine runs on meanwhile.
+    pub fn at(mut self, then: std::time::SystemTime) -> Self {
+        self.when = Some(api::capture_request::When::At(then.into()));
+        self
+    }
+
+    /// The same, as it was so long ago by the cluster's clock.
+    pub fn ago(mut self, ago: Duration) -> Self {
+        let ago = u64::try_from(ago.as_millis()).unwrap_or(u64::MAX);
+        self.when = Some(api::capture_request::When::AgoMs(ago));
+        self
+    }
+
     /// Takes the point, then waits until it is ready or could not be kept: [`ReadyPoint`].
     pub fn wait(self) -> ReadyPoint {
         let client = self.client.clone();
@@ -1366,6 +1383,7 @@ sends!(Capture => Point, |this| {
     let request = api::CaptureRequest {
         machine: this.id.into(),
         described: this.described.wire(),
+        when: this.when,
     };
     let point = this.client.services.machine.clone().capture(request).await?;
     Point::from_wire(point.into_inner())

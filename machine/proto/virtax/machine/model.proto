@@ -479,6 +479,19 @@ message Point {
   // There when the point is pinned: how far the cluster has got with keeping
   // it on every worker of its architecture.
   Pinned pinned = 14;
+  // From rules 16, of a point made of a protected machine's past, while the
+  // machine ran on: which moment of it.
+  optional Moment moment = 15;
+}
+
+message Moment {
+  // The machine as it was then was asked for; absent when the newest moment
+  // was.
+  optional google.protobuf.Timestamp asked = 1;
+  // When the point's memory, processors, devices and disks were as they are
+  // in it, by the clock of the worker the machine ran on: never later than
+  // asked for. Absent until the point is taken.
+  optional google.protobuf.Timestamp was = 2;
 }
 
 message PointFailed {

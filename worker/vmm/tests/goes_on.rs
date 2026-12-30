@@ -237,6 +237,10 @@ struct Try {
 
 impl Try {
     fn new(cpus: u32) -> Self {
+        Self::with(cpus, guest)
+    }
+
+    fn with(cpus: u32, guest: impl FnOnce(&Path) -> PathBuf) -> Self {
         // In memory, as what is measured is not this server's disk.
         let dir = tempfile::tempdir_in("/dev/shm").unwrap();
         let archive = guest(dir.path());
@@ -312,6 +316,16 @@ impl Try {
         fittings: &Fittings,
         start: impl FnOnce(Setup<'_>) -> anyhow::Result<Vm>,
     ) -> anyhow::Result<(Vm, mpsc::UnboundedReceiver<Ending>)> {
+        self.up_in(&Backing::Plain, fittings, start)
+    }
+
+    /// The same, with its memory there.
+    fn up_in(
+        &self,
+        memory: &Backing,
+        fittings: &Fittings,
+        start: impl FnOnce(Setup<'_>) -> anyhow::Result<Vm>,
+    ) -> anyhow::Result<(Vm, mpsc::UnboundedReceiver<Ending>)> {
         let (out, written) = virtax_vmm::vm::serial::output();
         let before = self.heard.reads.lock().unwrap().take();
         if let Some(before) = before {
@@ -323,7 +337,7 @@ impl Try {
         let vm = start(Setup {
             machine: &self.machine,
             fittings,
-            memory: &Backing::Plain,
+            memory,
             storage: &self.storage,
             assets: None,
             out,
@@ -673,4 +687,121 @@ fn gone_for_hours(trial: Try) {
     right(GONE, "after");
     assert_eq!(*trial.heard.wrong.lock().unwrap(), None);
     drop(saver);
+}
+
+/// Any save is made a point, and an ordinary machine is started from it, with virtax's own disks: it goes on in the middle of
+/// what it did. `written`: its disks have what it wrote since it is protected.
+fn starts_from_points(written: bool) -> Result<(), String> {
+    /// So many at random, and so many as a request is under way.
+    const POINTS: [usize; 2] = [12, 8];
+    let _alone = ALONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let trial = Try::new(2);
+    let (vm, _fittings, _ended) = trial.booted();
+    vm.exchange_for_kept(&trial.machine, &trial.kept(false))
+        .unwrap();
+    let mut keeper = Keeper::new(&trial.dir.path().join("keeper"));
+    let subject = vm.subject(&trial.machine, String::new()).unwrap();
+    let mut saver = Saver::new(subject, Broken::Nothing, 0);
+    keeper.lay_down(&saver.take(true).unwrap());
+    let read = |name: &str| std::fs::read(trial.dir.path().join(name)).unwrap();
+    // From here on nothing writes to it.
+    let volume = read("volume");
+    let mut points = Vec::new();
+    let mut left = if written { POINTS } else { [4, 0] };
+    let mut under_way = 0;
+    for number in 0..4000u64 {
+        std::thread::sleep(Duration::from_micros(500 + (number * 7919) % 5000));
+        let save = saver.take(false).unwrap();
+        let has = (save.state.devices.iter())
+            .filter_map(|device| device.transport.as_ref())
+            .flat_map(|transport| &transport.queues)
+            .map(|queue| queue.under_way.len())
+            .sum::<usize>();
+        keeper.lay_down(&save);
+        saver.let_go(saver.number);
+        let which = usize::from(has > 0);
+        if left[which] > 0 && (has > 0 || number % 12 == 0) {
+            left[which] -= 1;
+            under_way += has;
+            let mut volume = volume.clone();
+            let disk = read("keeper/disk-0");
+            for sector in 0..volume.len() / 512 {
+                if written && keeper.map[sector / 64] >> (sector % 64) & 1 != 0 {
+                    let at = sector * 512..(sector + 1) * 512;
+                    volume[at.clone()].copy_from_slice(&disk[at]);
+                }
+            }
+            let workers = trial.heard.workers.lock().unwrap().clone();
+            points.push((read("keeper/state"), read("keeper/memory"), volume, workers));
+        }
+        if left == [0, 0] {
+            break;
+        }
+    }
+    drop(saver);
+    vm.going();
+    drop(vm);
+    assert_eq!(left, [0, 0], "hardly anything was under way");
+    println!(
+        "virtax-try: {} points, {under_way} requests under way in them",
+        points.len()
+    );
+    for (number, (state, memory, volume, before)) in points.into_iter().enumerate() {
+        let point = virtax_vmm::vm::kept::past::ordinary(&state).unwrap();
+        // No guest is booted there.
+        let trial = Try::with(2, |dir| dir.join("none"));
+        let write = |name: &str, data: &[u8]| {
+            let mut options = OpenOptions::new();
+            let file = options.read(true).write(true).create(true).truncate(false);
+            let file = file.open(trial.dir.path().join(name)).unwrap();
+            file.write_all_at(data, 0).unwrap();
+            file
+        };
+        write("volume", &volume);
+        let memory = write("memory", &memory);
+        for (at, bytes) in &point.memory {
+            memory.write_all_at(bytes, *at).unwrap();
+        }
+        let state = virtax_vmm::saved::decode(&point.state).unwrap();
+        // It begins in the middle of a line.
+        trial.heard.cut_off();
+        let (vm, mut ended) = trial
+            .up_in(
+                &Backing::File(Arc::new(memory)),
+                &trial.fittings(None),
+                |setup| Vm::start(setup, Beginning::Carry(&state)),
+            )
+            .map_err(|error| format!("point {number}: {error:#}"))?;
+        let began = Instant::now();
+        loop {
+            let wrong = trial.heard.wrong.lock().unwrap().take();
+            if let Some(wrong) = wrong {
+                return Err(format!("point {number}: {wrong}"));
+            }
+            let workers = trial.heard.workers.lock().unwrap().clone();
+            let on =
+                |(name, done): (&String, &u64)| *done > before.get(name).copied().unwrap_or(0) + 3;
+            if workers.len() >= 7 && workers.iter().filter(|it| it.0 != "socket").all(on) {
+                break;
+            }
+            if began.elapsed() > Duration::from_secs(5) || ended.try_recv().is_ok() {
+                return Err(format!(
+                    "point {number} stands still: {before:?}, {workers:?}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        vm.going();
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs /dev/kvm, a C compiler and the guest's kernel (VIRTAX_TRY_KERNEL)"]
+fn an_ordinary_machine_starts_from_any_save() {
+    starts_from_points(true).unwrap();
+    let lost = starts_from_points(false).expect_err("writes that are lost go unnoticed");
+    println!("virtax-try: without what it wrote: {lost}");
 }

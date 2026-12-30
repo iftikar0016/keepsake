@@ -923,6 +923,7 @@ impl Local {
             | Change::Protected { machine, .. }
             | Change::Unprotected { machine }
             | Change::Settled { machine }
+            | Change::PastFrom { machine, .. }
             | Change::Reached { machine, .. } => machine,
             _ => return None,
         };

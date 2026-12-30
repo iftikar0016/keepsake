@@ -55,6 +55,11 @@ pub fn when(at: jiff::Timestamp) -> String {
     at.strftime("%Y-%m-%d %H:%M:%SZ").to_string()
 }
 
+/// To the millisecond: a protected machine is saved some hundred times a second.
+pub fn exactly(at: jiff::Timestamp) -> String {
+    at.strftime("%Y-%m-%d %H:%M:%S%.3fZ").to_string()
+}
+
 pub fn yes(value: bool) -> String {
     if value { "yes" } else { "no" }.to_owned()
 }

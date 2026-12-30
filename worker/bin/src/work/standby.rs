@@ -159,7 +159,8 @@ impl<C: Cluster, P: Processes> super::Worker<C, P> {
         });
         let gone = left
             .iter()
-            .filter(|id| !state.machines.contains_key(*id) && !standbys.contains_key(*id));
+            .filter(|id| !state.machines.contains_key(*id) && !standbys.contains_key(*id))
+            .filter(|id| !self.shared.is_moment(id));
         for id in gone {
             let (shared, id) = (Arc::clone(&self.shared), id.clone());
             tokio::spawn(async move { shared.clear_standby(&id).await });
@@ -291,7 +292,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// Lets go of what a copy of machine `id` had here, if anything here is a copy's.
-    async fn clear_standby(self: &Arc<Self>, id: &MachineId) {
+    pub(super) async fn clear_standby(self: &Arc<Self>, id: &MachineId) {
         if !self.is_standby(id) {
             return;
         }

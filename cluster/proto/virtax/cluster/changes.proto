@@ -1088,6 +1088,14 @@ message LiftProtection {
   string why = 2;
 }
 
+// From rules 16: a protected machine is captured as it was at `at`, or as
+// shortly before that as it was saved. A CaptureMachine of one captures it as
+// it is now.
+message CaptureMoment {
+  CaptureMachine capture = 1;
+  google.protobuf.Timestamp at = 2;
+}
+
 message NotTakenOver {
   string machine = 1;
   string why = 2;

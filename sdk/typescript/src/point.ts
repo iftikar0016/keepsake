@@ -8,6 +8,8 @@ interface PointCommon extends Described {
   readonly shape: Shape;
   readonly disks: Readonly<Record<string, DiskId>>;
   readonly ready: boolean;
+  /** Of a protected machine, which ran on as the point was made: when it was `asked` for, if not as it was just then, and when the machine `was` as it is in the point, never later than that. */
+  readonly moment?: { readonly asked?: Date; readonly was?: Date };
   /** Why the point can never become ready: its machine stopped, was removed, or lost its worker before all of the point was kept. Such a point starts no machine and can only be removed. */
   readonly failed?: string;
   /** Why what one of the point's disks holds cannot be vouched for, in the same words as that disk's `doubtful`: a layer it shares was told whole naming a place in the pool that another layer holds. */

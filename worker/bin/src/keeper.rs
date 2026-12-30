@@ -26,6 +26,16 @@ pub async fn ask(at: &Path, ask: &Ask) -> anyhow::Result<Answer> {
     .context("the keeper did not answer in time")?
 }
 
+/// The same for what is answered only for as long as the connection stays, which is answered with it.
+pub async fn ask_and_stay(at: &Path, ask: &Ask) -> anyhow::Result<(Answer, UnixStream)> {
+    tokio::time::timeout(ANSWERING, async {
+        let mut keeper = open(at, ask).await?;
+        Ok((next(&mut keeper).await?, keeper))
+    })
+    .await
+    .context("the keeper did not answer in time")?
+}
+
 /// Hands on every machine the keeper claims because the server it ran on fell silent, for as long as `gone` listens.
 pub async fn watch(at: &Path, gone: impl Fn(Answer)) {
     loop {

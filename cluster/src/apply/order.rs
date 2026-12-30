@@ -71,6 +71,7 @@ pub(super) fn its_worker(state: &State, reported: &proto::Reported) -> Result<()
         Some(Reported::Waiting(waiting)) => &waiting.machine,
         Some(Reported::Protected(kept)) => &kept.machine,
         Some(Reported::Unprotected(machine) | Reported::Settled(machine)) => machine,
+        Some(Reported::PastFrom(past)) => &past.machine,
         _ => return Ok(()),
     };
     let Some(placed) = machine_of(state, machine) else {

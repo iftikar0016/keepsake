@@ -1,4 +1,4 @@
-import type { Bytes, Cancel, Described, DiskId, Duplex, Json, MachineId, Matching, NetworkId, NodeName, Ref, Seconds, ServiceName } from "../common.js";
+import type { AsItWas, Bytes, Cancel, Described, DiskId, Duplex, Json, MachineId, Matching, NetworkId, NodeName, Ref, Seconds, ServiceName } from "../common.js";
 import type { Egress, Network, Rule } from "../network.js";
 import type { Disk } from "../disk.js";
 import { notANumber } from "./given.js";
@@ -31,7 +31,7 @@ import type {
   Wanted,
 } from "../machine.js";
 import { VirtaxError } from "../errors.js";
-import { bytes, concat, described, describing, enumValue, matching, needsOut, present, ref, time, word } from "./convert.js";
+import { bytes, concat, described, describing, enumValue, matching, needsOut, present, ref, time, timestamp, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { beside, readAgain, untilCut, type Wire } from "./wire.js";
 import { Files } from "./fs.js";
@@ -652,11 +652,15 @@ export class Machines$ implements Machines {
     return this.#lifecycle("Wake", machine, { phase: "running" }, "start", waiting);
   }
 
-  capture(machine: any, options?: Described, waiting?: Waiting): Promise<any>;
-  async capture(machine: Ref<Machine>, options: Described = {}, waiting?: Waiting): Promise<Point> {
+  capture(machine: any, options?: Described & AsItWas, waiting?: Waiting): Promise<any>;
+  async capture(machine: Ref<Machine>, options: Described & AsItWas = {}, waiting?: Waiting): Promise<Point> {
     // A capture given up before it begins asks nothing: no point is taken and left behind.
     if (waiting?.signal?.aborted) throw waiting.signal.reason;
-    const taken = pointOut(await this.wire.unary("Machine", "Capture", { machine: inward("machine", ref(machine)), ...describing(options) }));
+    const taken = pointOut(await this.wire.unary("Machine", "Capture", {
+      machine: inward("machine", ref(machine)),
+      ...describing(options),
+      ...(options.at !== undefined ? { at: timestamp(options.at) } : options.ago !== undefined ? { ago_ms: Math.round(options.ago * 1000) } : {}),
+    }));
     if (!waiting?.wait) return taken;
     return new Points$(this.wire).ready(taken, waiting.signal !== undefined ? { signal: waiting.signal } : {});
   }

@@ -4671,3 +4671,51 @@ fn a_write_waiting_for_a_held_layer_whose_session_ends_is_not_written() {
     let _ = destination.stop();
     let _ = source.stop();
 }
+
+/// A protected machine's volume stands still with a live layer that nothing was written to: what was written before is frozen
+/// right before it is let go. Another worker that follows it knows its end, and opens it from there as any other.
+#[test]
+fn a_live_layer_that_has_nothing_is_followed_to_its_end_and_taken_over() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 7, 200);
+    source
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&source);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    assert_eq!(released.held, [], "nothing of it is in the pool");
+    let destination = place.worker("worker-1");
+    let followed = destination.follow(&volume, None).expect("a follow");
+    // As the worker asks before it opens a volume from what was followed.
+    assert!(
+        followed.ready && followed.at >= released.tail.end,
+        "{followed:?}"
+    );
+    assert_eq!(followed.seq, released.tail.seq);
+    switched(&place, "v-1", "worker-0", "worker-1");
+    // Without where its newest checkpoint is: the record does not say it.
+    let tail = Tail {
+        newest: None,
+        ..released.tail
+    };
+    let taken = destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    model.check(&taken);
+    destination.resume(&volume).expect("resumed");
+    scribble(&mut model, &taken, 9, 100);
+    taken.flush().expect("a flush");
+    model.check(&taken);
+}

@@ -196,6 +196,14 @@ pub struct At {
     pub save: u64,
 }
 
+impl At {
+    /// None is later.
+    pub const MOST: Self = Self {
+        term: u64::MAX,
+        save: u64::MAX,
+    };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Keeper {
     /// The server's name in the cluster.
@@ -300,6 +308,10 @@ pub enum Ask {
     /// From a monitor on this server that stands by for the machine: where the machine's memory is kept, and then every save,
     /// as `Save` frames, for as long as the connection lasts and the row of them does not break.
     Follow { machine: String },
+    /// From the worker: the machine as it was at the newest save that two keepers had and that was taken at `until` or before,
+    /// in nanoseconds since 1970, or at the newest of all. It is in a directory as that of a claim, for as long as the
+    /// connection lasts. The machine that runs notices nothing.
+    Moment { machine: String, until: Option<u64> },
     /// What this keeper has, for people and for tests.
     State,
 }
@@ -361,6 +373,12 @@ pub enum Answer {
         memory: String,
         at: At,
     },
+    /// The machine as it was at the save `at`, taken then, in nanoseconds since 1970 by its server's clock.
+    Moment {
+        at: At,
+        taken: u64,
+        dir: String,
+    },
     State {
         machines: Vec<Kept>,
     },
@@ -392,6 +410,11 @@ pub struct Kept {
     pub bytes_each: u64,
     pub still_p50_us: u64,
     pub still_p99_us: u64,
+    /// From when on its past can be had, in nanoseconds since 1970, and the bytes of saves that are kept for that.
+    #[serde(default)]
+    pub past_since: Option<u64>,
+    #[serde(default)]
+    pub past_bytes: u64,
     /// The keeper's disk is nearly full: it takes in no more, and has what it has.
     #[serde(default)]
     pub full: bool,

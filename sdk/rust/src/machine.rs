@@ -1211,6 +1211,8 @@ pub struct Protected {
     /// What its protection is lifted for, or about to be: something that cannot be done to a protected machine. It is
     /// protected again by itself, once nothing more was asked of it for some seconds.
     pub lifted_for: Option<String>,
+    /// A point can be taken of it as it was at any moment since: [`Capture::at`](crate::Capture::at). None while it cannot.
+    pub past_from: Option<SystemTime>,
 }
 
 impl Protected {
@@ -1257,6 +1259,7 @@ impl Machine {
                 ending: kept.ending,
                 behind: kept.behind.into_iter().map(NodeName::from).collect(),
                 lifted_for: Some(kept.lifted_for).filter(|why| !why.is_empty()),
+                past_from: wire::time(kept.past_from.as_ref()),
             }),
         })
     }

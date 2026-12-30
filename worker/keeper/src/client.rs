@@ -126,6 +126,25 @@ impl Client {
         }
     }
 
+    /// The machine as of the newest save that two keepers have and that was taken at `until` or before, in nanoseconds since
+    /// 1970: which save that is, when it was taken, and the directory it is in, for as long as the connection is kept.
+    pub fn moment(
+        &self,
+        machine: &str,
+        until: Option<u64>,
+        within: Duration,
+    ) -> Result<(At, u64, PathBuf, UnixStream)> {
+        let machine = machine.to_owned();
+        let mut stream = self.connect()?;
+        stream.set_read_timeout(Some(within))?;
+        stream.write_all(&says(Kind::Ask, 0, &Ask::Moment { machine, until }))?;
+        match answer(&mut stream).context("the keeper did not answer")? {
+            Answer::Moment { at, taken, dir } => Ok((at, taken, dir.into(), stream)),
+            Answer::No { why } => bail!("the keeper says no: {why}"),
+            answer => bail!("the keeper answered with {answer:?}"),
+        }
+    }
+
     fn connect(&self) -> Result<UnixStream> {
         UnixStream::connect(&self.0)
             .with_context(|| format!("no keeper listens on {}", self.0.display()))

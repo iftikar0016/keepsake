@@ -53,6 +53,8 @@ pub struct Point {
     pub tags: Vec<String>,
     /// When it was taken.
     pub made: Option<SystemTime>,
+    /// Of a protected machine: which moment of it the point is of. None for any other point.
+    pub moment: Option<Moment>,
     /// The machine's shape at that instant.
     pub shape: Shape,
     /// Each of the machine's disks as it was at that instant, frozen.
@@ -69,6 +71,16 @@ pub struct Point {
     /// There when the point is pinned: how far the cluster has got with keeping it on every worker of its
     /// architecture.
     pub pinned: Option<crate::Pinned>,
+}
+
+/// A moment of a protected machine, which ran on as a point was made of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Moment {
+    /// The machine was asked for as it was then. None where it was as it was just then.
+    pub asked: Option<SystemTime>,
+    /// When the machine was as it is in the point, which is never later than was asked for. None until the point is taken.
+    pub was: Option<SystemTime>,
 }
 
 impl Point {
@@ -95,6 +107,10 @@ impl Point {
             labels: wire::labels(point.labels),
             tags: point.tags,
             made: wire::time(point.made.as_ref()),
+            moment: point.moment.map(|moment| Moment {
+                asked: wire::time(moment.asked.as_ref()),
+                was: wire::time(moment.was.as_ref()),
+            }),
             shape: Shape::from_wire(point.shape.unwrap_or_default())?,
             disks: point
                 .disks

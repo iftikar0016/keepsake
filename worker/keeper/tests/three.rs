@@ -801,7 +801,10 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
     assert!(two.is::<Nothing>(), "two do not say it: {two:#}");
 
     // Now the other two get all of it, and a save that is not open.
-    let term = cluster.client(0).state().unwrap()[0].promised.max(claimed.term) + 1;
+    let term = cluster.client(0).state().unwrap()[0]
+        .promised
+        .max(claimed.term)
+        + 1;
     restart(&[1, 2]);
     let mut dice = Dice(7);
     let mut image = Image::new(PAGES, SECTORS);
@@ -1312,7 +1315,7 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
     copy(&mut stream, &mut image, 1, &mut dice);
 
     // A save larger than a half has a file of its own, which cannot be made.
-    let in_the_way = server.dir.join("data/m/journal-large");
+    let in_the_way = server.dir.join("data/m/journal-2");
     std::fs::create_dir(&in_the_way).unwrap();
     let large = image.save(number(2), number(1), 0, 3000, 64, &mut dice);
     send(&mut stream, &large).unwrap();

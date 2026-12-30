@@ -832,6 +832,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
         | Change::TakeOver(_)
         | Change::HandOver(_)
         | Change::LiftProtection(_)
+        | Change::CaptureMoment(_)
             if !crate::rules::sixteenth(state) =>
         {
             Err(malformed("the change is empty"))
@@ -841,6 +842,15 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::TakeOver(change) => protect::take_over(state, &change),
         Change::HandOver(change) => protect::hand_over(state, &change),
         Change::LiftProtection(change) => protect::lift(state, change),
+        Change::CaptureMoment(change) => {
+            let capture_of = change
+                .capture
+                .ok_or_else(|| malformed("the machine to capture"))?;
+            if change.at.is_none() {
+                return Err(malformed("the moment the machine is captured at"));
+            }
+            capture(state, capture_of, change.at)
+        }
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -999,7 +1009,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
                 },
             )
         }
-        Change::CaptureMachine(change) => capture(state, change),
+        Change::CaptureMachine(change) => capture(state, change, None),
         Change::MoveMachine(change) => move_machine(state, change),
         Change::Switch(change) => switch::switch(state, change),
         Change::ResizeMachine(change) => resize(state, change),
@@ -2165,7 +2175,7 @@ pub fn capture_refused(state: &State, machine: &str) -> Option<Refusal> {
 }
 
 fn capture_refused_in_any_words(state: &State, machine: &str) -> Option<Refusal> {
-    if let Err(refusal) = protect::refused(state, machine) {
+    if let Err(refusal) = protect::not_captured(state, machine) {
         return Some(refusal);
     }
     let machine = machine_of(state, machine)?;
@@ -4987,7 +4997,12 @@ pub const CAPTURE_CROSSED: [&str; 2] = [
     "a disk for every block of the machine and no more",
 ];
 
-fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
+/// `at`: as the machine was then, which only a protected one can be captured as.
+fn capture(
+    state: &mut State,
+    change: proto::CaptureMachine,
+    at: Option<prost_types::Timestamp>,
+) -> Applied {
     if let Some(refusal) = capture_refused(state, &change.machine) {
         return Err(refusal);
     }
@@ -5015,7 +5030,8 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
                 .is_some_and(|taken| taken.kept)
         });
     fresh_id(state, &change.point)?;
-    let held = crate::rules::tenth(state) && kept_hibernation.is_none();
+    let moment = protect::moment(&machine, at)?;
+    let held = crate::rules::tenth(state) && kept_hibernation.is_none() && moment.is_none();
     let blocks: Vec<model::BlockDevice> = blocks(machine.shape.as_ref()).cloned().collect();
     let mut new = HashSet::new();
     for block in &blocks {
@@ -5042,7 +5058,9 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
             .get(&block.disk)
             .cloned()
             .unwrap_or_default();
-        let chain = if held {
+        let chain = if moment.is_some() {
+            protect::captured_chain(state, &machine, &block.disk, &captured.live)?
+        } else if held {
             asked_while_held(state, &block.disk, &captured.disk);
             Vec::new()
         } else {
@@ -5073,6 +5091,7 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
         ready: kept_hibernation.is_some(),
         made: change.made,
         needs: crate::rules::eighth(state).then(|| architecture::needs_of(&machine)),
+        moment,
         ..Default::default()
     };
     described(&mut point, inherited(by, &machine.labels, &machine.tags));
@@ -5853,12 +5872,40 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         }
         Some(Reported::Settled(machine)) if crate::rules::sixteenth(state) => {
             protect::settled_again(state, &machine)
+        Some(Reported::NotTaken(not)) if crate::rules::sixteenth(state) => {
+            protect::not_taken(state, not)
+        }
+        Some(Reported::MomentTaken(moment)) if crate::rules::sixteenth(state) => {
+            let taken = moment
+                .taken
+                .ok_or_else(|| malformed("the point that was taken"))?;
+            let point = taken.point.clone();
+            let answer = self::reported(
+                state,
+                proto::Reported {
+                    reported: Some(Reported::Taken(taken)),
+                    by,
+                    ..Default::default()
+                },
+            )?;
+            state.update::<Points, _>(&point, |point| {
+                if let Some(of) = &mut point.moment {
+                    of.was = moment.was;
+                }
+            });
+            Ok(answer)
+        }
+        Some(Reported::PastFrom(past)) if crate::rules::sixteenth(state) => {
+            protect::past_from(state, &past)
         }
         Some(
             Reported::HoldsNothing(_)
             | Reported::Protected(_)
             | Reported::Unprotected(_)
             | Reported::Settled(_)
+            | Reported::NotTaken(_)
+            | Reported::PastFrom(_)
+            | Reported::MomentTaken(_)
             | Reported::Reached(_)
             | Reported::Lost(_)
             | Reported::Found(_),

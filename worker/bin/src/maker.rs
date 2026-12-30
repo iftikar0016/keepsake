@@ -127,7 +127,7 @@ pub fn meanwhile(source: &Source) -> Option<String> {
             "fetching its image from {}",
             registry(&image.image)
         )),
-        Source::Empty { .. } | Source::Url { .. } => None,
+        Source::Empty { .. } | Source::Url { .. } | Source::Written { .. } => None,
     }
 }
 
@@ -420,6 +420,10 @@ impl Maker for Images {
                 architecture: image.architecture(),
             },
             Source::Url { url } => virtax_images::Source::Url { url: url.clone() },
+            Source::Written { data, map } => virtax_images::Source::Written {
+                data: data.clone(),
+                map: map.clone(),
+            },
         };
         std::fs::create_dir_all(&self.scratch)?;
         let layer = engine::LayerName::from(layer.0.as_str());

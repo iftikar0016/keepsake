@@ -215,25 +215,23 @@ pub fn reporting(change: &Change) -> Reporting {
             point,
             machine,
             taken,
-        } => R::Taken(cluster::TakenHere {
+        } => R::Taken(taken_here(point, machine, taken)),
+        Change::MomentTaken {
+            point,
+            machine,
+            taken,
+            was,
+        } => R::MomentTaken(cluster::reported::MomentTaken {
+            taken: Some(taken_here(point, machine, taken)),
+            was: Some(time_of(*was).into()),
+        }),
+        Change::NotTaken { point, why } => R::NotTaken(cluster::reported::NotTaken {
             point: point.0.clone(),
-            of: Some(cluster::Taken {
-                memory: taken.memory.iter().map(memory_region).collect(),
-                disks: taken
-                    .disks
-                    .iter()
-                    .map(|disk| cluster::TakenDisk {
-                        name: disk.name.0.clone(),
-                        volume: disk.volume.0.clone(),
-                        top: taken
-                            .tops
-                            .get(&disk.name)
-                            .map(|top| top.0.clone())
-                            .unwrap_or_default(),
-                    })
-                    .collect(),
-            }),
+            why: why.clone(),
+        }),
+        Change::PastFrom { machine, from } => R::PastFrom(cluster::reported::PastFrom {
             machine: machine.0.clone(),
+            from: from.map(|from| time_of(from).into()),
         }),
         Change::Regions { machine, regions } => R::Regions(cluster::Regions {
             machine: machine.0.clone(),
@@ -335,6 +333,37 @@ fn local_changed(
     local.layers = Vec::new();
     local.not_kept = not_kept;
     local.changed = true;
+}
+
+fn time_of(nanos: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos)
+}
+
+fn taken_here(
+    point: &crate::names::PointId,
+    machine: &crate::names::MachineId,
+    taken: &crate::state::Taken,
+) -> cluster::TakenHere {
+    cluster::TakenHere {
+        point: point.0.clone(),
+        of: Some(cluster::Taken {
+            memory: taken.memory.iter().map(memory_region).collect(),
+            disks: taken
+                .disks
+                .iter()
+                .map(|disk| cluster::TakenDisk {
+                    name: disk.name.0.clone(),
+                    volume: disk.volume.0.clone(),
+                    top: taken
+                        .tops
+                        .get(&disk.name)
+                        .map(|top| top.0.clone())
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        }),
+        machine: machine.0.clone(),
+    }
 }
 
 #[cfg(test)]

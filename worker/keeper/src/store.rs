@@ -3,13 +3,15 @@
 //! - `about-0`, `about-1`: the promise, which files count, and up to which save they are laid. Written in turn, so that a
 //!   write that is cut off leaves the one before.
 //! - `state-0`, `state-1`: the state and the last packets of the save the files are laid up to, in turn too.
-//! - `journal-0`, `journal-1`, `journal-large`: the saves after it.
+//! - `journal-0`, `journal-1` and so on: the saves after it, in the three of them that `about` names, and the past.
+//! - `past/`: what else the machine's past needs, and what is handed out of it. A keeper that starts removes it.
 //! - `memory.N`, `disk-N.N`, `map-N.N`: the machine as of that save, and any part of the saves after it.
 //!
 //! Nothing here waits or starts a thread: what is to be done in the background is an [`Order`] for the [`Back`].
 
 pub mod files;
 pub mod journal;
+pub mod past;
 
 #[cfg(test)]
 mod cuts;
@@ -25,8 +27,9 @@ use serde::{Deserialize, Serialize};
 use crate::disk::{Blocks, File, Place};
 use crate::rules::Promise;
 use crate::wire::{At, HEAD, Head, Keeper, Kind, Save, frame, said, says};
-pub use files::{Files, Shape};
+pub use files::{Files, Shape, Shown};
 pub use journal::{Frame, Free, Journal, Written};
+pub use past::{Moment, Past as Bygone};
 
 /// Two files written in turn. Past the page cache, as the journal: what cannot be written is not found there afterwards as if it
 /// was on the disk.
@@ -107,6 +110,9 @@ pub struct About {
     pub turn: u64,
     /// The save they are laid up to. None: there never was a whole copy.
     pub laid: Option<At>,
+    /// The numbers of the journal's files that have the saves after it, or will: see [`Journal`].
+    #[serde(default = "first")]
+    pub journal: [u64; 3],
     /// The machine was forgotten, and there was no whole copy since: everything up to this save is in its volumes.
     #[serde(default)]
     pub forgotten: Option<At>,
@@ -119,6 +125,10 @@ pub struct About {
     /// From when the machine was protected before.
     #[serde(default)]
     pub past: Vec<Past>,
+}
+
+fn first() -> [u64; 3] {
+    journal::FIRST
 }
 
 /// A token that opens nothing any more: all that was kept under it is in the volumes.
@@ -237,6 +247,8 @@ pub enum Order {
     HandOut(String, Sender<io::Result<PathBuf>>),
     /// Says where the memory is. Answered once every save ordered before is laid in it.
     Memory(Sender<io::Result<PathBuf>>),
+    /// Shows the files as they are once every save ordered before is laid in them.
+    Show(Sender<io::Result<Shown>>),
     /// Sends everything as a full copy. Nothing is laid meanwhile.
     Copy(TcpStream, Sender<io::Result<()>>),
 }
@@ -267,13 +279,25 @@ impl Settling {
     /// which they were made.
     pub fn run(self) -> io::Result<()> {
         let known = self.known.now();
-        if (known.laid, known.turn) != (Some(self.at), self.turn) {
+        let is_known = (known.laid, known.turn) == (Some(self.at), self.turn);
+        let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+        if !is_known {
             self.files.iter().try_for_each(|file| file.sync())?;
-            let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
-            self.free
-                .once_there_is_room(|| states.write(&self.state))?;
+            self.free.once_there_is_room(|| states.write(&self.state))?;
+        }
+        // Nothing in it is needed by the machine that runs any more: it becomes a part of its past, and the same word that says
+        // so names the file that takes its place.
+        let past = self.free.past();
+        let instead = match (&self.then, &past) {
+            (Then::Free(part), Some(past)) => past.keeps(*part, known.journal[*part]),
+            _ => None,
+        };
+        if !is_known || instead.is_some() {
             self.free.once_there_is_room(|| {
                 self.known.change(|about| {
+                    if let (Then::Free(part), Some(instead)) = (&self.then, &instead) {
+                        about.journal[*part] = instead.number;
+                    }
                     about.laid = Some(self.at);
                     about.turn = self.turn;
                     about.shape.clone_from(&self.shape);
@@ -282,10 +306,16 @@ impl Settling {
                     about.left.clear();
                 })
             })?;
+        }
+        if !is_known {
             states.turn();
         }
+        if let (Some(past), Some(instead)) = (past, &instead) {
+            past.has(instead);
+        }
+        drop(states);
         match self.then {
-            Then::Free(part) => self.free.free(part),
+            Then::Free(part) => self.free.free(part, instead),
             Then::Whole(done) => {
                 tidy(&*self.place, &self.known)?;
                 let _ = done.send(());
@@ -323,7 +353,8 @@ impl Back {
                 let files = self.files.as_mut();
                 let files = files.ok_or_else(|| anyhow::anyhow!("a save came before a copy"))?;
                 let save = frame.save()?;
-                self.free.once_there_is_room(|| files.lay(frame.at, &save))?;
+                self.free
+                    .once_there_is_room(|| files.lay(frame.at, &save))?;
             }
             Order::Settle(part) => return Ok(self.settling(Then::Free(part))),
             Order::Whole(files, done) => {
@@ -339,6 +370,12 @@ impl Back {
             Order::Memory(done) => {
                 let _ = done.send(match &self.files {
                     Some(files) => Ok(files.memory_at(&*self.place)),
+                    None => Err(io::Error::other("there is no whole copy")),
+                });
+            }
+            Order::Show(done) => {
+                let _ = done.send(match &self.files {
+                    Some(files) => Ok(files.shown()),
                     None => Err(io::Error::other("there is no whole copy")),
                 });
             }
@@ -408,6 +445,13 @@ impl Store {
             free: Arc::new(Free::default()),
         };
         tidy(&*back.place, &back.known)?;
+        let journal = known.now().journal;
+        for name in back.place.names()? {
+            // The past is not looked for again: see `past.rs`.
+            if journal::number_of(&name).is_some_and(|number| !journal.contains(&number)) {
+                back.place.remove(&name)?;
+            }
+        }
         Ok(Self {
             known,
             back,
@@ -475,6 +519,7 @@ impl Store {
         drop(states);
         let mut journal = Journal::open(
             self.back.place.clone(),
+            about.journal,
             &about.token,
             self.back.free.clone(),
         )?

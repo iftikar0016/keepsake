@@ -243,3 +243,56 @@ async fn a_capture_the_cluster_refuses_for_disks_not_let_go_is_answered_as_befor
         .expect_err("not let go");
     same(&refused, &before);
 }
+
+/// Of a protected machine: "so long ago" is counted from now by this node's clock, and a time is passed on as it is.
+#[tokio::test]
+async fn a_protected_machine_is_captured_as_it_was() {
+    use virtax_control_api::machine::capture_request::When;
+    let protected = |rules| {
+        let mut state = crate::machines_held::with(
+            proto::State {
+                rules,
+                ..Default::default()
+            },
+            vec![Placed {
+                protected: Some(proto::Protected {
+                    term: 1,
+                    ..Default::default()
+                }),
+                ..running(&[])
+                    .table::<virtax_cluster::state::Machines>()
+                    .get(&String::from("mch_m"))
+                    .expect("the machine")
+                    .clone()
+            }],
+        );
+        crate::machines_held::change(&mut state, 0, |_| ());
+        state
+    };
+    let asked = |when| CaptureRequest {
+        when: Some(when),
+        ..capture()
+    };
+    let follower = Lagging::level(protected(16));
+    let now = std::time::SystemTime::now();
+    let point = captured(&follower, asked(When::AgoMs(3000)))
+        .await
+        .expect("captured");
+    let then = point.moment.expect("of a moment").asked.expect("a time");
+    let then = std::time::SystemTime::try_from(then).expect("a time");
+    let ago = now.duration_since(then).expect("it is past");
+    assert!(ago > Duration::from_millis(2900) && ago <= Duration::from_secs(3));
+    let at = prost_types::Timestamp {
+        seconds: 1_798_712_047,
+        nanos: 250_000_000,
+    };
+    let point = captured(&follower, asked(When::At(at))).await;
+    let moment = point.expect("captured").moment.expect("of a moment");
+    assert_eq!(moment.asked, Some(at));
+    let point = captured(&follower, capture()).await.expect("captured");
+    assert_eq!(point.moment.expect("of a moment").asked, None);
+
+    // One that is not protected has no past to choose from.
+    let follower = Lagging::level(running(&["root"]));
+    assert!(captured(&follower, asked(When::At(at))).await.is_err());
+}

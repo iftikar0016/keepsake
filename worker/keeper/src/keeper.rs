@@ -16,14 +16,15 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::disk::Dir;
 use crate::machine::{
-    Claimed, FOR_GOOD, For, From, Intake, Machine, NotOpened, NotPromised, Times, lock, now, read,
-    send_since,
+    Claimed, FOR_GOOD, For, From, Intake, Machine, NotOpened, NotPromised, Sizes, Times, lock, now,
+    read, send_since,
 };
 use crate::proof::{Key, Unproven};
 use crate::rules;
 use crate::store::{About, Shape, Store, word};
 use crate::wire::{
-    Answer, Ask, At, HEAD, Head, Keeper as Name, Kept, Kind, MOST, Open, Opened, Refused, said, says,
+    Answer, Ask, At, HEAD, Head, Keeper as Name, Kept, Kind, MOST, Open, Opened, Refused, said,
+    says,
 };
 
 /// The most that is read from somebody who has not shown a machine's token.
@@ -36,6 +37,8 @@ const PASS_ON: Duration = Duration::from_millis(500);
 /// A monitor that says nothing for so long is gone, or opens again.
 const MUTE: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(10);
+/// How often it is looked how much room the disk has: no disk writes a tenth of what is left in between.
+const ROOM: Duration = Duration::from_millis(100);
 /// So many connections may be without proof at once. One more, and the oldest of them is closed.
 const UNPROVEN: usize = 256;
 /// So many different callers that are none of the cluster are told of.
@@ -49,11 +52,7 @@ pub struct Options {
     pub data: PathBuf,
     pub socket: PathBuf,
     pub times: Times,
-    /// The size of each half of a machine's journal.
-    pub half: u64,
-    /// With less than this free on its disk a keeper takes in no more saves. What it has stays whole, and there is room left to
-    /// promise, to hand it out, and to lay what is in the journals.
-    pub room: u64,
+    pub sizes: Sizes,
     /// The cluster's node key, which whoever connects has to have.
     pub key: Key,
 }
@@ -114,6 +113,8 @@ pub fn serve(options: Options) -> Result<()> {
 
     let of = keeper.clone();
     std::thread::spawn(move || of.watch_silence());
+    let of = keeper.clone();
+    std::thread::spawn(move || of.watch_room());
     let of = keeper.clone();
     std::thread::spawn(move || {
         loop {
@@ -245,7 +246,7 @@ impl Keeper {
             "it says it is another machine"
         );
         let newest = store.newest;
-        let machine = Machine::new(name, place, store, self.options.half);
+        let machine = Machine::new(name, place, store, self.options.sizes);
         lock(&self.machines).insert(name.to_owned(), machine);
         Ok(Some(newest))
     }
@@ -286,13 +287,14 @@ impl Keeper {
                 shape: Shape::default(),
                 turn: 0,
                 laid: None,
+                journal: crate::store::journal::FIRST,
                 forgotten: None,
                 lost,
                 left: Vec::new(),
                 past: Vec::new(),
             },
         )?;
-        let machine = Machine::new(name, place, store, self.options.half);
+        let machine = Machine::new(name, place, store, self.options.sizes);
         machines.insert(name.to_owned(), machine.clone());
         crate::say!("{name}: begins to be kept");
         Ok(machine)
@@ -457,7 +459,7 @@ impl Keeper {
                 return Ok(there);
             }
         };
-        let machine = Machine::new(name, place, store, self.options.half);
+        let machine = Machine::new(name, place, store, self.options.sizes);
         lock(&self.machines).insert(name.clone(), machine.clone());
         Ok(machine)
     }
@@ -465,12 +467,24 @@ impl Keeper {
     fn room(&self) -> Result<()> {
         let free = crate::disk::room(&self.options.data)?;
         ensure!(
-            free >= self.options.room,
+            free >= self.options.sizes.room,
             "only {} MB are free on the disk of the keeper on {}",
             free >> 20,
             self.options.name
         );
         Ok(())
+    }
+
+    /// Whoever fills the disk, the past makes way for what is needed.
+    fn watch_room(&self) {
+        loop {
+            std::thread::sleep(ROOM);
+            let least = crate::store::past::least_room(self.options.sizes.room);
+            if crate::disk::room(&self.options.data).is_ok_and(|free| free < least) {
+                let machines: Vec<_> = lock(&self.machines).values().cloned().collect();
+                machines.iter().for_each(|machine| machine.makes_way());
+            }
+        }
     }
 
     fn take_in(
@@ -529,7 +543,11 @@ impl Keeper {
                 if begin {
                     if let Err(why) = self.room() {
                         let why = format!("{why:#}");
-                        return Ok(stream.write_all(&says(Kind::Answer, 0, &Answer::No { why }))?);
+                        return Ok(stream.write_all(&says(
+                            Kind::Answer,
+                            0,
+                            &Answer::No { why },
+                        ))?);
                     }
                     self.begin(&machine, &token, &[], false)?;
                 }
@@ -633,7 +651,7 @@ impl Keeper {
         );
         let store = Store::read(place.clone()).map_err(failed)?;
         let store = store.ok_or_else(|| failed(anyhow!("it cannot be read back")))?;
-        let machine = Machine::new(name, place, store, self.options.half);
+        let machine = Machine::new(name, place, store, self.options.sizes);
         lock(&self.machines).insert(name.to_owned(), machine);
         crate::say!("{name}: kept no more, everything up to {at:?} is in its volumes");
         Ok(())
@@ -744,6 +762,12 @@ impl Keeper {
                     Ok(()) => break,
                     Err(error) => Err(error),
                 },
+                Ok(Ask::Moment { machine, until }) => {
+                    match self.hand_moment(&machine, until, &mut stream) {
+                        Ok(()) => break,
+                        Err(error) => Err(error),
+                    }
+                }
                 Ok(ask) => self.answer_worker(ask),
                 Err(error) => Err(error),
             };
@@ -758,6 +782,29 @@ impl Keeper {
             self.watching.fetch_sub(1, Ordering::AcqRel);
         }
         let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    /// Hands out the machine as it was, for as long as whoever asked stays.
+    fn hand_moment(&self, name: &str, until: Option<u64>, stream: &mut UnixStream) -> Result<()> {
+        let start = Instant::now();
+        let machine = self
+            .machine(name)
+            .context("this keeper has nothing of that machine")?;
+        let moment = machine.moment(until)?;
+        crate::say!(
+            "{name}: made as it was at save {:?}, in {} ms",
+            moment.at,
+            start.elapsed().as_millis()
+        );
+        let answer = Answer::Moment {
+            at: moment.at,
+            taken: moment.taken,
+            dir: moment.dir.display().to_string(),
+        };
+        if stream.write_all(&says(Kind::Answer, 0, &answer)).is_ok() {
+            let _ = std::io::Read::read(stream, &mut [0]);
+        }
+        Ok(())
     }
 
     /// Passes every save of the machine on to a monitor that stands by, until one of the two has enough.

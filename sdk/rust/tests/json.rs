@@ -315,6 +315,10 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
             inside: Some(inside_of_everything()),
             failed: None,
             doubtful: Some("a layer it shares names another layer's place".into()),
+            moment: Some(model::Moment {
+                asked: at(),
+                was: at(),
+            }),
         },
         model::Point {
             id: "pnt_2".into(),

@@ -138,6 +138,10 @@ fn subjects(change: &cluster::Change) -> Vec<Subject> {
         C::SetEnvironment(c) => vec![machine(&c.machine)],
         C::SetServices(c) => vec![machine(&c.machine)],
         C::CaptureMachine(c) => vec![machine(&c.machine), point(&c.point)],
+        C::CaptureMoment(moment) => match &moment.capture {
+            Some(c) => vec![machine(&c.machine), point(&c.point)],
+            None => Vec::new(),
+        },
         _ => Vec::new(),
     };
     found.into_iter().flatten().collect()

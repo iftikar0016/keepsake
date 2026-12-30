@@ -5,6 +5,8 @@ Each connection has an account that starts at 0. A line "N TEXT" asks for step N
 is a hash over all steps of this connection so far, BORN a number this process drew when it started. A step that does not
 follow the last one is answered "NOT N, I AM AT M".
 
+A line "COUNT" is answered "STEPS N BORN": how many steps were taken on all connections together.
+
 A connection whose first line is "LISTEN MS" never says anything again: it is told "N CHAIN BORN" every MS milliseconds.
 """
 import asyncio, hashlib, os, sys
@@ -24,6 +26,9 @@ async def serve(reader, writer):
                 writer.write(b"%d %s %s\n" % (at, chain.hex().encode(), BORN.encode()))
                 await writer.drain()
                 await asyncio.sleep(int(text) / 1000)
+            if number.strip() == b"COUNT":
+                writer.write(b"STEPS %d %s\n" % (steps, BORN.encode()))
+                continue
             if int(number) != at + 1:
                 writer.write(b"NOT %d, I AM AT %d\n" % (int(number), at))
                 continue
