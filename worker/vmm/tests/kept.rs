@@ -26,7 +26,7 @@ use parts::{COMMAND_LINE, DISK, Heard, Served, guest, kernel};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
-use virtax_keeper::client::{Claimed, Client};
+use virtax_keeper::client::{Claimed, Client, Dropped};
 use virtax_keeper::wire;
 use virtax_machine::proto as machine;
 use virtax_vmm::vm::kept::standby::{Plan, Standby};
@@ -796,10 +796,18 @@ async fn killed_as_it_begins_to_be_protected_it_starts_anew_or_goes_on() {
             tokio::time::sleep(at).await;
         }
         monitor.program.dies();
-        match trial.keeper(1).claim(NAME, None, WITHIN) {
+        // On a busy computer the second keeper may not have heard yet that the machine is protected again, and says that it
+        // no longer is, as of the round before. No worker would ask it then. The third one heard, or it would not have begun.
+        let mut server = 1;
+        let mut claimed = trial.keeper(server).claim(NAME, None, WITHIN);
+        if claimed.as_ref().is_err_and(|error| error.is::<Dropped>()) {
+            server = 2;
+            claimed = trial.keeper(server).claim(NAME, None, WITHIN);
+        }
+        match claimed {
             Ok(claimed) => {
                 on += 1;
-                let kept = trial.kept(&claimed, 1);
+                let kept = trial.kept(&claimed, server);
                 monitor = trial.up(Some(kept)).await;
                 trial.goes_on(&format!("kill {round}")).await;
                 connection.goes_on(&format!("kill {round}")).await;
