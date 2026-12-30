@@ -208,10 +208,11 @@ impl Talk {
         if rules::enough(&self.keepers, wrote) && self.coming.is_none() {
             self.settled = names(&self.keepers.keepers);
         }
-        let follows = self.coming.as_ref().is_some_and(|coming| {
-            let link = self.link(&coming.keeper.name);
-            link.is_some_and(|link| self.follows(link) && self.behind(link) <= HEAVY)
-        });
+        let comes = self.coming.as_ref();
+        let link = comes.and_then(|coming| self.link(&coming.keeper.name));
+        let follows = link.is_some_and(|link| self.follows(link));
+        // Each save is on its way to it for a moment, and a large one is no sign that it does not follow: this counts now only.
+        let behind = link.is_some_and(|link| self.behind(link) > HEAVY);
         let Some(coming) = &mut self.coming else {
             return false;
         };
@@ -220,7 +221,7 @@ impl Talk {
             return false;
         }
         let since = *coming.follows.get_or_insert_with(Instant::now);
-        if since.elapsed() < FOLLOWS || !is_protected(self) {
+        if since.elapsed() < FOLLOWS || behind || !is_protected(self) {
             return false;
         }
         let Some(coming) = self.coming.take() else {
