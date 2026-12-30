@@ -392,6 +392,9 @@ pub struct Kept {
     pub bytes_each: u64,
     pub still_p50_us: u64,
     pub still_p99_us: u64,
+    /// The keeper's disk is nearly full: it takes in no more, and has what it has.
+    #[serde(default)]
+    pub full: bool,
 }
 
 /// One changed page: its number, and which of its 64 chunks follow.

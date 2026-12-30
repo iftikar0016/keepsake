@@ -23,7 +23,7 @@ use crate::proof::{Key, Unproven};
 use crate::rules;
 use crate::store::{About, Shape, Store, word};
 use crate::wire::{
-    Answer, Ask, At, HEAD, Head, Keeper as Name, Kind, MOST, Open, Opened, Refused, said, says,
+    Answer, Ask, At, HEAD, Head, Keeper as Name, Kept, Kind, MOST, Open, Opened, Refused, said, says,
 };
 
 /// The most that is read from somebody who has not shown a machine's token.
@@ -51,6 +51,9 @@ pub struct Options {
     pub times: Times,
     /// The size of each half of a machine's journal.
     pub half: u64,
+    /// With less than this free on its disk a keeper takes in no more saves. What it has stays whole, and there is room left to
+    /// promise, to hand it out, and to lay what is in the journals.
+    pub room: u64,
     /// The cluster's node key, which whoever connects has to have.
     pub key: Key,
 }
@@ -418,7 +421,7 @@ impl Keeper {
             memory: open.memory.clone(),
             disks: open.disks.clone(),
         };
-        let result = Self::take_in(&machine, &mut stream, number, open.term, shape, &opened);
+        let result = self.take_in(&machine, &mut stream, number, open.term, shape, &opened);
         machine.closed(number);
         if let Err(error) = &result {
             crate::say!(
@@ -431,7 +434,7 @@ impl Keeper {
     }
 
     /// The machine, or if it was given up since its files failed, what can be read back of it: its promise. It says that the
-    /// rest is lost until its monitor sent a full copy, into new files.
+    /// rest is lost until its monitor sent a full copy, into new files. Unless only room was wanting: then it is all there.
     fn again(&self, machine: Arc<Machine>) -> Result<Arc<Machine>> {
         if !machine.is_given_up() {
             return Ok(machine);
@@ -443,7 +446,11 @@ impl Keeper {
             return Ok(there);
         }
         let place = Arc::new(Dir::new(self.dir(name)?)?);
-        let store = match Store::read_lost(place.clone()) {
+        let read = match machine.was_full() {
+            true => Store::read(place.clone()).and_then(|it| it.context("nothing is known of it")),
+            false => Store::read_lost(place.clone()),
+        };
+        let store = match read {
             Ok(store) => store,
             Err(error) => {
                 crate::say!("{name}: its files still fail: {error:#}");
@@ -455,7 +462,19 @@ impl Keeper {
         Ok(machine)
     }
 
+    fn room(&self) -> Result<()> {
+        let free = crate::disk::room(&self.options.data)?;
+        ensure!(
+            free >= self.options.room,
+            "only {} MB are free on the disk of the keeper on {}",
+            free >> 20,
+            self.options.name
+        );
+        Ok(())
+    }
+
     fn take_in(
+        &self,
         machine: &Machine,
         stream: &mut TcpStream,
         number: u64,
@@ -466,8 +485,24 @@ impl Keeper {
         stream.write_all(&says(Kind::Opened, 0, opened))?;
         stream.set_read_timeout(Some(MUTE))?;
         let mut intake = Intake::new(machine, From::Monitor(number), term, shape);
+        let mut full = false;
         loop {
             let (head, blocks) = read(stream, MOST, || machine.hears())?;
+            // On a disk that is nearly full nothing is written down, and nothing answered. But the monitor is heard, or its
+            // server would be taken for dead. Once there is room again it is asked for all that was missed.
+            if full || matches!(head.kind, Kind::Save | Kind::Pages | Kind::Blocks) {
+                match self.room() {
+                    Ok(()) if full => bail!("there is room again on this keeper's disk"),
+                    Ok(()) => {}
+                    Err(why) => {
+                        if !std::mem::replace(&mut full, true) {
+                            crate::say!("{}: takes in no more: {why}", machine.name);
+                        }
+                        intake.speaks();
+                        continue;
+                    }
+                }
+            }
             machine.works(true);
             let taken = intake.take(&head, blocks);
             machine.works(false);
@@ -492,6 +527,10 @@ impl Keeper {
                 silent,
             } => {
                 if begin {
+                    if let Err(why) = self.room() {
+                        let why = format!("{why:#}");
+                        return Ok(stream.write_all(&says(Kind::Answer, 0, &Answer::No { why }))?);
+                    }
                     self.begin(&machine, &token, &[], false)?;
                 }
                 let found = self.machine(&machine);
@@ -754,6 +793,7 @@ impl Keeper {
                 let begins = begin.is_some();
                 let found = match begin {
                     Some(begin) => {
+                        self.room()?;
                         ensure!(
                             begin.keepers.len() == 3
                                 && begin.keepers.iter().any(|it| it.name == self.options.name),
@@ -803,7 +843,10 @@ impl Keeper {
                 let mut machines: Vec<_> = machines
                     .iter()
                     .filter(|it| it.known.now().forgotten.is_none() || it.is_connected())
-                    .map(|machine| machine.state())
+                    .map(|machine| Kept {
+                        full: self.room().is_err(),
+                        ..machine.state()
+                    })
                     .collect();
                 machines.sort_by(|a, b| a.machine.cmp(&b.machine));
                 Answer::State { machines }

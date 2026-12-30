@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use super::Order;
-use crate::disk::{BLOCK, Blocks, File, Place};
+use crate::disk::{BLOCK, Blocks, File, Place, is_full};
 use crate::wire::{At, Broken, HEAD, Head, Kind, Save};
 
 /// The place in [`Free`] of the file for saves larger than a half.
@@ -101,6 +102,23 @@ impl Free {
     pub fn stop(&self) {
         self.held().1 = true;
         self.1.notify_all();
+    }
+
+    /// Does `what`. Where only room is wanting it does it again until there is some: until then what it would have written is
+    /// in the journal, and no part of that is freed.
+    pub fn once_there_is_room(&self, mut what: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        let mut said = false;
+        loop {
+            match what() {
+                Err(error) if is_full(&error) && !self.held().1 => {
+                    if !std::mem::replace(&mut said, true) {
+                        crate::say!("the disk is full, and what was saved stays in the journal");
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                done => return done,
+            }
+        }
     }
 
     /// Waits until `part` is free; whether it is.
@@ -224,7 +242,13 @@ impl Journal {
         let seal = self.seal(part, at, &frame.blocks[..HEAD]);
         let end = frame.blocks.len();
         frame.blocks[end - SEAL..].copy_from_slice(&seal);
-        file.write_through(at, &frame.blocks)?;
+        if let Err(error) = file.write_through(at, &frame.blocks) {
+            if part == LARGE {
+                // Nothing there counts, and nothing will be laid from it.
+                self.free.free(LARGE);
+            }
+            return Err(error);
+        }
         Ok(written)
     }
 

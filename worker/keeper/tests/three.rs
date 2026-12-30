@@ -340,6 +340,24 @@ impl Cluster {
         server.wait();
     }
 
+    /// Each server has a worker that goes on with whatever its keeper claims.
+    fn works(self: &Arc<Self>) {
+        for server in 0..3 {
+            let of = self.clone();
+            spawn(move || {
+                loop {
+                    let client = of.client(server);
+                    if let Ok(mut watch) = client.watch() {
+                        while let Ok(_gone) = watch.hear() {
+                            of.run(server);
+                        }
+                    }
+                    sleep(ms(20));
+                }
+            });
+        }
+    }
+
     /// The machine begins to be kept, and runs on the first server.
     fn begin(&self, token: &str) -> Arc<Monitor> {
         let begin = Begin {
@@ -495,22 +513,8 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
         "1500",
     ];
     let cluster = Cluster::new(root.path(), &options);
-    for server in 0..3 {
-        cluster.servers[server].lock().unwrap().start();
-        cluster.servers[server].lock().unwrap().wait();
-        let of = cluster.clone();
-        spawn(move || {
-            loop {
-                let client = of.client(server);
-                if let Ok(mut watch) = client.watch() {
-                    while let Ok(_gone) = watch.hear() {
-                        of.run(server);
-                    }
-                }
-                sleep(ms(20));
-            }
-        });
-    }
+    (0..3).for_each(|server| cluster.start(server));
+    cluster.works();
     cluster.begin("secret");
     cluster.goes_on("the start");
 
@@ -839,6 +843,65 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
     }
     cluster.start(2);
     assert_eq!(claim().unwrap().at, at, "what was confirmed is gone");
+}
+
+/// The disks of two keepers are nearly full. The machine waits, since one keeper confirms nothing. But nobody takes its server for
+/// dead, and nobody gives up what was confirmed: whoever claims it goes on from there, and once there is room it runs on.
+#[test]
+fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let cluster = Cluster::new(root.path(), &["--half-mb", "2", "--started-ms", "500"]);
+    (0..3).for_each(|server| cluster.start(server));
+    cluster.works();
+    cluster.begin("one");
+    cluster.goes_on("the beginning");
+    let is_full = |server: usize, full: bool| {
+        let start = Instant::now();
+        while !cluster.client(server).state().unwrap()[0].whole {
+            assert!(start.elapsed() < ms(10_000), "it never has a copy");
+            sleep(ms(5));
+        }
+        let mut server = cluster.servers[server].lock().unwrap();
+        server.kill();
+        server.options.truncate(4);
+        if full {
+            let more_than_there_is = ["--room-mb".to_owned(), "1000000000".to_owned()];
+            server.options.extend(more_than_there_is);
+        }
+        server.start();
+        server.wait();
+    };
+    is_full(1, true);
+    cluster.goes_on("the disk of one keeper is full");
+    is_full(2, true);
+    sleep(ms(700));
+    let before = *cluster.world.confirmed.lock().unwrap();
+    sleep(ms(1500));
+    assert_eq!(*cluster.world.confirmed.lock().unwrap(), before);
+    for server in [1, 2] {
+        let state = &cluster.client(server).state().unwrap()[0];
+        assert!(
+            state.whole && state.full && state.connected,
+            "keeper {server}: {state:?}"
+        );
+        assert_eq!(state.promised, 1, "its server was taken for dead");
+    }
+
+    // Now that server does go down. What the two full ones have is all that was ever confirmed.
+    cluster.up[0].store(false, Ordering::Release);
+    cluster.servers[0].lock().unwrap().kill();
+    cluster.kill_monitors(0);
+    let start = Instant::now();
+    while cluster.running().is_none() {
+        if start.elapsed() > ms(10_000) {
+            cluster.logs();
+            panic!("nobody goes on");
+        }
+        sleep(ms(5));
+    }
+    is_full(1, false);
+    is_full(2, false);
+    cluster.goes_on("there is room again");
 }
 
 /// The end of being kept, on three keepers of which some are away: nobody goes on from what is over, and nobody takes for over
