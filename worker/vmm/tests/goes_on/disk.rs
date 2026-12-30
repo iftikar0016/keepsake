@@ -259,7 +259,16 @@ impl Disk {
             at,
             torn: 0,
         };
-        let device = disk.plugs_in()?;
+        let mut tries = 0;
+        let device = loop {
+            match disk.plugs_in() {
+                Err(error) if tries < 5 && error.kind() == io::ErrorKind::TimedOut => {
+                    tries += 1;
+                    disk.goes()?;
+                }
+                plugged => break plugged?,
+            }
+        };
         let made = std::process::Command::new("mkfs.ext4")
             .args(["-q", "-F", "-m", "0", "-J", "size=16", "-N", "4096", "-E"])
             .arg("nodiscard,lazy_itable_init=0,lazy_journal_init=0")
@@ -354,10 +363,14 @@ impl Disk {
         // then the next one is taken. The disk itself lost nothing by that.
         let mut tries = 0;
         loop {
-            let device = self.plugs_in()?;
-            match self.mounts(&device) {
+            let mounted = self.plugs_in().and_then(|device| self.mounts(&device));
+            match mounted {
                 Ok(()) => break,
-                Err(error) if tries < 5 && error.raw_os_error() == Some(libc::EIO) => {
+                Err(error)
+                    if tries < 5
+                        && (error.raw_os_error() == Some(libc::EIO)
+                            || error.kind() == io::ErrorKind::TimedOut) =>
+                {
                     tries += 1;
                     self.goes()?;
                 }
@@ -458,8 +471,13 @@ impl Disk {
             about.join("pid").exists() && size.trim() == (SIZE / SECTOR).to_string()
         };
         while !is_there() {
-            if began.elapsed() > Duration::from_secs(10) {
-                return Err(io::Error::other("the device does not begin"));
+            let is_over = self
+                .plugged
+                .as_ref()
+                .is_some_and(|it| it.does.is_finished());
+            if is_over || began.elapsed() > Duration::from_secs(5) {
+                let why = format!("the device does not begin, given up by the kernel: {is_over}");
+                return Err(io::Error::new(io::ErrorKind::TimedOut, why));
             }
             std::thread::sleep(Duration::from_micros(200));
         }

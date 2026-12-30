@@ -792,7 +792,7 @@ impl Lab {
                 };
                 let (mut disk, proven) = back.join().map_err(|_| "a disk went wrong")?;
                 self.tally.torn += std::mem::take(&mut disk.torn);
-                match proven.map_err(|error| format!("server {on}: {error}"))? {
+                match proven.map_err(|error| format!("the lab is wrong: server {on}: {error}"))? {
                     Proven::Forgot => self.tally.forgot += 1,
                     Proven::Kept => self.tally.kept += 1,
                 }

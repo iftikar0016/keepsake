@@ -40,6 +40,7 @@ sed -n 's/^virtax-try: /  /p' "$said"
 commit=${COMMIT:-$(git -C "$tree" rev-parse --short HEAD 2> /dev/null || echo unknown)}
 line=$(sed -n "s/^virtax-lab: {/{\"date\":\"$(date -u +%FT%TZ)\",\"commit\":\"$commit\",\"mistake\":\"$mistake\",/p" "$said")
 [ -z "$line" ] || echo "$line" >> "$tree/proof/results/lab.jsonl"
+grep -q "^seed.*the lab is wrong" "$said" && { echo "  THE LAB ITSELF FAILED, which says nothing of the product: $(grep -m 1 "^seed" "$said")"; exit 1; }
 if [ -n "$mistake" ]; then
   [ "$came" != 0 ] && [ -n "$line" ] && { echo "  NOTICED: $(grep -m 1 "^seed" "$said")"; exit; }
   echo "  NOT NOTICED (or it did not run: see $said)"; exit
