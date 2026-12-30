@@ -145,6 +145,9 @@ async fn a_point_of_the_past_is_made_while_the_machine_runs_on_and_leaves_nothin
         (region.at, region.size, region.layers.len()),
         (0, 64 * MIB, 1)
     );
+    // A machine can be started from it: the memory is known as the one of the point's machine.
+    let started = super::super::super::one_per_place(&"m".into(), taken.memory.clone());
+    assert_eq!(started, Ok((taken.memory.clone(), Vec::new())));
     let state = three.local.state();
     assert!(state.layers[&LayerName::from("p.written")].is_whole());
     let kept = three.sides[0].storage.kept.lock().unwrap().clone();

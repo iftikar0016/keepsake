@@ -12348,6 +12348,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         regions: &[Region],
         keeping: durable::Keeping,
     ) -> anyhow::Result<HeldMachine> {
+        self.make_of(id, id, wanted, regions, keeping)
+    }
+
+    /// The same for memory that is held here as `id`'s and is machine `of`'s: its layers are named after that one.
+    fn make_of(
+        &mut self,
+        id: &MachineId,
+        of: &MachineId,
+        wanted: &Machine,
+        regions: &[Region],
+        keeping: durable::Keeping,
+    ) -> anyhow::Result<HeldMachine> {
         {
             let mut held = lock(&self.held);
             let entry = held.0.entry(id.clone()).or_default();
@@ -12363,7 +12375,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.drop_regions_gone(id);
         let memory = memory_name(id);
         for region in regions {
-            let own = MemoryLayerName::from(fresh(&id.0));
+            let own = MemoryLayerName::from(fresh(&of.0));
             let made = self
                 .parts
                 .memory

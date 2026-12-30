@@ -245,10 +245,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             layers: Vec::new(),
         };
         let mut hand = Hand::new(self, self.parts.cluster.position());
-        let held = hand.make(&copy, &bare, &[whole], durable::Keeping::Synced)?;
+        // Nobody starts a machine from a point whose newest layer is not named after the point's machine.
+        let held = hand.make_of(&copy, &found.of, &bare, &[whole], durable::Keeping::Synced)?;
         let region = held.regions.first().context("no region was made")?;
         let (memory, name) = (Arc::clone(&self.parts.memory), memory_name(&copy));
-        let (of, own) = (region.name.clone(), MemoryLayerName::from(fresh(&copy.0)));
+        let (of, own) = (
+            region.name.clone(),
+            MemoryLayerName::from(fresh(&found.of.0)),
+        );
         let frozen = blocking(move || {
             fill(&*memory, &name, &file)?;
             for (at, bytes) in more {
