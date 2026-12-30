@@ -1232,6 +1232,8 @@ impl Lab {
         let mut others: Vec<usize> = self.three.into_iter().filter(|on| *on != one).collect();
         let leaving = others.swap_remove(exchange.dice.below(others.len() as u64) as usize);
         exchange.lost &= matches!(self.stages[leaving], Stage::Up) && self.is_up(leaving);
+        // A second disk that is lost before the first one's keeper has a copy again is more than three keepers can bear.
+        exchange.lost &= self.can_do_without(leaving);
         if exchange.lost {
             let gone = self.loses(leaving);
             self.stages[leaving] = Stage::Gone(gone);
