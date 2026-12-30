@@ -585,7 +585,15 @@ fn trouble(outside: &Outside, time: Duration, dice: &mut Dice) {
 }
 
 fn outside(directory: &std::path::Path, checked: &Arc<AtomicU64>) -> Arc<Outside> {
-    let keepers = (0..3).map(|_| {
+    outside_with(3, directory, checked)
+}
+
+fn outside_with(
+    keepers: usize,
+    directory: &std::path::Path,
+    checked: &Arc<AtomicU64>,
+) -> Arc<Outside> {
+    let keepers = (0..keepers).map(|_| {
         StandIn::start("127.0.0.1:0", directory, false, check(checked.clone())).expect("a stand-in")
     });
     Arc::new(Outside {
@@ -856,6 +864,64 @@ fn nothing_is_let_go_while_only_one_keeper_answers() {
     slow(0..1, 0);
     until(&|| saver.now().confirmed > after.taken + 10 && lock(&outside.heard).len() > heard);
     slow(0..2, 0);
+    drop(saver);
+    running.stops();
+    nothing_wrong(&outside);
+}
+
+/// A keeper that listens and writes nothing down, since its disk is full, has nothing: it never counts as the one that comes, and
+/// is said to be behind as one of the three.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn one_that_only_listens_does_not_follow_and_never_becomes_a_keeper() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside_with(4, directory.path(), &Arc::default());
+    let keepers = &outside.keepers;
+    let (mut running, subject) = Running::new(None, None, &outside, 61);
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, &keepers[..3])).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    let until = |what: &dyn Fn(&proto::KeptNow) -> bool| {
+        let until = Instant::now() + 2 * SOON;
+        while !what(&saver.now()) {
+            assert!(Instant::now() < until, "{:?}", saver.now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until(&|now| now.follow == ["k0", "k1", "k2"]);
+    keepers[2..].iter().for_each(|it| it.mute.store(true, Ordering::Release));
+    let coming = Some(proto::Keeper {
+        name: "k3".into(),
+        at: keepers[3].at.clone(),
+    });
+    let asked = proto::ReplaceRequest {
+        leaving: "k2".into(),
+        coming,
+        give_up: false,
+    };
+    saver.replace(asked.clone()).expect("it begins");
+    assert!(keepers[3].waits_for(1, SOON), "it got a copy");
+    std::thread::sleep(Duration::from_secs(3));
+    let now = saver.now();
+    assert_eq!(now.keepers, ["k0", "k1", "k2"]);
+    assert_eq!((now.coming.as_deref(), &now.follow[..]), (Some("k3"), &["k0", "k1"].map(String::from)[..]));
+    // There is room again.
+    keepers[3].mute.store(false, Ordering::Release);
+    keepers[3].cut();
+    until(&|now| now.keepers == ["k0", "k1", "k3"]);
+    // It counts from now on, and the one that left does not.
+    keepers[2].mute.store(false, Ordering::Release);
+    keepers[0].slow_ms.store(4_000, Ordering::Release);
+    let from = saver.now().confirmed;
+    until(&|now| now.confirmed > from + 20);
+    keepers[3].mute.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(200));
+    let from = saver.now().confirmed;
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(saver.now().confirmed <= from + 2, "k1 alone is not enough");
+    keepers[0].slow_ms.store(0, Ordering::Release);
+    keepers[3].mute.store(false, Ordering::Release);
+    until(&|now| now.confirmed > from + 20);
     drop(saver);
     running.stops();
     nothing_wrong(&outside);

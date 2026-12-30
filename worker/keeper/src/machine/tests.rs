@@ -91,7 +91,7 @@ fn a_machine(dir: &Path, fails: &Arc<AtomicBool>) -> Arc<Machine> {
     let place = Arc::new(Failing(Dir::new(dir.to_owned()).unwrap(), fails.clone()));
     let store = Store::read(place.clone()).unwrap().unwrap_or_else(|| {
         let about = serde_json::json!({
-            "machine": "m", "token": "t", "keepers": [], "term": 1, "to": "a", "ended": false,
+            "machine": "m", "token": "t", "keepers":{"keepers":[]}, "term": 1, "to": "a", "ended": false,
             "said": Shape::default(), "shape": Shape::default(), "turn": 0, "laid": null,
         });
         let about: About = serde_json::from_value(about).unwrap();

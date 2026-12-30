@@ -39,6 +39,9 @@ const THIRD: Duration = Duration::from_millis(300);
 const PATIENCE: Duration = Duration::from_secs(2);
 /// For so long a keeper that comes has to follow the machine as well as others before its word may count.
 const FOLLOWS: Duration = Duration::from_secs(1);
+/// One that has less than the others and says nothing new for so long does not follow: its disk is full, say, and it only
+/// listens.
+const STUCK: Duration = Duration::from_secs(1);
 /// How many of the last saves the figures are about.
 const LAST: usize = 1000;
 
@@ -66,8 +69,9 @@ struct Link {
     told: (u64, u64),
     wrote: (u64, u64),
     stage: Stage,
-    /// The newest save the keeper said it has on its disk.
+    /// The newest save the keeper said it has on its disk, and when it said so.
     have: Option<u64>,
+    said: Instant,
     /// The next save to send.
     next: u64,
     /// The connection, to cut it when it is over.
@@ -85,6 +89,7 @@ impl Link {
             wrote: (0, 0),
             stage: Stage::Down,
             have: None,
+            said: Instant::now(),
             next: 0,
             stream: None,
             ended: false,
@@ -163,6 +168,12 @@ impl Talk {
         links.find(|link| link.keeper.name == name)
     }
 
+    /// Whether it has the machine whole, and each save soon after it was taken. That it was sent them is not enough.
+    fn follows(&self, link: &Link) -> bool {
+        let newest = |have| have >= self.confirmed || link.said.elapsed() < STUCK;
+        link.stage == Stage::Whole && link.have.is_some_and(newest)
+    }
+
     /// The save that this keeper has.
     fn have(&self, name: &str) -> u64 {
         self.link(name).and_then(|link| link.have).unwrap_or(0)
@@ -199,7 +210,7 @@ impl Talk {
         }
         let follows = self.coming.as_ref().is_some_and(|coming| {
             let link = self.link(&coming.keeper.name);
-            link.is_some_and(|link| link.stage == Stage::Whole && self.behind(link) <= HEAVY)
+            link.is_some_and(|link| self.follows(link) && self.behind(link) <= HEAVY)
         });
         let Some(coming) = &mut self.coming else {
             return false;
@@ -748,7 +759,7 @@ impl Links {
             safe_p50_us,
             safe_p99_us,
             bytes: talk.bytes,
-            follow: those(&|link| link.stage == Stage::Whole),
+            follow: those(&|link| talk.follows(link)),
             keepers: talk.settled.clone(),
             coming: coming.map(|keeper| keeper.name.clone()),
             copying: those(&|link| matches!(link.stage, Stage::Copying | Stage::Closing(_))),
@@ -763,7 +774,8 @@ impl Links {
     /// Keeper `index` has every save up to `save` on its disk.
     fn has(&self, index: usize, save: u64) {
         let mut talk = lock(&self.talk);
-        talk.links[index].have = Some(save);
+        let link = &mut talk.links[index];
+        (link.have, link.said) = (Some(save), Instant::now());
         self.moves_on(talk);
     }
 

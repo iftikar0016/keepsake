@@ -137,6 +137,8 @@ impl Keepers {
                 };
                 self.claimed(saves, at)
             }
+            // The other two have it still.
+            Ask::Leave { .. } => Answer::Dropped,
             Ask::Drop { machine } => {
                 has.machines.remove(&machine);
                 let let_go = self
@@ -187,7 +189,7 @@ impl Keepers {
             at,
             dir: self.dir.display().to_string(),
             token: begun.token,
-            keepers: begun.keepers,
+            keepers: virtax_keeper::wire::Set::of(&begun.keepers),
         }
     }
 
@@ -243,6 +245,7 @@ struct Side {
     keeper: PathBuf,
     memory: FakeMemory,
     directory: PathBuf,
+    replaced_after: Option<Duration>,
     shared: Option<Arc<Shared<Local, FakeProcesses>>>,
     working: Option<(
         CancellationToken,
@@ -284,6 +287,7 @@ impl Side {
         })
         .unwrap()
         .with_keeper(self.keeper.clone())
+        .with_replaced_after(self.replaced_after)
         .with_node_key(toml::Value::from("a node key").try_into().unwrap());
         self.shared = Some(Arc::clone(&worker.shared));
         self.working = Some((stop.clone(), tokio::spawn(worker.work(stop))));
@@ -373,6 +377,10 @@ struct Three {
 impl Three {
     /// Three workers, the first with machine "m" running on it.
     async fn new() -> Self {
+        Self::replacing_after(None).await
+    }
+
+    async fn replacing_after(replaced_after: Option<Duration>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -409,6 +417,7 @@ impl Three {
                 keeper: keepers.serve(node),
                 memory: FakeMemory::default(),
                 directory: own,
+                replaced_after,
                 shared: None,
                 working: None,
             };
@@ -463,7 +472,11 @@ impl Three {
     }
 
     async fn protected() -> Self {
-        let three = Self::new().await;
+        Self::new().await.is_protected().await
+    }
+
+    async fn is_protected(self) -> Self {
+        let three = self;
         three.protect();
         three
             .until("it is protected", |three| three.term() > 0)
@@ -1964,4 +1977,78 @@ async fn a_protected_machine_whose_vmm_does_not_say_so_for_a_while_is_neither_be
         }
         three.end().await;
     }
+}
+
+#[tokio::test]
+async fn a_keeper_away_for_too_long_is_exchanged_for_the_one_the_cluster_chooses() {
+    let after = Duration::from_millis(1500);
+    let three = Three::replacing_after(Some(after)).await.is_protected().await;
+    let starts = &three.sides[0].processes.starts;
+    let away = |who: &[&str]| {
+        *starts.away.lock().unwrap() = who.iter().map(|it| String::from(*it)).collect();
+        let shared = three.sides[0].shared.as_ref().unwrap();
+        shared.look_at_once(&"m".into());
+    };
+    let kept = |three: &Three| three.m().protected.unwrap();
+    // Back in time, it stays.
+    away(&["worker-2"]);
+    tokio::time::sleep(after / 2).await;
+    away(&[]);
+    tokio::time::sleep(after).await;
+    assert_eq!(kept(&three).leaving, None);
+    let since = Instant::now();
+    away(&["worker-2"]);
+    three
+        .until("another one is to take its place", |three| {
+            kept(three).leaving == Some("worker-2".into())
+        })
+        .await;
+    assert!(since.elapsed() >= after);
+    assert_eq!(starts.exchange.lock().unwrap().1, 0, "there is none yet");
+
+    let comes = |who: &str| {
+        three.change(|m| m.protected.as_mut().unwrap().coming = Some(who.into()));
+    };
+    let asked = |three: &Three| {
+        let exchange = three.sides[0].processes.starts.exchange.lock().unwrap();
+        exchange.0.clone()
+    };
+    let pair = |who: &str| Some((String::from("worker-2"), String::from(who)));
+    comes("worker-8");
+    three
+        .until("its vmm gives it a copy", |three| asked(three) == pair("worker-8"))
+        .await;
+    // That one never comes: it is given up, and the next one is asked.
+    three
+        .until("it is given up", |three| {
+            kept(three).coming.is_none() && asked(three).is_none()
+        })
+        .await;
+    comes("worker-9");
+    three
+        .until("its vmm gives it a copy", |three| asked(three) == pair("worker-9"))
+        .await;
+    let before = kept(&three);
+    assert_eq!(before.keepers, NODES.map(NodeName::from), "until it counts");
+    assert_eq!(before.term, 1);
+    starts.exchange.lock().unwrap().2 = true;
+    three
+        .until("the cluster has the three it has now", |three| {
+            kept(three).keepers == ["worker-0", "worker-1", "worker-9"].map(NodeName::from)
+        })
+        .await;
+    // The one that left forgets the machine, and has nobody else forget it. The machine is protected all the while.
+    three
+        .until("its keeper has nothing of it", |three| {
+            let asked = &three.keepers.has.lock().unwrap().asked;
+            asked.iter().any(|(node, ask)| {
+                node == "worker-2" && matches!(ask, Ask::Leave { machine } if machine == "m")
+            })
+        })
+        .await;
+    let drops = |ask: &(String, Ask)| matches!(ask.1, Ask::Drop { .. });
+    assert!(!three.keepers.has.lock().unwrap().asked.iter().any(drops));
+    assert_eq!(kept(&three).term, 1);
+    three.never_booted();
+    three.end().await;
 }
