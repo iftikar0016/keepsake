@@ -1281,6 +1281,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 goes_on: None,
                 pace: None,
                 node_key: self.shared.node_key(),
+                looks_at: 0,
             }),
         };
         // Written down first: from here on the machine's volumes may lack what it wrote.
@@ -1662,6 +1663,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }),
             pace: None,
             node_key: self.shared.node_key(),
+            looks_at: 0,
         })
     }
 
