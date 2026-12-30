@@ -27,7 +27,8 @@ for ssh, (name, at) in servers.items():
     print(ssh, name, at)
 P
 )
-runs=$(while read -r ssh name _; do [ "$name" = - ] || ssh -n -o BatchMode=yes "$ssh" "pgrep -x virtax-vmm > /dev/null && echo $name || true"; done <<< "$servers")
+# A monitor that has memory runs a machine. The worker always keeps a few more ready, which have none.
+runs=$(while read -r ssh name _; do [ "$name" = - ] || ssh -n -o BatchMode=yes "$ssh" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q virtax-memory && echo $name && break; done; true'"; done <<< "$servers")
 [ -z "$runs" ] || { echo "machines run on $(paste -sd' ' <<< "$runs"): stop them first (vx machine stop), and start them again afterwards" >&2; exit 1; }
 there() { # there NAME AT: on a server, in the directory with the programs. Only what is installed already is replaced.
   set -Eeuo pipefail; local program units=()
