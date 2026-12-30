@@ -368,6 +368,11 @@ impl Vm {
         kept.tries()
     }
 
+    /// Fails while an attempt is under way.
+    pub fn undisturbed(&self) -> anyhow::Result<()> {
+        lock(&self.saver).as_ref().map_or(Ok(()), Saver::undisturbed)
+    }
+
     /// Says whether what the machine says is held back for long: whoever waits for init to answer is to go on waiting.
     pub fn is_silent(&self, silent: bool) {
         self.paused.send_replace(silent);

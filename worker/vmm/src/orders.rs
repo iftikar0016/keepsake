@@ -2563,6 +2563,8 @@ impl vmm_server::Vmm for Orders {
                 Holding::Busy(held) if !held.ending => match &held.vm {
                     // Only what is in a confirmed save is written ahead.
                     Some(vm) if vm.kept_now().is_some_and(|now| now.confirmed > 0) => {
+                        vm.undisturbed()
+                            .map_err(|error| Status::unavailable(format!("{error:#}")))?;
                         vm.kept_devices()
                     }
                     _ => Vec::new(),

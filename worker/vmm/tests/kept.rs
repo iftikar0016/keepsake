@@ -564,7 +564,11 @@ impl Try {
     }
 
     async fn kept_now(&self, monitor: &mut Monitor) -> KeptNow {
-        let answer = monitor.client.holding(HoldingRequest::default()).await;
+        self.kept_by(&mut monitor.client).await
+    }
+
+    async fn kept_by(&self, client: &mut VmmClient<Channel>) -> KeptNow {
+        let answer = client.holding(HoldingRequest::default()).await;
         let Some(holding_answer::Holding::Busy(busy)) = answer.unwrap().into_inner().holding else {
             panic!("the monitor has no machine");
         };
@@ -1990,6 +1994,7 @@ impl Try {
         connection.goes_on("its boot").await;
         trial.protect(&mut monitor, 0).await;
         trial.goes_on("it was protected").await;
+        trial.keep_up(&mut monitor, &[0, 1, 2]).await;
         (trial, monitor, connection)
     }
 
@@ -2147,16 +2152,12 @@ enum Cut {
     Monitor,
     /// Its server is gone: the monitor and the keeper beside it.
     Server,
-    /// One of its keepers is killed, and comes back.
+    /// Another keeper is gone.
     Keeper,
     /// Whoever asked for the attempt goes away, as a worker does that dies.
     Caller,
-    /// It is told to hand the machine over, and another server claims it whatever it says.
-    HandOver,
-    /// It is to be stopped.
-    Stop,
-    /// Somebody wants it protected no more, or with another keeper, and gets a no.
-    Asked,
+    /// Another server claims the machine.
+    Claimed,
 }
 
 /// Cut off at any moment, also as its one save is on its way, an attempt is there with all it did or with nothing, and what
@@ -2165,18 +2166,10 @@ enum Cut {
 #[ignore = "as the one before"]
 async fn wherever_it_is_cut_off_an_attempt_is_there_whole_or_never_was() {
     use machine::attempted::Outcome;
-    let rounds = std::env::var("VIRTAX_TRY_ROUNDS").map_or(105, |rounds| rounds.parse().unwrap());
+    let rounds = std::env::var("VIRTAX_TRY_ROUNDS").map_or(100, |rounds| rounds.parse().unwrap());
     let (mut trial, mut monitor, connection) = Try::that_attempts(256 << 20).await;
-    let another = trial.another();
     let whole = "for i in 1 2 3 4 5 6 7 8; do cat /part$i; done | sort -u; dd if=/dev/vda bs=512 skip=8192 count=1 | head -n 1";
-    let mut dice = 0x9e37_79b9_7f4a_7c15u64;
-    let mut roll = move |most: u64| {
-        dice ^= dice << 13;
-        dice ^= dice >> 7;
-        dice ^= dice << 17;
-        dice % most
-    };
-    let does = |round: usize| {
+    let does = |round: u64| {
         format!(
             "for i in 1 2 3 4; do echo {round} > /part$i; done; sleep 0.05; echo {round} > /line; dd if=/line of=/dev/vda bs=512 seek=8192 conv=sync; dd if=/dev/urandom of=/some bs=1M count=8; sleep 0.05; for i in 5 6 7 8; do echo {round} > /part$i; done"
         )
@@ -2189,134 +2182,242 @@ async fn wherever_it_is_cut_off_an_attempt_is_there_whole_or_never_was() {
         takes = began.elapsed();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let (mut on, mut there, mut told) = (0, 0, [0; 4]);
-    let mut seen: std::collections::BTreeMap<String, u32> = Default::default();
+    let (mut on, mut there) = (0, 0);
+    let mut seen = std::collections::BTreeMap::<String, u32>::new();
     for round in 1..=rounds {
-        let cut = [
+        let cuts = [
             Cut::Monitor,
             Cut::Server,
             Cut::Keeper,
             Cut::Caller,
-            Cut::HandOver,
-            Cut::Stop,
-            Cut::Asked,
-        ][round % 7];
+            Cut::Claimed,
+        ];
+        let cut = cuts[round as usize % cuts.len()];
         // Half of them about when it ends.
-        let at = match round / 7 % 2 {
-            0 => takes.mul_f64(roll(1000) as f64 / 1000.0),
-            _ => takes.mul_f64(0.85 + roll(300) as f64 / 1000.0),
+        let at = match round / 5 % 2 {
+            0 => takes.mul_f64((round * 37 % 100) as f64 / 100.0),
+            _ => takes.mul_f64(0.85 + (round * 37 % 60) as f64 / 200.0),
         };
-        let (name, after) = (format!("cut-{round}"), format!("round {round}, {cut:?} after {at:?}"));
+        let (name, after) = (
+            format!("cut-{round}"),
+            format!("round {round}, {cut:?} after {at:?}"),
+        );
         let before = runs(&monitor, whole).await.unwrap();
-        let mut asked = Box::pin(attempts(&monitor, &does(round), &name, 20));
-        let mut said = tokio::time::timeout(at, &mut asked).await.ok();
-        let mut client = monitor.client.clone();
-        let pid = i32::try_from(monitor.program.0.id()).unwrap();
-        // SAFETY: a plain system call, on programs of this test that nobody has waited for.
-        let kill = |pid: i32| assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-        let mut stopped = false;
-        match cut {
-            Cut::Monitor => kill(pid),
-            Cut::Server => {
-                kill(pid);
-                trial.keepers[on].dies();
-            }
-            Cut::Keeper => {
-                trial.keepers[(on + 1) % 3].dies();
-            }
-            Cut::Caller => {}
-            Cut::HandOver => {
-                let handed = client.hand_over(HandOverRequest {}).await;
-                assert!(said.is_some() || handed.is_err() || cut == Cut::HandOver);
-                let to = (on + 1) % 3;
-                let keeper = trial.keeper(to);
-                let _ = tokio::task::block_in_place(|| keeper.claim(NAME, None, WITHIN)).unwrap();
-            }
-            Cut::Stop => stopped = client.stop(StopRequest { grace: None }).await.is_ok(),
-            Cut::Asked => {
-                let coming = &trial.named[another];
-                let replace = ReplaceRequest {
-                    leaving: trial.named[(on + 1) % 3].name.clone(),
-                    coming: Some(Keeper {
-                        name: coming.name.clone(),
-                        at: coming.at.clone(),
-                    }),
-                    give_up: false,
-                };
-                // Over just before: then neither is refused for it, and both are undone.
-                if said.is_none() {
-                    let refused = client.replace(replace.clone()).await;
-                    let refused = refused.map(drop).and(
-                        client.unprotect(UnprotectRequest {}).await.map(drop),
-                    );
-                    let over = tokio::time::timeout(Duration::ZERO, &mut asked).await;
-                    match refused {
-                        Err(status) => assert!(status.message().contains("attempt"), "{status}"),
-                        Ok(()) => assert!(over.is_ok(), "{after}: it was done meanwhile"),
-                    }
-                    said = over.ok();
-                    // Once it is over it is given.
+        let (command, to) = (does(round), (on + 1) % 3);
+        let said = {
+            let asked = attempts(&monitor, &command, &name, 20);
+            tokio::pin!(asked);
+            let early = tokio::time::timeout(at, &mut asked).await.ok();
+            // SAFETY: a plain system call, on programs of this test that nobody has waited for.
+            let kill = |program: &Program| unsafe {
+                libc::kill(program.0.id() as i32, libc::SIGKILL);
+            };
+            match cut {
+                Cut::Monitor => kill(&monitor.program),
+                Cut::Server => {
+                    kill(&monitor.program);
+                    kill(&trial.keepers[on]);
+                }
+                Cut::Keeper => kill(&trial.keepers[to]),
+                Cut::Caller => {}
+                Cut::Claimed => {
+                    let keeper = trial.keeper(to);
+                    tokio::task::block_in_place(|| keeper.claim(NAME, None, WITHIN)).unwrap();
                 }
             }
-        }
-        if cut == Cut::Caller {
-            drop(asked);
-        } else if said.is_none() {
-            said = Some(asked.await);
-        } else {
-            drop(asked);
-        }
-        // Whether its monitor lives on.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let lives = monitor.program.0.try_wait().unwrap().is_none() && !stopped;
-        if matches!(cut, Cut::Server) {
-            trial.keepers[on] = trial.start_keeper(on);
-            trial.keeper_is_up(on);
-        }
-        if !lives {
-            on = (on + 1) % 3;
-            if stopped {
-                break;
+            match early {
+                Some(said) => Some(said),
+                None if cut == Cut::Caller => None,
+                None => Some(asked.await),
             }
-            monitor = trial.goes_back(monitor, on, &after).await;
+        };
+        // Whether its monitor lives on: one that ends takes a while to be gone.
+        let since = Instant::now();
+        while monitor.program.0.try_wait().unwrap().is_none() && since.elapsed() < WITHIN / 20 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if monitor.program.0.try_wait().unwrap().is_some() {
+            monitor = trial.goes_back(monitor, to, &after).await;
+            let was = std::mem::replace(&mut on, to);
+            if cut == Cut::Server {
+                trial.keepers[was] = trial.start_keeper(was);
+                trial.keeper_is_up(was);
+            }
+        }
+        if cut == Cut::Keeper {
+            trial.keepers[to] = trial.start_keeper(to);
+            trial.keeper_is_up(to);
         }
         trial.goes_on(&after).await;
         connection.goes_on(&after).await;
-        if cut == Cut::Keeper {
-            let gone = (0..3).find(|at| trial.keepers[*at].0.try_wait().unwrap().is_some());
-            let gone = gone.expect("a keeper was killed");
-            trial.keepers[gone] = trial.start_keeper(gone);
-            trial.keeper_is_up(gone);
-        }
         let now = runs(&monitor, whole).await.unwrap();
         let counts = knows(&monitor, &name).await;
         let new = format!("{round}\n{round}");
         assert_eq!(now, if counts { new } else { before }, "{after}: {said:?}");
-        let word = match &said {
-            None => "nobody asked".to_owned(),
+        let word = match said {
+            None => "nobody to tell".to_owned(),
             Some(Err(_)) => "no word".to_owned(),
             Some(Ok(said)) => {
-                if said.outcome() != Outcome::Unknown {
-                    let true_word = (said.outcome() == Outcome::Counts) == counts;
-                    assert!(true_word, "{after}: told {said:?}, and it is not so");
-                }
-                format!("{:?}", said.outcome())
+                let is_true = match said.outcome() {
+                    Outcome::Unknown => true,
+                    Outcome::Counts => counts,
+                    Outcome::Failed => !counts,
+                };
+                assert!(is_true, "{after}: told {said:?}, and it is not so");
+                format!("told {:?}", said.outcome())
             }
         };
-        told[usize::from(counts)] += 1;
-        there += u32::from(counts);
-        *seen
-            .entry(format!("{cut:?}: {word}, there: {counts}"))
-            .or_default() += 1;
+        there += u64::from(counts);
+        let is = if counts { "it is there" } else { "it never was" };
+        *seen.entry(format!("{cut:?}, {word}: {is}")).or_default() += 1;
         trial.keep_up(&mut monitor, &[0, 1, 2]).await;
     }
     for (what, times) in &seen {
-        println!("virtax-try:   {what}: {times} times");
+        println!("virtax-try:   {times} times {what}");
     }
     println!(
-        "virtax-try: {rounds} attempts were cut off somewhere: {there} are there whole, the others never were"
+        "virtax-try: {rounds} attempts were cut off: {there} are there whole, the others never were, and every word on them was true"
     );
-    assert!(there > 0 && there < rounds as u32, "each is to be seen");
+    assert!(there > 0 && there < rounds, "each is to be seen");
     connection.close();
+    drop(monitor.program);
+}
+
+/// While an attempt is under way nobody gets another save of the machine, other keepers for it, or an end of its protection,
+/// and the attempt is none the worse for it. Stopped, the machine is the one before it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the one before"]
+async fn nobody_gets_a_save_while_an_attempt_is_under_way() {
+    use machine::attempted::Outcome;
+    let (mut trial, mut monitor, connection) = Try::that_attempts(256 << 20).await;
+    let another = trial.another();
+    runs(&monitor, "echo before > /n").await.unwrap();
+    let mut client = monitor.client.clone();
+    let coming = &trial.named[another];
+    let replace = ReplaceRequest {
+        leaving: trial.named[2].name.clone(),
+        coming: Some(Keeper {
+            name: coming.name.clone(),
+            at: coming.at.clone(),
+        }),
+        give_up: false,
+    };
+    {
+        let asked = attempts(&monitor, "echo one > /n; sleep 2", "asked", 20);
+        tokio::pin!(asked);
+        let early = tokio::time::timeout(Duration::from_millis(400), &mut asked).await;
+        assert!(early.is_err(), "{early:?}");
+        let taken = trial.kept_by(&mut client).await.taken;
+        let second = attempts(&monitor, "true", "second", 20).await.map(drop);
+        for refused in [
+            second,
+            client.replace(replace).await.map(drop),
+            client.hand_over(HandOverRequest {}).await.map(drop),
+            client.unprotect(UnprotectRequest {}).await.map(drop),
+        ] {
+            let refused = refused.expect_err("an attempt is under way");
+            assert!(refused.message().contains("attempt"), "{refused}");
+        }
+        let now = trial.kept_by(&mut client).await;
+        assert_eq!((now.taken, now.confirmed), (taken, taken), "a save was taken");
+        let said = asked.await.unwrap();
+        assert_eq!(said.outcome(), Outcome::Counts, "{said:?}");
+    }
+    trial.goes_on("others asked for saves").await;
+    connection.goes_on("others asked for saves").await;
+    assert_eq!(runs(&monitor, "cat /n").await.unwrap(), "one");
+    // A keeper that lost everything gets no copy of what is only attempted: it waits.
+    {
+        let asked = attempts(&monitor, "echo two > /n; sleep 1; false", "lost", 20);
+        tokio::pin!(asked);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut asked).await;
+        assert!(early.is_err(), "{early:?}");
+        trial.keepers[2] = Program(Command::new("true").spawn().unwrap());
+        let home = trial.dir.path().join(&trial.named[2].name);
+        std::fs::remove_dir_all(home.join("data")).unwrap();
+        trial.keepers[2] = trial.start_keeper(2);
+        trial.keeper_is_up(2);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = trial.kept_by(&mut client).await;
+        assert_eq!(now.whole.len(), 2, "it got a copy: {now:?}");
+        let state = trial.keeper(2).state().unwrap();
+        println!("virtax-try: the keeper that lost everything has {state:?}");
+        let said = asked.await.unwrap();
+        assert_eq!(said.outcome(), Outcome::Failed, "{said:?}");
+    }
+    monitor = trial.goes_back(monitor, 0, "it failed").await;
+    trial.goes_on("a keeper lost everything").await;
+    trial.keep_up(&mut monitor, &[0, 1, 2]).await;
+    assert_eq!(runs(&monitor, "cat /n").await.unwrap(), "one");
+    // Stopped, or powered off by itself, it ends with nothing of the attempt.
+    let mut client = monitor.client.clone();
+    let stopped = {
+        let asked = attempts(&monitor, "echo three > /n; sleep 9", "stopped", 20);
+        tokio::pin!(asked);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut asked).await;
+        assert!(early.is_err(), "{early:?}");
+        let stops = client.stop(StopRequest { grace: None });
+        tokio::join!(asked, stops)
+    };
+    if let Ok(said) = &stopped.0 {
+        assert_eq!(said.outcome(), Outcome::Failed, "{said:?}");
+        assert!(said.why.contains("stopped"), "{said:?}");
+    }
+    assert!(stopped.1.is_err(), "its monitor says that it ended well");
+    monitor = trial.goes_back(monitor, 1, "a stop").await;
+    trial.goes_on("a stop").await;
+    connection.goes_on("a stop").await;
+    assert_eq!(runs(&monitor, "cat /n").await.unwrap(), "one");
+    connection.close();
+    drop(monitor.program);
+}
+
+/// What one save cannot have fails, and says why, instead of being cut in two or waiting for ever. What it can have counts,
+/// however large.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the one before, and needs 16 GB of memory"]
+async fn an_attempt_that_changes_too_much_fails_and_says_why() {
+    use machine::attempted::Outcome;
+    let (mut trial, mut monitor, connection) = Try::that_attempts(3 << 30).await;
+    // Whoever asks a machine that says nothing for a minute asks again only after another one: see `callers`.
+    connection.close();
+    runs(&monitor, "echo before > /n").await.unwrap();
+    let writes = "for by in $(seq 200 | tr '\\n' ' '); do dd if=/dev/zero of=/dev/vda bs=$((by * 4096)) seek=1 count=$((1500 / by)) oflag=direct || exit 9; done";
+    for (round, (command, why)) in [
+        ("dd if=/dev/urandom of=/big bs=1M count=1300", "more than one save"),
+        (writes, "more than one save"),
+        ("dd if=/dev/urandom of=/big bs=1M count=100", ""),
+        ("dd if=/dev/urandom of=/big bs=1M count=800", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let command = format!("echo {round} > /n; {command}");
+        let began = Instant::now();
+        let said = attempts(&monitor, &command, &format!("large-{round}"), 60).await;
+        let said = said.unwrap_or_else(|error| panic!("{error}\n{}", trial.logs()));
+        println!(
+            "virtax-try: {:?} after {:.1?}: {}; {}",
+            said.outcome(),
+            began.elapsed(),
+            said.why,
+            String::from_utf8_lossy(&said.errors).lines().last().unwrap_or_default()
+        );
+        assert!(said.why.contains(why), "{said:?}");
+        let there = if why.is_empty() {
+            assert_eq!(said.outcome(), Outcome::Counts, "{said:?}");
+            let now = trial.kept_by(&mut monitor.client).await;
+            println!("virtax-try:   {now:?}");
+            monitor.program.dies();
+            round.to_string()
+        } else {
+            assert_eq!(said.outcome(), Outcome::Failed, "{said:?}");
+            "before".to_owned()
+        };
+        monitor = trial.goes_back(monitor, (round + 1) % 3, &command).await;
+        trial.goes_on(&command).await;
+        assert_eq!(runs(&monitor, "cat /n").await.unwrap(), there);
+        trial.keep_up(&mut monitor, &[0, 1, 2]).await;
+    }
     drop(monitor.program);
 }
