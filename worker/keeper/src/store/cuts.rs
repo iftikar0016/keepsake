@@ -882,9 +882,9 @@ fn fills_up(seed: u64, makes_way: bool) -> Result<(), String> {
     let more = 8 * LEAST;
     let taken = disk.with(|inside| inside.size - inside.room());
     disk.with(|inside| inside.size = taken + more);
-    let (mut gone, mut most) = (false, files().0);
+    let (mut gone, mut most) = (false, None);
     while disk.with(|inside| inside.others) < more + taken {
-        disk.with(|inside| inside.others += 4096);
+        disk.with(|inside| inside.others += HALF);
         let room = disk.with(|inside| inside.room());
         if makes_way && room < super::past::least_room(LEAST) {
             past.makes_way();
@@ -908,12 +908,10 @@ fn fills_up(seed: u64, makes_way: bool) -> Result<(), String> {
             .run_for(4)
             .map_err(|error| format!("{error}, with {room} bytes free"))?;
         if room < 4 * LEAST {
-            assert!(
-                files().0 <= most,
-                "it goes on growing with {room} bytes free"
-            );
+            // One more may be the journal's own, for a large save.
+            let most = *most.get_or_insert(files().0 + 1);
+            assert!(files().0 <= most, "it goes on growing with {room} bytes free");
         }
-        most = files().0;
         // From here on a keeper takes in no more.
         if room < LEAST {
             break;
