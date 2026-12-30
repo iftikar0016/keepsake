@@ -699,7 +699,11 @@ async fn killed_as_it_begins_to_be_protected_it_starts_anew_or_goes_on() {
     let (mut anew, mut on) = (0, 0);
     // How long a beginning takes here, so that half of the kills are around its end.
     let mut takes = Duration::ZERO;
-    for round in 0..24u32 {
+    // On a busy computer until each way was seen, too.
+    for round in 0..72u32 {
+        if round >= 24 && anew > 2 && on > 2 {
+            break;
+        }
         trial.heard.cut_off();
         trial.heard.starts_again();
         let mut monitor = trial.up(None).await;
@@ -720,7 +724,7 @@ async fn killed_as_it_begins_to_be_protected_it_starts_anew_or_goes_on() {
             takes = began.elapsed();
         } else {
             let at = match round % 2 {
-                0 => takes * (round / 2) / 12,
+                0 => takes * (round / 2 % 12) / 12,
                 _ => takes * (90 + round) / 100,
             };
             tokio::time::sleep(at).await;
@@ -736,8 +740,10 @@ async fn killed_as_it_begins_to_be_protected_it_starts_anew_or_goes_on() {
                 monitor.program.dies();
             }
             Err(error) => {
+                // The second one: it was killed before it ever spoke to this keeper.
                 let why = format!("{error:#}");
-                assert!(why.contains("a save to go on from"), "{why}");
+                let nothing = ["a save to go on from", "its keepers are not known here yet"];
+                assert!(nothing.iter().any(|no| why.contains(no)), "{why}");
                 anew += 1;
             }
         }
