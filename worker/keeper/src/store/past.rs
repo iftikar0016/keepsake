@@ -55,8 +55,8 @@ pub fn least_room(room: u64) -> u64 {
     room.saturating_mul(2)
 }
 
-/// Returns once nobody waits for the machine's files: they need the disk more.
-pub type GivesWay = Box<dyn Fn() + Send + Sync>;
+/// Returns once nobody waits for the machine's files, who need the disk more, or once what it is given says that it is over.
+pub type GivesWay = Box<dyn Fn(&dyn Fn() -> bool) + Send + Sync>;
 
 /// Where a save is, and what is asked of it.
 #[derive(Debug, Clone, Copy)]
@@ -522,15 +522,37 @@ impl Past {
     }
 
     /// Returns when `done` of `all` is what is to be done by now of work that began then and may take so long. At once if
-    /// somebody waits for a moment of the past, or the journal has nothing left to go on with once its next part is full.
-    fn paces(&self, (began, within): (Instant, Duration), done: u64, all: u64) {
+    /// somebody waits for a moment of the past, or the journal has nothing left to go on with once its next part is full. An
+    /// error if this past is over.
+    fn paces(
+        &self,
+        turn: u64,
+        (began, within): (Instant, Duration),
+        done: u64,
+        all: u64,
+    ) -> Result<()> {
         if lock(&self.noted).asked.is_empty() {
-            (self.gives_way)();
-            if lock(&self.noted).spares.is_empty() {
+            (self.gives_way)(&|| self.is_over(turn));
+            let due = began + within.mul_f64(done as f64 / all.max(1) as f64);
+            self.rests(turn, due, |noted| {
+                noted.asked.is_empty() && !noted.spares.is_empty()
+            });
+        }
+        ensure!(!self.is_over(turn), "it was dropped");
+        Ok(())
+    }
+
+    /// Returns then, or as soon as `may` says no, or this past is over: whoever gives the machine up here waits for that, and the
+    /// machine may stand still meanwhile.
+    fn rests(&self, turn: u64, until: Instant, may: impl Fn(&Noted) -> bool) {
+        let mut noted = lock(&self.noted);
+        while !noted.stopped && noted.turn == turn && may(&noted) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return;
             }
-            let due = within.mul_f64(done as f64 / all.max(1) as f64);
-            std::thread::sleep(due.saturating_sub(began.elapsed()));
+            let waited = self.news.wait_timeout(noted, left);
+            noted = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 
@@ -563,11 +585,8 @@ impl Past {
         };
         let began = Instant::now();
         let made = blank(&*self.place, &name_of(number), half, |done| {
-            self.paces((began, within), done, half);
-            if self.is_over(turn) {
-                return Err(io::Error::other("it is dropped"));
-            }
-            Ok(())
+            let paced = self.paces(turn, (began, within), done, half);
+            paced.map_err(io::Error::other)
         });
         if made.is_err() {
             let _ = self.place.remove(&name_of(number));
@@ -611,7 +630,9 @@ impl Past {
         let copied = Mutex::new((Instant::now(), 0u64));
         let mut files = Files::copy_of(&*own, &first, &|file, at, length| {
             // To the disk at once, and with a rest: what waits to be written there makes others wait.
-            file.ahead(at, length)?;
+            if length > 0 {
+                file.ahead(at, length)?;
+            }
             let mut copied = lock(&copied);
             copied.1 += length;
             // The journal goes on meanwhile, and needs its next files more than this needs to be through.
@@ -629,8 +650,8 @@ impl Past {
             // As much of it is to be there as there is of what may be kept meanwhile.
             if rests && copied.1 as f64 / size as f64 > kept as f64 / self.most as f64 {
                 let due = copied.1 as f64 / (saved / 2.0).max(COPYING as f64);
-                let due = Duration::from_secs_f64(due);
-                std::thread::sleep(due.saturating_sub(copied.0.elapsed()));
+                let due = copied.0 + Duration::from_secs_f64(due);
+                self.rests(turn, due, |noted| noted.spares.len() >= SPARES);
             }
             if self.is_over(turn) {
                 return Err(io::Error::other("it was dropped"));
@@ -819,11 +840,12 @@ impl Past {
             from = until;
             if paced {
                 // Read is half of the work.
-                self.paces(spread, done, 2 * all);
+                self.paces(turn, spread, done, 2 * all)?;
             }
             let is_last = saves.get(from).is_none_or(|save| save.at > last);
             if !paced || is_last || size >= WAITING {
                 for (saves, read) in waiting.drain(..) {
+                    ensure!(!self.is_over(turn), "it was dropped");
                     self.lay_read(files, saves, &read)?;
                 }
                 size = 0;
@@ -833,10 +855,10 @@ impl Past {
             let regions = files.regions();
             let count = regions.len() as u64;
             for (at, region) in regions.into_iter().enumerate() {
-                self.paces(spread, count + at as u64, 2 * count);
+                self.paces(turn, spread, count + at as u64, 2 * count)?;
                 region.write_out()?;
-                ensure!(!self.is_over(turn), "it was dropped");
             }
+            ensure!(!self.is_over(turn), "it was dropped");
         }
         Ok(())
     }
@@ -872,6 +894,8 @@ impl Past {
             let mut noted = lock(&self.noted);
             let found = self.find(&noted, until)?;
             noted.asked.push_back((number, found.1.at));
+            // Whoever rests works faster now.
+            self.news.notify_all();
             found
         };
         let asks = Asks { past: self, number };

@@ -48,7 +48,8 @@ pub trait File: Send + Sync {
     fn sync(&self) -> io::Result<()>;
     fn size(&self) -> io::Result<u64>;
     /// Makes `to`, a new file of the same size, hold what this one does. After each piece it calls `step` with where that is and
-    /// how long, and gives up when that fails. What is written to this file meanwhile may be in the copy or not.
+    /// how long, and now and then with nothing, and gives up when that fails. What is written to this file meanwhile may be in
+    /// the copy or not.
     fn copy_to(&self, to: &dyn File, step: &dyn Fn(u64, u64) -> io::Result<()>) -> io::Result<()>;
     /// Where the next bytes are, from `at` on, that may not be zeros.
     fn data_from(&self, at: u64) -> io::Result<u64> {
@@ -61,6 +62,8 @@ pub trait File: Send + Sync {
 
 /// A file is copied in pieces of this size.
 const PIECE: u64 = 1 << 20;
+/// Before it is cloned it is flushed in pieces of this size.
+const FLUSHED: u64 = 16 << 20;
 
 /// [`File::copy_to`] by reading and writing. What is zeros is not written.
 pub fn copy_by_pieces(
@@ -408,7 +411,11 @@ impl File for Real {
         if let Some(fd) = to.fd() {
             // Whoever writes to this file waits while it is cloned, and that begins with flushing it: so most of that is done
             // before.
-            self.ahead(0, self.size()?)?;
+            let size = self.size()?;
+            for at in (0..size).step_by(FLUSHED as usize) {
+                self.ahead(at, FLUSHED.min(size - at))?;
+                step(at, 0)?;
+            }
             // SAFETY: a plain system call on two open files, with no memory given to it.
             if unsafe { libc::ioctl(fd, libc::FICLONE, self.file.as_raw_fd()) } == 0 {
                 return Ok(());

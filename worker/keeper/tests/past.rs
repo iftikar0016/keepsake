@@ -38,13 +38,17 @@ struct Runs {
 
 impl Runs {
     fn new(root: &std::path::Path, options: &[&str]) -> Self {
+        Self::of(root, options, Image::new(1024, 4096))
+    }
+
+    fn of(root: &std::path::Path, options: &[&str], image: Image) -> Self {
         let mut server = Server::new(root, "a", common::free_port(), options);
         server.start();
         server.wait();
         let mut it = Self {
-            stream: Self::open(&server, 1),
+            stream: Self::open(&server, 1, &image),
             server,
-            image: Image::new(1024, 4096),
+            image,
             at: At::default(),
             dice: Dice(11),
             was: Was::default(),
@@ -53,8 +57,7 @@ impl Runs {
         it
     }
 
-    fn open(server: &Server, term: u64) -> std::net::TcpStream {
-        let image = Image::new(1024, 4096);
+    fn open(server: &Server, term: u64, image: &Image) -> std::net::TcpStream {
         let open = Open {
             machine: "m".into(),
             token: "t".into(),
@@ -81,7 +84,10 @@ impl Runs {
         self.at.save += 1;
         let (at, dice) = (self.at, &mut self.dice);
         let bytes = self.image.save(at, after, after.save, 40, 8, dice);
-        self.was.lock().unwrap().insert(at.save, sums(&self.image));
+        // A large one is not compared with anything.
+        if self.image.memory.len() == 1024 * PAGE {
+            self.was.lock().unwrap().insert(at.save, sums(&self.image));
+        }
         bytes
     }
 
@@ -207,7 +213,7 @@ fn any_save_of_the_past_comes_back_byte_for_byte_while_the_machine_runs_on() {
     run.server.wait();
     let state = run.server.client().state().unwrap()[0].clone();
     assert_eq!((state.newest, state.past_since), (Some(run.at), None));
-    run.stream = Runs::open(&run.server, 1);
+    run.stream = Runs::open(&run.server, 1, &run.image);
     run.until_kept();
     run.save();
     let (at, _, dir, _held) = run.server.client().moment("m", None, WITHIN).unwrap();
@@ -258,6 +264,53 @@ fn the_past_moves_on_however_many_ask_for_moments_of_it() {
     let log = std::fs::read_to_string(run.server.dir.join("log")).unwrap();
     assert!(!log.contains("its past is dropped"), "{log}");
     assert!(took.iter().all(|took| took.len() >= 5));
+}
+
+/// Whoever gives a machine up waits until its keepers forgot it, and the machine stands still meanwhile: that takes no longer
+/// because of what is done for its past at that moment, with rests in between.
+#[test]
+fn a_machine_is_forgotten_at_once_whatever_is_done_for_its_past() {
+    let forgotten_after = |number: u64| {
+        let root = directory();
+        let mut run = if number.is_multiple_of(2) {
+            Runs::new(root.path(), &["--half-mb", "8", "--past-mb", "64"])
+        } else {
+            // It takes longest to copy this one for its past.
+            let mut image = Image::new(96 << 8, 4096);
+            for page in image.memory.chunks_mut(PAGE) {
+                page[0] = 1;
+            }
+            Runs::of(root.path(), &["--half-mb", "2", "--past-mb", "16"], image)
+        };
+        let until = Instant::now() + Duration::from_millis(70 * number);
+        while Instant::now() < until {
+            run.save();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // As the machine's monitor asks for it.
+        let ask = Ask::Forget {
+            machine: "m".into(),
+            token: "t".into(),
+            at: run.at,
+        };
+        let start = Instant::now();
+        let mut stream = common::call(&run.server.at, &says(Kind::Ask, 0, &ask)).unwrap();
+        let (head, body) = receive(&mut stream).unwrap();
+        assert_eq!(head.kind, Kind::Answer);
+        assert!(matches!(said(&body).unwrap(), Answer::Dropped));
+        start.elapsed()
+    };
+    let forgotten_after = &forgotten_after;
+    let took: Vec<_> = std::thread::scope(|scope| {
+        let some = |first: u64| (0..5).map(move |more| forgotten_after(first + 6 * more));
+        let all: Vec<_> = (0..6)
+            .map(|first| scope.spawn(move || some(first).collect::<Vec<_>>()))
+            .collect();
+        all.into_iter().flat_map(|it| it.join().unwrap()).collect()
+    });
+    println!("forgotten after {took:?}");
+    let longest = took.iter().max().unwrap();
+    assert!(*longest < Duration::from_millis(500), "{longest:?}");
 }
 
 #[test]

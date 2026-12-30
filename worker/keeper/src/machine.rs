@@ -104,10 +104,10 @@ impl Pace {
         }
     }
 
-    /// Returns once nobody waits any more, or after a while.
-    fn gives_way(&self) {
+    /// Returns once nobody waits any more, or it is over, or after a while.
+    fn gives_way(&self, is_over: &dyn Fn() -> bool) {
         let start = Instant::now();
-        while self.is_hurried() && start.elapsed() < Duration::from_secs(1) {
+        while self.is_hurried() && !is_over() && start.elapsed() < Duration::from_secs(1) {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -402,7 +402,7 @@ impl Machine {
             &place,
             known.now().journal,
             (sizes.past, sizes.room),
-            Box::new(move || gives_way.gives_way()),
+            Box::new(move |is_over| gives_way.gives_way(is_over)),
         ));
         back.free.keeps_past(past.clone());
         let machine = Arc::new(Self {
