@@ -17,7 +17,7 @@ use super::{Hand, LEFT_BEHIND, Shared, durable, fresh, lock, refused, unless_sto
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
-use crate::state::{Change, LiveLeft, Machine, Phase, Protected, State, TakeOver};
+use crate::state::{Change, Layer, LiveLeft, Machine, Phase, Protected, State, TakeOver};
 use crate::vmm::{Processes, Settles};
 use crate::waiting;
 
@@ -1316,33 +1316,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             },
         )
         .await?;
-        let is_whole = |volume: &VolumeName| {
+        // The record has the freeze, and the pool what was frozen. The state is read once for all of them.
+        let is_whole = |heard: &crate::link::Heard| {
             let state = self.parts.cluster.state();
-            let frozen = state
-                .volumes
-                .get(volume)
-                .map(|volume| volume.frozen.clone());
-            let live = heard.read(|heard| heard.frozen.get(volume).cloned());
-            frozen.is_some_and(|frozen| {
-                frozen.iter().all(|layer| {
-                    state
-                        .layers
-                        .get(layer)
-                        .is_some_and(|layer| layer.is_whole())
-                })
-            }) && live.is_none_or(|live| {
-                state
-                    .volumes
-                    .get(volume)
-                    .and_then(|volume| volume.live.as_ref())
-                    == Some(&live)
+            volumes.iter().all(|volume| {
+                let Some(known) = state.volumes.get(volume) else {
+                    return false;
+                };
+                let whole = |layer| state.layers.get(layer).is_some_and(Layer::is_whole);
+                heard.frozen.get(volume).is_none_or(|live| known.live.as_ref() == Some(live))
+                    && known.frozen.iter().all(whole)
             })
         };
         self.until_cluster(
             HOLDING,
             "what its disks have to be in the pool",
             |_| false,
-            |_| volumes.iter().all(is_whole),
+            is_whole,
         )
         .await?;
         tracing::info!(%id, disks = volumes.len(), "what the machine wrote before it was protected is frozen");

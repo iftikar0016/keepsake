@@ -134,10 +134,19 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         };
         let seen = seen.context("the machine has no vmm here")?;
         let seen = seen_by(crate::vmm::orders(&seen)).await?;
-        let (memory, tops) = tokio::try_join!(
+        // Both to their end: neither leaves anything behind then.
+        let (memory, tops) = tokio::join!(
             self.moment_memory(point, found, &dir, ordinary.memory),
             self.moment_disks(found, &dir),
-        )?;
+        );
+        let memory = memory?;
+        let tops = match tops {
+            Ok(tops) => tops,
+            Err(error) => {
+                self.give_up_copy(point).await;
+                return Err(error);
+            }
+        };
         // Nothing gives the layer up until the pool has it.
         let layers = memory.layers.clone();
         let _used = Marked::new(&self.using, layers.iter().cloned());
@@ -281,13 +290,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .get(&disk.volume)
                 .and_then(|volume| volume.frozen.last())
                 .context("the cluster names no layer for a disk of the point")?;
-            // Another worker began with it, and its server died. Its places in the pool are not known here.
+            // Whoever began with it was cut off, and may have written any part of it.
             ensure!(
                 state
                     .layers
                     .get(layer)
                     .is_none_or(|layer| layer.segments.is_empty() && !layer.is_whole()),
-                "the machine went on elsewhere while the point was made: ask for it again"
+                "its worker stopped, or its server died, while the point was made: ask for it again"
             );
             let source = Source::Written {
                 data: dir.join(format!("disk-{number}")),
