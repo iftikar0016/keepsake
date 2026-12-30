@@ -320,7 +320,10 @@ impl Monitor {
         if let Some(newest) = opened.newest
             && newest >= claimed.at
         {
+            // The answer to what it was sent last may be lost with the connection before.
+            let _one = self.streams.lock().unwrap();
             self.have[place].store(newest.save, Ordering::Release);
+            self.moves_on(world, claimed.term);
         }
         let mut hears = stream.try_clone()?;
         let (of, world, term) = (self.clone(), world.clone(), claimed.term);
@@ -915,7 +918,11 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         let at = monitor.now.lock().unwrap().at;
         let start = Instant::now();
         while monitor.confirmed() < at.save {
-            assert!(start.elapsed() < ms(5000), "the last save is not confirmed");
+            assert!(
+                start.elapsed() < ms(5000),
+                "the last save is not confirmed: {at:?}, they have {:?}",
+                monitor.have
+            );
             sleep(ms(1));
         }
         at
