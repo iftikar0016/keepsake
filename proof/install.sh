@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Puts the programs of this repository in the place of virtax 0.1.26's on every server of a cluster that virtax-install set up,
-# and starts a keeper on each worker. The machines have to be stopped first. They keep everything: only programs change.
+# and starts a keeper on each worker. The machines have to be stopped first, and while one runs nothing is touched. They keep
+# everything: only programs change.
 #
 #   proof/install.sh cluster.toml       the file the cluster was set up from: names, addresses, and how ssh reaches each server
 #
@@ -26,6 +27,8 @@ for ssh, (name, at) in servers.items():
     print(ssh, name, at)
 P
 )
+runs=$(while read -r ssh name _; do [ "$name" = - ] || ssh -n -o BatchMode=yes "$ssh" "pgrep -x virtax-vmm > /dev/null && echo $name || true"; done <<< "$servers")
+[ -z "$runs" ] || { echo "machines run on $(paste -sd' ' <<< "$runs"): stop them first (vx machine stop), and start them again afterwards" >&2; exit 1; }
 there() { # there NAME AT: on a server, in the directory with the programs. Only what is installed already is replaced.
   set -Eeuo pipefail; local program units=()
   for program in control worker storage ingress; do systemctl cat "virtax-$program" > /dev/null 2>&1 && units+=("virtax-$program"); done
