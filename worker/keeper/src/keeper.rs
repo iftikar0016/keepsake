@@ -1036,15 +1036,28 @@ impl Keeper {
         }
     }
 
-    /// Tries to reach the server that a machine was promised to, for as long as no monitor speaks from there: it may have gone
-    /// down in just that moment, and nobody else would say so.
+    /// Asks the server that a machine was promised to, for as long as no monitor speaks from there. It may have gone down in
+    /// just that moment. Or its claim came to nothing: of two that claim at once each may promise what the other one lacks. Nobody
+    /// else would say so.
     fn look(&self, machine: &Machine) {
         let (me, times) = (&self.options.name, &self.options.times);
         while let Some(server) = machine.awaited(me, times) {
-            let start = now();
-            // Whatever it says to that, it is there.
-            let answer = question(&self.options.key, &server.at, &Ask::State);
-            machine.looked(&server.name, start, answer.is_ok());
+            let (start, about) = (now(), machine.known.now());
+            let ask = Ask::Promise {
+                machine: machine.name.clone(),
+                token: about.token,
+                term: about.term,
+                to: me.clone(),
+                begin: false,
+                silent: true,
+                knows: about.keepers.date(),
+                only_asks: true,
+            };
+            // Whoever has the machine promised that term to itself, last of all.
+            let has_it = question(&self.options.key, &server.at, &ask).is_ok_and(
+                |(reply, _)| matches!(reply, Reply::Refused(refused) if refused.to == server.name),
+            );
+            machine.looked(&server.name, start, has_it);
             std::thread::sleep(times.silence / 2);
         }
     }
