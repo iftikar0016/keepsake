@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|everything|monitor|both|split|freeze|move|heal [ROUNDS]
+#   cut.sh one|all|everything|monitor|both|split|freeze|move|moving|heal [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
@@ -14,6 +14,7 @@
 # split    the server "memory" runs on is cut off from the other two for 12 seconds, and lives on: callers still reach it
 # freeze   the monitor of "memory" is stopped for 4 seconds, and then goes on as if nothing had been
 # move     nothing is cut off: "memory" is moved to another of its servers, and then "bank"
+# moving   "memory" is moved, and within the same half second the server it goes to goes down, or every other time the one it leaves
 # heal     a server that keeps "memory" is gone for good. Once a fourth one has its copies, the one "memory" runs on goes down
 #          too. It needs four workers, with replace_keeper_after = 20 in [common] of each one's /etc/virtax/worker.toml
 #
@@ -72,6 +73,9 @@ for round in $(seq "$rounds"); do
     freeze) [ -n "$(freeze_monitor "$from")" ] || hit=0 ;;
     split) split "$from" ;;
     move) for machine in "$MACHINE_memory" "$MACHINE_bank"; do vx machine move "$machine" --wait > /dev/null || hit=0; done ;;
+    moving) to=$(keep "$MACHINE_memory" | grep -vx "$from" | shuf -n 1); second=$to; [ $((round % 2)) = 1 ] || second=$from
+      # The crash comes two seconds after down is called. The move may find that its other end is gone.
+      down "$second" & falls=$!; sleep "1.$((500 + RANDOM % 500))"; timeout 10 vx machine move "$MACHINE_memory" --to "$to" --wait > said.move 2>&1 || true; wait $falls ;;
     one) down "$from" ;;
     all) down "${!NODES[@]}" ;;
     everything) down "${!NODES[@]}" edge ;;
@@ -87,6 +91,7 @@ for round in $(seq "$rounds"); do
   # What was to go down did go down: a round in which less happened than its name says is not counted as a good one.
   case $how in
     one) went_down "$from" || hit=0 ;;
+    moving) went_down "$second" || hit=0 ;;
     all) went_down "${!NODES[@]}" || hit=0 ;;
     everything) went_down "${!NODES[@]}" edge || hit=0 ;;
     both) [ $hit = 0 ] || went_down "$from" "$second" || hit=0 ;;
