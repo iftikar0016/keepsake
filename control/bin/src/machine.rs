@@ -903,7 +903,7 @@ impl Service for Api {
         });
         crate::lifting::proposed(self, "a device that is plugged", change)
             .await
-        .map(crate::answered::answer)
+            .map(crate::answered::answer)
     }
 
     async fn unplug(&self, request: Request<UnplugRequest>) -> Result<Response<Placed>, Status> {

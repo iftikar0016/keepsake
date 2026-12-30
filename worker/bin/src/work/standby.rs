@@ -280,8 +280,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     pub(super) async fn copy_is_ready(&self, id: &MachineId) -> anyhow::Result<()> {
         let standing = lock(&self.standbys).get(id).cloned();
         let standing = standing.context("no copy of the machine stands by here")?;
-        let mut by = standing.by.try_lock().context("the copy of the machine is still being made here")?;
-        let stood = by.as_mut().context("the copy of the machine is still being made here")?;
+        let mut by = standing
+            .by
+            .try_lock()
+            .context("the copy of the machine is still being made here")?;
+        let stood = by
+            .as_mut()
+            .context("the copy of the machine is still being made here")?;
         stood.is_ready().await
     }
 

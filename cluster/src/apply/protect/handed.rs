@@ -4,7 +4,7 @@
 use super::super::DRAIN_STAYS;
 use super::{
     Answer, Applied, Machines, Phase, Refusal, STILL_ENDING, change_machine, expected, given,
-    goes_on_at, machine_at, not_taken_over, on_its_way, place, proto, protected, settled,
+    goes_on_at, machine_at, not_taken_over, on_its_way, place, protected, proto, settled,
     worker_at, wrong_phase,
 };
 use crate::state::{Members, State};
@@ -122,9 +122,16 @@ pub(in crate::apply) fn hand_over(state: &mut State, over: &proto::HandOver) -> 
     .map_err(|why| not_taken_over(&over.machine, why))?
     .volumes
     .clone();
-    goes_on_at(state, &over.machine, &over.from, &over.to, volumes, |kept| {
-        kept.handed_from.clone_from(&over.from);
-    })
+    goes_on_at(
+        state,
+        &over.machine,
+        &over.from,
+        &over.to,
+        volumes,
+        |kept| {
+            kept.handed_from.clone_from(&over.from);
+        },
+    )
 }
 
 /// The machines `worker` handed over that do not run yet where they went.

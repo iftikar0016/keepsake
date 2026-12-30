@@ -1901,10 +1901,7 @@ fn after_refusal(
 impl Real {
     /// Has the cluster decide that a protected machine goes on on this worker,
     /// by `change`.
-    async fn goes_on(
-        &self,
-        change: cluster::change::Change,
-    ) -> Result<Result<(), String>, String> {
+    async fn goes_on(&self, change: cluster::change::Change) -> Result<Result<(), String>, String> {
         let change = cluster::Change {
             change: Some(change),
         };
@@ -1914,7 +1911,10 @@ impl Real {
             .await
             .map_err(|error| format!("the cluster did not take it: {error}"))?;
         if let Err(held) = self.cluster.repository().reached(at).await {
-            tracing::warn!(at = at.0, "that a machine goes on here is decided by control's answer alone: {held}");
+            tracing::warn!(
+                at = at.0,
+                "that a machine goes on here is decided by control's answer alone: {held}"
+            );
         }
         self.changed.send_modify(|generation| *generation += 1);
         match outcome {

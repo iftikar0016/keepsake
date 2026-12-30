@@ -5,8 +5,8 @@
 
 use super::super::{applied, using};
 use super::{
-    Answer, Applied, change_machine, holds, machine_at, may_begin, noted, on_its_way,
-    proto, protected,
+    Answer, Applied, change_machine, holds, machine_at, may_begin, noted, on_its_way, protected,
+    proto,
 };
 use crate::state::State;
 use proto::change::Change;

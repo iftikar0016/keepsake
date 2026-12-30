@@ -1408,13 +1408,17 @@ async fn a_machine_handed_over_while_it_runs_forgets_nothing_and_speaks_with_one
         if let Some(killing) = killing {
             killing.join().unwrap();
         }
-        let after = format!("hand-over {round} from {from} to {on}, killed: {dies:?} after {moment:?}");
+        let after =
+            format!("hand-over {round} from {from} to {on}, killed: {dies:?} after {moment:?}");
         let since = Instant::now();
         let ended = loop {
             if let Some(ended) = monitor.program.0.try_wait().unwrap() {
                 break ended;
             }
-            assert!(since.elapsed() < Duration::from_secs(1), "{after}: the one before still lives");
+            assert!(
+                since.elapsed() < Duration::from_secs(1),
+                "{after}: the one before still lives"
+            );
             tokio::time::sleep(Duration::from_micros(200)).await;
         };
         if dies != Dies::Old {
@@ -1434,7 +1438,9 @@ async fn a_machine_handed_over_while_it_runs_forgets_nothing_and_speaks_with_one
         trial.goes_on(&after).await;
         connection.goes_on(&after).await;
         if dies == Dies::Nobody {
-            waits.push(Duration::from_micros(connection.waited.load(Ordering::SeqCst)));
+            waits.push(Duration::from_micros(
+                connection.waited.load(Ordering::SeqCst),
+            ));
             standstills.push((claimed_after, took));
         }
         if dies == Dies::Third {
@@ -1447,15 +1453,20 @@ async fn a_machine_handed_over_while_it_runs_forgets_nothing_and_speaks_with_one
     standstills.sort_by_key(|(_, took)| *took);
     let half = waits.len() / 2;
     println!(
-        "virtax-try: {rounds} hand-overs, somebody killed in half of them. In the others the longest wait for an answer was {:.1?} (half of the times), {:.1?} at most; claimed after {:.1?}, and it ran after {:.1?}, {:.1?} at most",
+        "virtax-try: {rounds} hand-overs, somebody killed in half of them. In the others the longest wait for an answer was {:.1?} (half of the times), {:.1?} (nine of ten), {:.1?} at most; claimed after {:.1?}, and it ran after {:.1?}, {:.1?} at most",
         waits[half],
+        waits[waits.len() * 9 / 10],
         waits[waits.len() - 1],
         standstills[half].0,
         standstills[half].1,
         standstills[standstills.len() - 1].1,
     );
+    // A question that got lost is asked again after 200 ms at the earliest.
+    assert!(waits[half] < Duration::from_millis(200), "questions get lost");
     let (answered, longest) = connection.close();
-    println!("virtax-try: one connection was open through all of it: {answered} questions answered, the longest wait {longest:.0?}");
+    println!(
+        "virtax-try: one connection was open through all of it: {answered} questions answered, the longest wait {longest:.0?}"
+    );
     drop(monitor.program);
 }
 

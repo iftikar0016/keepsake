@@ -612,10 +612,7 @@ impl m::machine_server::Machine for Fake {
         }))
     }
 
-    async fn resize(
-        &self,
-        request: Request<m::ResizeRequest>,
-    ) -> Result<Response<Placed>, Status> {
+    async fn resize(&self, request: Request<m::ResizeRequest>) -> Result<Response<Placed>, Status> {
         if request.into_inner().machine == "m-guarded" {
             return Ok(Response::new(guard(Some(
                 virtax_cluster_proto::Protected {

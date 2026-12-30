@@ -6837,8 +6837,8 @@ mod room;
 pub use room::PIECE as POOL_PIECE;
 pub use room::no_piece;
 mod protect;
-pub(crate) use protect::lacks_keepers;
 pub use protect::is_kept;
+pub(crate) use protect::lacks_keepers;
 #[cfg(test)]
 mod room_tests;
 mod switch;

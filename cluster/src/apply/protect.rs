@@ -325,10 +325,17 @@ pub(super) fn take_over(state: &mut State, over: &proto::TakeOver) -> Applied {
             false => Err("the machine runs in that term or a higher one already"),
         })
         .map_err(|why| not_taken_over(&over.machine, why))?;
-    goes_on_at(state, &over.machine, &over.from, &over.to, volumes, |kept| {
-        kept.term = over.term;
-        kept.handed_from.clear();
-    })
+    goes_on_at(
+        state,
+        &over.machine,
+        &over.from,
+        &over.to,
+        volumes,
+        |kept| {
+            kept.term = over.term;
+            kept.handed_from.clear();
+        },
+    )
 }
 
 /// Puts `machine` on `to`, with its volumes open there from where they ended.

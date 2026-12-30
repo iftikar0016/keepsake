@@ -64,6 +64,28 @@ async fn a_machine_handed_over_goes_on_in_the_copy_there_and_a_copy_stands_by_wh
 }
 
 #[tokio::test]
+async fn a_handing_over_whose_answer_is_lost_goes_through_once() {
+    let three = Three::standing_by().await;
+    three.sides[2].local.loses_an_answer(Vec::new());
+    three.moves("worker-2");
+    three.is_refused_once_claimed(0, 0, "worker-2").await;
+    three
+        .until("it runs there", |three| {
+            three.never_booted();
+            three.sides[2].vmms("m").len() == 1 && three.kept().handed_from.is_none()
+        })
+        .await;
+    assert_eq!(three.keepers.claims_of("worker-2"), 1);
+    assert!(
+        !three.sides[2]
+            .disk_orders()
+            .contains(&("give up", String::from("m.root"))),
+        "its disks stay open"
+    );
+    three.end().await;
+}
+
+#[tokio::test]
 async fn a_machine_whose_copy_is_not_ready_there_stays_where_it_is_and_says_why() {
     let mut three = Three::standing_by().await;
     three.sides[1].stop().await;
@@ -180,7 +202,7 @@ async fn a_machine_that_left_a_draining_worker_leaves_nothing_there() {
 
 #[tokio::test]
 async fn a_machine_whose_protection_was_lifted_is_protected_again_once_nothing_changed_for_a_moment()
-{
+ {
     let three = Three::protected().await;
     three.change(|m| {
         let kept = m.protected.as_mut().unwrap();

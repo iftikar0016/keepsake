@@ -839,10 +839,7 @@ impl State {
         let as_expected = found.on.as_ref() == Some(&over.from)
             && (found.phase, found.wanted) == (Phase::Running, Phase::Running);
         let Some(kept) = found.protected.as_mut().filter(|kept| {
-            as_expected
-                && !kept.ending
-                && kept.term > 0
-                && kept.hands_to.as_ref() == Some(&over.to)
+            as_expected && !kept.ending && kept.term > 0 && kept.hands_to.as_ref() == Some(&over.to)
         }) else {
             return Err(Refused::Wrong(String::from(
                 "the machine cannot be handed over as the cluster is",

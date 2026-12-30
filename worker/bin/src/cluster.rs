@@ -1190,6 +1190,15 @@ impl Cluster for Local {
     }
 
     async fn hand_over(&self, over: crate::state::HandOver) -> Result<Result<(), String>, String> {
+        #[cfg(test)]
+        if self
+            .unanswered
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            let _ = self.change(|state| state.hand_over(&over));
+            return Err(String::from("a control node did not answer in time"));
+        }
         self.change(|state| state.hand_over(&over))
             .map(|handed| handed.map_err(|refused| refused.to_string()))
             .map_err(|error| format!("cannot keep the state: {error:#}"))
@@ -1202,10 +1211,17 @@ impl Cluster for Local {
 
     #[cfg(test)]
     async fn stand_still(&self, worker: &NodeName, machine: &MachineId) -> anyhow::Result<()> {
-        let asking = self.asked.lock().expect("a test's workers").get(worker).cloned();
+        let asking = self
+            .asked
+            .lock()
+            .expect("a test's workers")
+            .get(worker)
+            .cloned();
         let asking = asking.ok_or_else(|| anyhow::anyhow!("{worker} is away"))?;
-        let ((still, stands), (answer, _taken)) =
-            (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel());
+        let ((still, stands), (answer, _taken)) = (
+            tokio::sync::oneshot::channel(),
+            tokio::sync::oneshot::channel(),
+        );
         asking
             .send(crate::peers::Asking {
                 asked: crate::peers::Asked::StandStill {

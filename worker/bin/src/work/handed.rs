@@ -134,15 +134,19 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             from: from.clone(),
             to: node.clone(),
         };
+        let here = || {
+            let placed = self.parts.cluster.placed_where(id);
+            placed.is_some_and(|(on, _)| on.as_ref() == Some(&node))
+        };
         let decided = loop {
             match self.parts.cluster.hand_over(over.clone()).await {
+                // Refused because it was agreed the time before, whose answer was lost.
+                Ok(Err(_)) if self.parts.cluster.seen_agreed().await && here() => break Ok(()),
                 Ok(decided) => break decided,
                 Err(why) => {
                     tracing::info!(%id, "the handing over is not decided yet: {why}");
                     tokio::time::sleep(LOOKED).await;
-                    // It may have been agreed all the same.
-                    let on = self.parts.cluster.placed_where(id).and_then(|(on, _)| on);
-                    if on.as_ref() == Some(&node) {
+                    if here() {
                         break Ok(());
                     }
                     if still_to_come().is_none() {
@@ -193,6 +197,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             }
         }
         let still_us = started.elapsed().as_micros();
+        // A claim ends whoever runs the machine. If all this took long, that may be a third worker by now.
+        let on = self.parts.cluster.placed_where(id).and_then(|(on, _)| on);
+        if on.as_ref() != Some(&self.node()) {
+            return None;
+        }
         let claimed = self.keeper(&claim_of(id)).await;
         tracing::info!(%id, still_us, claimed_us = started.elapsed().as_micros() - still_us, "the machine stood still, and was claimed for this worker");
         claimed.ok()
