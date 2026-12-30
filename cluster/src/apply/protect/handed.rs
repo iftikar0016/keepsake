@@ -77,7 +77,9 @@ fn goes_to(state: &State, machine: &proto::Placed, to: &str) -> Result<String, R
     };
     let can: Vec<&str> = others()
         .filter(|keeper| {
+            // One that is to leave is on its way out, and what it has may go at any moment.
             !kept.behind.contains(keeper)
+                && kept.leaving.as_ref() != Some(keeper)
                 && worker_at(state, keeper).is_ok_and(place::takes_machines)
         })
         .map(String::as_str)
@@ -102,7 +104,7 @@ fn goes_to(state: &State, machine: &proto::Placed, to: &str) -> Result<String, R
     };
     no(match others().any(|keeper| keeper == to) {
         true => format!(
-            "worker {to} keeps the machine, but takes no machines now or does not have all of it yet: a protected machine moves to another worker that keeps it, and {now}"
+            "worker {to} keeps the machine, but takes no machines now, is to keep it no more, or does not have all of it yet: a protected machine moves to another worker that keeps it, and {now}"
         ),
         false => format!(
             "worker {to} does not keep the machine: a protected machine moves to another worker that keeps it, and {now}"
@@ -114,10 +116,16 @@ fn goes_to(state: &State, machine: &proto::Placed, to: &str) -> Result<String, R
 /// the machine runs where it went.
 pub(in crate::apply) fn hand_over(state: &mut State, over: &proto::HandOver) -> Applied {
     given(&over.machine, "the machine that is handed over")?;
-    let moving = machine_at(state, &over.machine)?.moving.as_deref() == Some(over.to.as_str());
-    let volumes = match moving {
-        true => expected(state, &over.machine, &over.from, &over.to),
-        false => Err("the machine is not moving to that worker"),
+    let machine = machine_at(state, &over.machine)?;
+    let moving = machine.moving.as_deref() == Some(over.to.as_str());
+    let leaves = machine
+        .protected
+        .as_ref()
+        .is_some_and(|kept| kept.leaving.as_ref() == Some(&over.to));
+    let volumes = match (moving, leaves) {
+        (true, false) => expected(state, &over.machine, &over.from, &over.to),
+        (true, true) => Err("the worker is to keep the machine no more"),
+        (false, _) => Err("the machine is not moving to that worker"),
     }
     .map_err(|why| not_taken_over(&over.machine, why))?
     .volumes

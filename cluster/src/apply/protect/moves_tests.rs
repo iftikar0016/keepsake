@@ -307,3 +307,36 @@ fn unprotected_while_it_is_lifted_a_machine_stays_so_and_a_moving_one_is_not_lif
     done(&mut moving, moves("w2", ""));
     refused_as(&moving, lift(), "virtax.machine.WrongPhase");
 }
+
+#[test]
+fn a_machine_is_not_handed_over_to_a_keeper_that_is_to_leave() {
+    let mut state = all_up();
+    let mut moving = state.clone();
+    done(&mut state, drain("w1"));
+    done(&mut state, says("w1", 4, leaves("w2")));
+    assert_eq!(keeping(&state).leaving.as_deref(), Some("w2"));
+    let refusal = refused_as(&state, moves("w2", ""), "virtax.cluster.MachineProtected");
+    assert!(refusal.reason.contains("now that is w3"), "{refusal:?}");
+    done(&mut state, moves("", "w1"));
+    assert_eq!(m1(&state).moving.as_deref(), Some("w3"));
+
+    // It is to leave only after the move was asked for.
+    done(&mut moving, moves("w2", ""));
+    done(&mut moving, says("w1", 4, leaves("w2")));
+    refused_as(
+        &moving,
+        hands_over("w1", "w2"),
+        "virtax.cluster.NotTakenOver",
+    );
+    // A takeover asks nobody.
+    done(&mut moving, over("w1", "w2", 2));
+    assert_eq!(keeping(&moving).leaving, None, "it runs there, and stays");
+}
+
+fn leaves(worker: &str) -> Reported {
+    let Reported::Protected(mut said) = whole(1) else {
+        unreachable!()
+    };
+    said.replace = Some(String::from(worker));
+    Reported::Protected(said)
+}
