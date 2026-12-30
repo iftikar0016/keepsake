@@ -154,6 +154,8 @@ struct Round {
     /// That server does so as soon as it is there.
     itself: bool,
     exchange: Option<Exchange>,
+    /// One of the servers that are cut stays away until the machine went on, if the others are enough for that.
+    stays_away: bool,
     /// Those two go on at the same time too, each with what it was given.
     two_go: bool,
     /// The first answer to a claim is lost with who asked, and the same server claims the machine again.
@@ -263,6 +265,7 @@ impl Round {
             silent: dice.percent(35),
             itself: dice.percent(50),
             exchange,
+            stays_away: dice.percent(30),
             two_claim: dice.percent(20),
             two_go: dice.percent(60),
             asks_again: dice.percent(12),
@@ -454,6 +457,8 @@ struct Tally {
     steps: BTreeMap<String, u64>,
     /// Claims that were answered while both threes counted.
     of_both: u64,
+    /// A server stayed away until the others went on.
+    away: u64,
     /// Claims of keepers for silence.
     silent: u64,
     /// Saves that were looked at in the keepers' journals, and how many of them were packed.
@@ -475,6 +480,7 @@ struct Lab {
     /// The three that keep the machine, and the step to others that is under way.
     three: [usize; 3],
     change: Option<Change>,
+    away: Option<usize>,
     /// The last term that was given while both threes counted.
     both: Option<u64>,
     /// Those that are no keepers any more, or never became one, and are to forget what they have.
@@ -603,6 +609,7 @@ impl Lab {
             pauses: [Instant::now(); SERVERS],
             three: [0, 1, 2],
             change: None,
+            away: None,
             both: None,
             leaves: Vec::new(),
             says_gone,
@@ -769,7 +776,24 @@ impl Lab {
                 }
             }
             self.is_waited_for();
+            if self.round.stays_away && self.away.is_none() && !cut.alone && !cut.servers.is_empty()
+            {
+                let one = self.round.dice.below(cut.servers.len() as u64) as usize;
+                let one = cut.servers[one];
+                if self.can_do_without(one) {
+                    self.says(format_args!(
+                        "server {one} stays away until the machine went on"
+                    ));
+                    self.tally.away += 1;
+                    self.away = Some(one);
+                }
+            }
             self.reaches(Event::Any);
+        }
+        if self.away.is_some_and(|on| !self.can_do_without(on))
+            || self.away.is_some() && self.runs().is_some() && self.is_heard()
+        {
+            self.away = None;
         }
         for on in 0..SERVERS {
             self.brings_back(on)?;
@@ -785,8 +809,9 @@ impl Lab {
 
     /// A server that was cut is brought back, step by step.
     fn brings_back(&mut self, on: usize) -> Outcome {
+        let is_away = self.away == Some(on);
         match &mut self.stages[on] {
-            Stage::Off(back) if back.is_finished() => {
+            Stage::Off(back) if back.is_finished() && !is_away => {
                 let Stage::Off(back) = std::mem::replace(&mut self.stages[on], Stage::Up) else {
                     unreachable!();
                 };
@@ -1114,6 +1139,15 @@ impl Lab {
                 >= 2
         };
         two(&self.three) || self.change.as_ref().is_some_and(|it| two(&self.next(it)))
+    }
+
+    /// Whether the others are enough, whichever of the threes count, once they are back from a cut.
+    fn can_do_without(&self, on: usize) -> bool {
+        let two = |of: [usize; 3]| {
+            let there = |it: &&usize| **it != on && !matches!(self.stages[**it], Stage::Gone(_));
+            of.iter().filter(there).count() >= 2
+        };
+        two(self.three) && self.change.as_ref().is_none_or(|it| two(self.next(it)))
     }
 
     /// The three that are to keep the machine.
@@ -1783,6 +1817,7 @@ impl Lab {
         })
         .await?;
         self.round.strikes.clear();
+        self.away = None;
         if number.is_multiple_of(4) {
             self.counts_saves();
         }
@@ -2088,8 +2123,8 @@ impl Lab {
             tally.exchanged_lost, tally.exchanged_alive, tally.given_up, tally.of_both, tally.steps
         );
         println!(
-            "virtax-try: {} claims of keepers for silence; {} of {} saves in the journals were packed",
-            tally.silent, tally.packed, tally.saves
+            "virtax-try: {} claims of keepers for silence, {} times a server stayed away until the others went on; {} of {} saves in the journals were packed",
+            tally.silent, tally.away, tally.packed, tally.saves
         );
         println!(
             "virtax-try: the canaries were right each time: {} disks forgot what was not flushed, {} kept a part of it or were flushed by others, and {} times a part of a save that was on its way was there; {} times all three keepers were compared; {pages} pages were looked at, whether a save misses one",
@@ -2101,13 +2136,14 @@ impl Lab {
             took(90)
         );
         println!(
-            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three},{four}],\"exchanged\":[{},{},{}],\"of_both\":{},\"silent\":{},\"saves\":{},\"packed\":{},\"monitors\":{},\"asked_again\":{},\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"torn\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
+            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three},{four}],\"exchanged\":[{},{},{}],\"of_both\":{},\"silent\":{},\"away\":{},\"saves\":{},\"packed\":{},\"monitors\":{},\"asked_again\":{},\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"torn\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
             self.seed,
             tally.exchanged_lost,
             tally.exchanged_alive,
             tally.given_up,
             tally.of_both,
             tally.silent,
+            tally.away,
             tally.saves,
             tally.packed,
             tally.alone,
