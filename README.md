@@ -86,15 +86,15 @@ Two judges keep account of all the machines ever said, and compare:
 
 ## What it costs
 
-Every answer waits until two servers have it. On these servers that is 1.2 ms more, of which 0.7 are the flush of a cloud disk. Whoever asks one small question after the other pays it each time, work inside the machine hardly notices. Measured by [`cost.sh`](proof/cost.sh) from outside, through virtax's ingress; each figure is the middle one of three or four runs:
+Every answer waits until two servers have it. On these servers that is 1.3 ms more, of which 0.7 are the flush of a cloud disk. Whoever asks one small question after the other pays it each time, work inside the machine hardly notices. Measured by [`cost.sh`](proof/cost.sh) from outside, through virtax's ingress; each figure is the middle one of three or four runs:
 
 | | Without protection | Protected |
 |---|---|---|
-| One caller asks `teller.py`, again and again | 3,647 answers a second, 0.28 ms each | 653 a second, 1.5 ms each |
-| Twenty callers do | 12,639 a second, 1.5 ms | 5,813 a second, 3.4 ms |
-| One client moves money in Postgres, five questions for each transaction | 662 a second, 1.5 ms | 113 a second, 8.4 ms |
-| Eight clients do | 1,493 a second, 5.2 ms | 318 a second, 24 ms |
-| `pgbench` inside the machine, eight clients | 1,511 a second | 1,337 a second |
+| One caller asks `teller.py`, again and again | 3,420 answers a second, 0.29 ms each | 620 a second, 1.55 ms each |
+| Twenty callers do | 12,229 a second, 1.6 ms | 5,992 a second, 3.4 ms |
+| One client moves money in Postgres, five questions for each transaction | 638 a second, 1.5 ms | 114 a second, 8.4 ms |
+| Eight clients do | 1,513 a second, 5.1 ms | 340 a second, 22 ms |
+| `pgbench` inside the machine, eight clients | 1,491 a second | 1,499 a second |
 
 While Postgres vacuums its tables under that load, the longest anybody waited was 0.4 s, or 0.8 s with `vacuum full`. Without protection it is less than 0.1 s.
 
