@@ -13,11 +13,14 @@ use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
 
 use common::{Dice, Image, Server, call, free_port, receive, send};
-use virtax_keeper::client::Claimed;
+use virtax_keeper::client::{Claimed, Client};
+use virtax_keeper::rules;
 use virtax_keeper::wire::*;
 
 const PAGES: usize = 256;
 const SECTORS: usize = 2048;
+/// The last one keeps nothing at first.
+const NAMES: [&str; 4] = ["a", "b", "c", "d"];
 
 fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
@@ -30,6 +33,10 @@ struct World {
     confirmed: Mutex<At>,
     /// What each term went on from.
     bases: Mutex<BTreeMap<u64, At>>,
+    /// The newest confirmed save of each term.
+    of_term: Mutex<BTreeMap<u64, u64>>,
+    /// How often the machine began to be protected anew. What is confirmed late for one before says nothing of this one.
+    began: AtomicU64,
     claims: AtomicUsize,
     failed: Mutex<Option<String>>,
 }
@@ -39,25 +46,63 @@ impl World {
         self.failed.lock().unwrap().get_or_insert(why);
     }
 
-    fn confirm(&self, at: At) {
+    /// Whatever was confirmed in a term, all later ones know, in whatever order the test hears of it: what a monitor that stood
+    /// still reads late, or a claim that was answered late.
+    fn checks(&self, bases: &BTreeMap<u64, At>, of_term: &BTreeMap<u64, u64>, only: u64) {
+        for (&term, &save) in of_term {
+            let at = At { term, save };
+            for (&later, &base) in bases.range(term + 1..) {
+                if term != only && later != only {
+                    continue;
+                }
+                let mut known = base;
+                while known.term > term {
+                    known = bases[&known.term];
+                }
+                if known < at {
+                    self.fail(format!(
+                        "term {later} goes on from {base:?}, which does not know {at:?}, and that was confirmed"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// A claim was answered.
+    fn goes_on(&self, term: u64, from: At) {
+        let mut bases = self.bases.lock().unwrap();
+        if let Some(before) = bases.insert(term, from) {
+            self.fail(format!(
+                "term {term} goes on from {before:?}, and again from {from:?}"
+            ));
+        }
+        self.checks(&bases, &self.of_term.lock().unwrap(), term);
+    }
+
+    fn begins_anew(&self) {
         let mut confirmed = self.confirmed.lock().unwrap();
-        if at < *confirmed {
-            // A monitor that stood still reads late what was answered in time. That is right if those after it know that save.
-            let bases = self.bases.lock().unwrap();
-            let mut known = *confirmed;
-            while known.term > at.term {
-                known = bases[&known.term];
-            }
-            if known < at {
-                self.fail(format!(
-                    "{at:?} was confirmed after {confirmed:?}, which does not know it"
-                ));
-            }
+        self.began.fetch_add(1, Ordering::AcqRel);
+        *confirmed = At::default();
+        self.saves.lock().unwrap().clear();
+        self.bases.lock().unwrap().clear();
+        self.of_term.lock().unwrap().clear();
+    }
+
+    fn confirm(&self, began: u64, at: At) {
+        let mut confirmed = self.confirmed.lock().unwrap();
+        if began != self.began.load(Ordering::Acquire) {
             return;
         }
-        *confirmed = at;
-        // The one a claim may go on from, and whatever is newer.
-        self.saves.lock().unwrap().retain(|save, _| *save >= at);
+        let bases = self.bases.lock().unwrap();
+        let mut of_term = self.of_term.lock().unwrap();
+        let newest = of_term.entry(at.term).or_default();
+        *newest = at.save.max(*newest);
+        self.checks(&bases, &of_term, at.term);
+        if at > *confirmed {
+            *confirmed = at;
+            // The one a claim may go on from, and whatever is newer.
+            self.saves.lock().unwrap().retain(|save, _| *save >= at);
+        }
     }
 }
 
@@ -71,6 +116,8 @@ struct Now {
 /// A monitor without a machine.
 struct Monitor {
     server: usize,
+    /// Of which protection it is: [`World::began`].
+    began: u64,
     now: Mutex<Now>,
     more: Condvar,
     over: AtomicBool,
@@ -79,29 +126,53 @@ struct Monitor {
     /// It takes no saves, and goes on speaking with its keepers.
     quiet: AtomicBool,
     streams: Mutex<Vec<TcpStream>>,
-    have: [AtomicU64; 3],
+    /// Where each server's keeper is, and what it said last: the save it has, and the word on who the keepers are, from 1 on.
+    all: Vec<Keeper>,
+    have: [AtomicU64; 4],
+    wrote: [AtomicU64; 4],
+    keepers: Mutex<Set>,
+    confirmed: AtomicU64,
+    /// It gets the last server's keeper in the place of this one's.
+    leaving: Mutex<Option<String>>,
+}
+
+/// How far a change of the keepers is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Before,
+    Copies,
+    Both,
+    Alone,
+    Through,
 }
 
 impl Monitor {
-    fn start(world: &Arc<World>, server: usize, name: &str, claimed: Claimed) -> Arc<Self> {
+    fn start(
+        world: &Arc<World>,
+        server: usize,
+        client: &Client,
+        all: Vec<Keeper>,
+        claimed: Claimed,
+    ) -> Arc<Self> {
+        let name = NAMES[server];
         let begins = claimed.dir.as_os_str().is_empty();
         let image = if begins {
             Image::new(PAGES, SECTORS)
         } else {
-            Image::read(&claimed.dir)
+            // The directory of a claim that is over is taken away.
+            Image::reads(&claimed.dir).unwrap_or_else(|_| Image::new(PAGES, SECTORS))
         };
-        world.bases.lock().unwrap().insert(claimed.term, claimed.at);
-        if !begins {
-            let confirmed = *world.confirmed.lock().unwrap();
-            if claimed.at < confirmed {
-                world.fail(format!(
-                    "claimed {:?}, but {confirmed:?} was confirmed",
-                    claimed.at
-                ));
-            }
+        world.goes_on(claimed.term, claimed.at);
+        // Once this server's keeper promised a later term, that one's saves go into the files of this claim. Its monitor is
+        // refused everywhere that counts, and what it read is nobody's.
+        let is_over = || {
+            let state = client.state().unwrap_or_default();
+            state.iter().any(|kept| kept.promised > claimed.term)
+        };
+        let is_right = begins || {
             match world.saves.lock().unwrap().get(&claimed.at) {
-                Some(was) if *was == image => {}
-                Some(was) => world.fail(format!(
+                Some(was) if *was == image => Ok(()),
+                Some(was) => Err(format!(
                     "what was handed out is not {:?}: memory {} disk {} map {} state {}",
                     claimed.at,
                     was.memory == image.memory,
@@ -109,8 +180,15 @@ impl Monitor {
                     was.map == image.map,
                     was.state == image.state
                 )),
-                None => world.fail(format!("nobody took {:?}", claimed.at)),
+                None => Err(format!("nobody took {:?}", claimed.at)),
             }
+            .map_err(|why| match is_over() {
+                true => println!("term {} was over as it was read: {why}", claimed.term),
+                false => world.fail(why),
+            })
+            .is_ok()
+        };
+        if !begins && is_right {
             let packets = std::fs::read(claimed.dir.join("packets")).unwrap();
             if packets[packets.len() - 8..] != claimed.at.save.to_le_bytes() {
                 world.fail("the last packet is not the save's".into());
@@ -119,6 +197,7 @@ impl Monitor {
         }
         let monitor = Arc::new(Self {
             server,
+            began: world.began.load(Ordering::Acquire),
             now: Mutex::new(Now {
                 image,
                 at: claimed.at,
@@ -129,9 +208,15 @@ impl Monitor {
             frozen: AtomicBool::new(false),
             quiet: AtomicBool::new(false),
             streams: Mutex::default(),
+            all,
             have: Default::default(),
+            wrote: Default::default(),
+            keepers: Mutex::new(claimed.keepers.clone()),
+            // What it goes on from counts as confirmed by keepers that change once enough of them have it.
+            confirmed: AtomicU64::new(claimed.at.save),
+            leaving: Mutex::default(),
         });
-        for place in 0..3 {
+        for place in 0..4 {
             let (monitor, world, claimed, name) = (
                 monitor.clone(),
                 world.clone(),
@@ -140,7 +225,9 @@ impl Monitor {
             );
             spawn(move || {
                 while !monitor.over() {
-                    let _ = monitor.speak(&world, place, &claimed, &name);
+                    if monitor.speaks_to(place) {
+                        let _ = monitor.speak(&world, place, &claimed, &name);
+                    }
                     sleep(ms(30));
                 }
             });
@@ -194,13 +281,55 @@ impl Monitor {
     }
 
     fn confirmed(&self) -> u64 {
-        let mut have: Vec<u64> = self
-            .have
-            .iter()
-            .map(|have| have.load(Ordering::Acquire))
-            .collect();
-        have.sort_unstable();
-        have[1]
+        self.confirmed.load(Ordering::Acquire)
+    }
+
+    fn speaks_to(&self, place: usize) -> bool {
+        let keepers = self.keepers.lock().unwrap();
+        let comes = NAMES[place] == "d" && self.leaving.lock().unwrap().is_some();
+        comes || keepers.all().any(|keeper| keeper.name == NAMES[place])
+    }
+
+    fn step(&self) -> Step {
+        let keepers = self.keepers.lock().unwrap();
+        let word = |place: usize| self.wrote[place].load(Ordering::Acquire);
+        let wrote = |name: &str| word(place(name)) > keepers.number;
+        let new = keepers.keepers.iter().any(|keeper| keeper.name == "d");
+        let comes = self.leaving.lock().unwrap().is_some();
+        match (new, keepers.next.is_empty(), comes) {
+            (true, ..) if rules::enough(&keepers, wrote) => Step::Through,
+            (true, ..) => Step::Alone,
+            (_, false, _) => Step::Both,
+            (.., true) => Step::Copies,
+            _ => Step::Before,
+        }
+    }
+
+    /// A keeper said something: confirms what it can, and has others count when it is time.
+    fn moves_on(&self, world: &World, term: u64) {
+        let mut keepers = self.keepers.lock().unwrap();
+        let have = |name: &str| self.have[place(name)].load(Ordering::Acquire);
+        loop {
+            let save = rules::confirmed(&keepers, have);
+            if save > self.confirmed.fetch_max(save, Ordering::AcqRel) {
+                world.confirm(self.began, At { term, save });
+            }
+            let wrote =
+                |name: &str| self.wrote[place(name)].load(Ordering::Acquire) > keepers.number;
+            let next = if !keepers.next.is_empty() {
+                let alone = rules::may_count_alone(&keepers, wrote, have, self.confirmed());
+                alone.then(|| keepers.changed())
+            } else {
+                let leaving = self.leaving.lock().unwrap().clone();
+                let ready = have("d") > 0 && have("d") >= self.confirmed();
+                leaving
+                    .filter(|_| ready)
+                    .and_then(|leaving| keepers.changing(&leaving, &self.all[3]))
+            };
+            let Some(next) = next else { break };
+            *keepers = next;
+        }
+        self.more.notify_all();
     }
 
     /// As if it was killed.
@@ -226,12 +355,13 @@ impl Monitor {
                 token: claimed.token.clone(),
                 term: claimed.term,
                 on: name.into(),
-                keepers: claimed.keepers.clone(),
+                keepers: self.keepers.lock().unwrap().clone(),
                 memory: now.image.memory_runs(),
                 disks: now.image.disks(),
             }
         };
-        let mut stream = call(&claimed.keepers[place].at, &says(Kind::Open, 0, &open))?;
+        let mut told = open.keepers.number;
+        let mut stream = call(&self.all[place].at, &says(Kind::Open, 0, &open))?;
         self.streams.lock().unwrap().push(stream.try_clone()?);
         let (head, body) = receive(&mut stream)?;
         if head.kind == Kind::Refused {
@@ -239,6 +369,16 @@ impl Monitor {
             return Ok(());
         }
         let opened: Opened = said(&body).unwrap();
+        self.wrote[place].fetch_max(told + 1, Ordering::AcqRel);
+        if let Some(newest) = opened.newest
+            // One of another term that is not what this one goes on from is none of its saves, whatever its number.
+            && (newest == claimed.at || newest.term == claimed.term)
+        {
+            // The answer to what it was sent last may be lost with the connection before.
+            let _one = self.streams.lock().unwrap();
+            self.have[place].store(newest.save, Ordering::Release);
+            self.moves_on(world, claimed.term);
+        }
         let mut hears = stream.try_clone()?;
         let (of, world, term) = (self.clone(), world.clone(), claimed.term);
         spawn(move || {
@@ -249,14 +389,13 @@ impl Monitor {
                     Kind::Have => {
                         // One at a time, so that the test sees confirmations in their order.
                         let _one = of.streams.lock().unwrap();
-                        let before = of.confirmed();
                         of.have[place].store(head.number, Ordering::Release);
-                        if of.confirmed() > before {
-                            world.confirm(At {
-                                term,
-                                save: of.confirmed(),
-                            });
-                        }
+                        of.moves_on(&world, term);
+                    }
+                    Kind::Set => {
+                        let _one = of.streams.lock().unwrap();
+                        of.wrote[place].fetch_max(head.number + 1, Ordering::AcqRel);
+                        of.moves_on(&world, term);
                     }
                     _ => {}
                 }
@@ -271,6 +410,8 @@ impl Monitor {
                 (newest, None)
             }
             _ => {
+                // What it has does not count until the copy is whole.
+                self.have[place].store(0, Ordering::Release);
                 let (image, last) = (now.image.clone(), now.frames.back().cloned());
                 drop(now);
                 let Some((_, at, frame)) = last else {
@@ -281,7 +422,12 @@ impl Monitor {
                 (at, Some(at.save + 3))
             }
         };
-        while !self.over() {
+        while !self.over() && self.speaks_to(place) {
+            let keepers = self.keepers.lock().unwrap().clone();
+            if keepers.number > told {
+                told = keepers.number;
+                send(&mut stream, &says(Kind::Set, told, &keepers))?;
+            }
             let mut now = self.now.lock().unwrap();
             while now.at == sent && !self.over() {
                 now = self.more.wait_timeout(now, ms(100)).unwrap().0;
@@ -307,6 +453,10 @@ impl Monitor {
     }
 }
 
+fn place(name: &str) -> usize {
+    NAMES.iter().position(|it| *it == name).unwrap()
+}
+
 fn frame_of_whole(at: At) -> Vec<u8> {
     virtax_keeper::wire::frame(Kind::Whole, at.save, &[])
 }
@@ -317,16 +467,18 @@ struct Cluster {
     servers: Vec<Mutex<Server>>,
     up: Vec<AtomicBool>,
     monitors: Mutex<Vec<Arc<Monitor>>>,
+    claiming: [Mutex<()>; 4],
 }
 
 impl Cluster {
     fn new(root: &std::path::Path, options: &[&str]) -> Arc<Self> {
-        let servers = ["a", "b", "c"].map(|name| Server::new(root, name, free_port(), options));
+        let servers = NAMES.map(|name| Server::new(root, name, free_port(), options));
         Arc::new(Self {
             world: Arc::default(),
             servers: servers.map(Mutex::new).into(),
-            up: (0..3).map(|_| AtomicBool::new(true)).collect(),
+            up: (0..4).map(|_| AtomicBool::new(true)).collect(),
             monitors: Mutex::default(),
+            claiming: Default::default(),
         })
     }
 
@@ -366,24 +518,30 @@ impl Cluster {
         };
         let claimed = self.client(0).claim("m", Some(begin), ms(5000)).unwrap();
         assert_eq!((claimed.term, claimed.at), (1, At::default()));
-        let first = Monitor::start(&self.world, 0, "a", claimed);
+        let first = Monitor::start(&self.world, 0, &self.client(0), self.all(), claimed);
         self.monitors.lock().unwrap().push(first.clone());
         first
     }
 
-    fn keepers(&self) -> Vec<Keeper> {
-        let keepers = (0..3).map(|it| Keeper {
-            name: ["a", "b", "c"][it].into(),
+    fn all(&self) -> Vec<Keeper> {
+        let keepers = (0..4).map(|it| Keeper {
+            name: NAMES[it].into(),
             at: self.at(it),
         });
         keepers.collect()
     }
 
-    fn client(&self, server: usize) -> virtax_keeper::client::Client {
+    fn keepers(&self) -> Vec<Keeper> {
+        self.all()[..3].to_vec()
+    }
+
+    fn client(&self, server: usize) -> Client {
         self.servers[server].lock().unwrap().client()
     }
 
     fn run(&self, server: usize) {
+        // What one claim hands out goes with the next one of the same server.
+        let _one = self.claiming[server].lock().unwrap();
         let claimed = self
             .client(server)
             .claim("m", None, Duration::from_secs(10));
@@ -396,10 +554,12 @@ impl Cluster {
         for monitor in monitors.iter().filter(|monitor| monitor.server == server) {
             monitor.kill();
         }
+        let client = self.client(server);
         monitors.push(Monitor::start(
             &self.world,
             server,
-            ["a", "b", "c"][server],
+            &client,
+            self.all(),
             claimed,
         ));
         monitors.retain(|monitor| !monitor.over());
@@ -481,6 +641,7 @@ fn a_stranger(at: &str, dice: &mut Dice) {
             to: "x".into(),
             begin: true,
             silent: false,
+            knows: (0, 0),
         }),
         2 => ask(Ask::Forget {
             machine,
@@ -495,6 +656,35 @@ fn a_stranger(at: &str, dice: &mut Dice) {
     if let Ok(mut stream) = call(at, &bytes) {
         let _ = receive(&mut stream);
     }
+}
+
+/// Whatever comes late: a claim, or that a save was confirmed.
+#[test]
+fn a_save_that_a_claim_does_not_know_is_noticed_in_any_order() {
+    let at = |term, save| At { term, save };
+    let fails = |claimed: At, late: bool| {
+        let world = World::default();
+        world.goes_on(1, At::default());
+        world.goes_on(3, at(1, 10));
+        if !late {
+            world.confirm(0, at(3, 12));
+        }
+        world.goes_on(6, at(3, 12));
+        world.confirm(0, at(6, 13));
+        world.goes_on(5, claimed);
+        if late {
+            world.confirm(0, at(3, 12));
+        }
+        world.failed.lock().unwrap().is_some()
+    };
+    for late in [false, true] {
+        assert!(!fails(at(3, 12), late));
+        assert!(fails(at(3, 11), late) && fails(at(1, 10), late));
+    }
+    let world = World::default();
+    world.goes_on(1, At::default());
+    world.goes_on(1, At::default());
+    assert!(world.failed.lock().unwrap().is_some(), "two of one term");
 }
 
 #[test]
@@ -591,7 +781,11 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
                     let Ok(mut bytes) = std::fs::read(&path) else {
                         continue;
                     };
-                    bytes[40] ^= 1;
+                    // Made just now, and not written yet.
+                    let Some(byte) = bytes.get_mut(40) else {
+                        continue;
+                    };
+                    *byte ^= 1;
                     std::fs::write(&path, bytes).unwrap();
                 }
                 server.start();
@@ -639,8 +833,11 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
                 sleep(ms(30)); // What was on its way arrives.
                 let time = cluster.goes_on("a server stood still");
                 freeze(false);
-                sleep(ms(100));
-                assert!(monitors.iter().all(|it| it.over()), "two monitors run");
+                let start = Instant::now();
+                while !monitors.iter().all(|it| it.over()) {
+                    assert!(start.elapsed() < ms(10_000), "two monitors run");
+                    sleep(ms(5));
+                }
                 ("a server stands still, and comes back", time)
             }
             _ => {
@@ -675,8 +872,11 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
     // Dropped, it is gone everywhere, and an old monitor is refused.
     let on = cluster.running().unwrap_or(0);
     cluster.client(on).forget("m").unwrap();
-    sleep(ms(300));
-    assert!(cluster.running().is_none());
+    let start = Instant::now();
+    while cluster.running().is_some() {
+        assert!(start.elapsed() < ms(10_000), "a monitor goes on");
+        sleep(ms(5));
+    }
     for server in 0..3 {
         assert!(cluster.client(server).state().unwrap().is_empty());
     }
@@ -741,7 +941,7 @@ fn a_machine_that_no_keeper_has_yet_is_claimed_by_none() {
         token: "one".into(),
         term: claimed.term,
         on: "a".into(),
-        keepers: cluster.keepers(),
+        keepers: Set::of(&cluster.keepers()),
         memory: image.memory_runs(),
         disks: image.disks(),
     };
@@ -813,7 +1013,7 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
         token: "one".into(),
         term,
         on: "a".into(),
-        keepers: cluster.keepers(),
+        keepers: Set::of(&cluster.keepers()),
         memory: image.memory_runs(),
         disks: image.disks(),
     };
@@ -825,6 +1025,7 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
             to: "a".into(),
             begin: false,
             silent: false,
+            knows: (0, 0),
         };
         assert_eq!(ask(&cluster.at(server), &promise).0, Kind::Answer);
         let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
@@ -848,12 +1049,71 @@ fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
     assert_eq!(claim().unwrap().at, at, "what was confirmed is gone");
 }
 
+/// A monitor has a save confirmed by the two other keepers, and dies before its own server's keeper hears of it. That one is
+/// asked again: what it said before is no answer any more.
+#[test]
+fn what_a_claim_was_answered_is_not_said_again() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let never = "600000";
+    let mut options = vec!["--half-mb", "2"];
+    for time in ["--silence-ms", "--closed-ms", "--taken-ms", "--started-ms"] {
+        options.extend([time, never]);
+    }
+    let cluster = Cluster::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let first = cluster.begin("one");
+    cluster.goes_on("the beginning");
+    // All three have its last save.
+    first.quiet.store(true, Ordering::Release);
+    sleep(ms(50));
+    let last = first.now.lock().unwrap().at.save;
+    let start = Instant::now();
+    while (0..3).any(|server| first.have[server].load(Ordering::Acquire) < last) {
+        assert!(start.elapsed() < ms(20_000), "they do not have it");
+        sleep(ms(5));
+    }
+    first.kill();
+    let claim = || cluster.client(0).claim("m", None, ms(10_000)).unwrap();
+    let claimed = claim();
+    let mut image = Image::read(&claimed.dir);
+    let at = At {
+        term: claimed.term,
+        save: claimed.at.save + 1,
+    };
+    let save = image.save(at, claimed.at, 0, 3, 3, &mut Dice(7));
+    let open = Open {
+        machine: "m".into(),
+        token: "one".into(),
+        term: claimed.term,
+        on: "a".into(),
+        keepers: claimed.keepers.clone(),
+        memory: image.memory_runs(),
+        disks: image.disks(),
+    };
+    for server in [1, 2] {
+        let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
+        let (_, body) = receive(&mut stream).unwrap();
+        assert_eq!(said::<Opened>(&body).unwrap().newest, Some(claimed.at));
+        send(&mut stream, &save).unwrap();
+        assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Have);
+    }
+    let again = claim();
+    assert_eq!(again.at, at, "what was confirmed is gone");
+    assert!(again.term > claimed.term);
+    assert!(Image::read(&again.dir) == image);
+}
+
 /// The disks of two keepers are nearly full. The machine waits, since one keeper confirms nothing. But nobody takes its server for
 /// dead, and nobody gives up what was confirmed: whoever claims it goes on from there, and once there is room it runs on.
 #[test]
 fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let cluster = Cluster::new(root.path(), &["--half-mb", "2", "--started-ms", "500"]);
+    // Longer than a busy computer takes, and shorter than this test looks on.
+    let mut options = vec!["--half-mb", "2"];
+    for time in ["--silence-ms", "--closed-ms", "--started-ms"] {
+        options.extend([time, "1500"]);
+    }
+    let cluster = Cluster::new(root.path(), &options);
     (0..3).for_each(|server| cluster.start(server));
     cluster.works();
     cluster.begin("one");
@@ -866,7 +1126,7 @@ fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
         }
         let mut server = cluster.servers[server].lock().unwrap();
         server.kill();
-        server.options.truncate(4);
+        server.options.truncate(8);
         if full {
             let more_than_there_is = ["--room-mb".to_owned(), "1000000000".to_owned()];
             server.options.extend(more_than_there_is);
@@ -877,9 +1137,9 @@ fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
     is_full(1, true);
     cluster.goes_on("the disk of one keeper is full");
     is_full(2, true);
-    sleep(ms(700));
+    sleep(ms(1000));
     let before = *cluster.world.confirmed.lock().unwrap();
-    sleep(ms(1500));
+    sleep(ms(2500));
     assert_eq!(*cluster.world.confirmed.lock().unwrap(), before);
     for server in [1, 2] {
         let state = &cluster.client(server).state().unwrap()[0];
@@ -954,15 +1214,17 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         let at = monitor.now.lock().unwrap().at;
         let start = Instant::now();
         while monitor.confirmed() < at.save {
-            assert!(start.elapsed() < ms(5000), "the last save is not confirmed");
+            assert!(
+                start.elapsed() < ms(5000),
+                "the last save is not confirmed: {at:?}, they have {:?}",
+                monitor.have
+            );
             sleep(ms(1));
         }
         at
     };
     let again = |token: &str| {
-        cluster.world.saves.lock().unwrap().clear();
-        cluster.world.bases.lock().unwrap().clear();
-        *cluster.world.confirmed.lock().unwrap() = At::default();
+        cluster.world.begins_anew();
         let monitor = cluster.begin(token);
         cluster.goes_on("a beginning");
         monitor
@@ -1009,7 +1271,7 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         token: token.into(),
         term,
         on: "a".into(),
-        keepers: cluster.keepers(),
+        keepers: Set::of(&cluster.keepers()),
         memory: Vec::new(),
         disks: Vec::new(),
     };
@@ -1079,6 +1341,7 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         to: "a".into(),
         begin: false,
         silent: false,
+        knows: (0, 0),
     };
     assert_eq!(ask(&cluster.at(1), &promise).0, Kind::Answer);
     let of_the_claim = At {
@@ -1166,14 +1429,22 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
     let monitor = cluster.begin("one");
     cluster.goes_on("the beginning");
     let start = Instant::now();
-    while monitor.have[1].load(Ordering::Acquire) < 40 {
-        assert!(start.elapsed() < ms(10_000));
+    // Its files are laid up to where its last copy was whole, however late that was. The journal has what is newer.
+    let data = cluster.servers[1].lock().unwrap().dir.join("data/m");
+    let laid = || {
+        let states = ["state-0", "state-1"].map(|name| {
+            let bytes = std::fs::read(data.join(name)).ok()?;
+            Some(Head::read(bytes.get(..HEAD)?.try_into().ok()?).ok()?.number)
+        });
+        states.into_iter().flatten().max()
+    };
+    while laid().is_none_or(|laid| monitor.have[1].load(Ordering::Acquire) < laid + 40) {
+        assert!(start.elapsed() < ms(20_000));
         sleep(ms(5));
     }
     monitor.kill();
     sleep(ms(50));
     let kill = |server: usize| cluster.servers[server].lock().unwrap().kill();
-    let data = cluster.servers[1].lock().unwrap().dir.join("data/m");
     let promises = |term| {
         let promise = Ask::Promise {
             machine: "m".into(),
@@ -1182,6 +1453,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
             to: "c".into(),
             begin: false,
             silent: false,
+            knows: (0, 0),
         };
         let (_, body) = ask(&cluster.at(1), &promise);
         match said::<Answer>(&body).unwrap() {
@@ -1205,7 +1477,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
             token: "one".into(),
             term,
             on: "a".into(),
-            keepers: cluster.keepers(),
+            keepers: Set::of(&cluster.keepers()),
             memory: image.memory_runs(),
             disks: image.disks(),
         };
@@ -1278,10 +1550,10 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
         token: "one".into(),
         term: 4,
         on: "b".into(),
-        keepers: vec![Keeper {
+        keepers: Set::of(&[Keeper {
             name: "a".into(),
             at: server.at.clone(),
-        }],
+        }]),
         memory: image.memory_runs(),
         disks: image.disks(),
     };
@@ -1307,6 +1579,7 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
             to: "c".into(),
             begin: false,
             silent: false,
+            knows: (0, 0),
         };
         let (kind, body) = ask(&server.at, &promise);
         (kind, said::<Answer>(&body).ok())
@@ -1345,4 +1618,218 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
     server.start();
     server.wait();
     assert_eq!(server.client().state().unwrap()[0].newest, Some(number(3)));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stops {
+    /// The monitor alone.
+    Monitor,
+    /// A keeper alone.
+    Keeper(usize),
+    /// The whole server that the machine runs on.
+    Server,
+}
+
+/// c is exchanged for d while the machine runs, and something is stopped at each step of it.
+fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
+    let what = format!("{stops:?} at {at:?}, c gone: {c_is_gone}");
+    // Only programs are killed here, and so many keepers at once are too much for one disk.
+    let root = tempfile::tempdir_in("/dev/shm").unwrap();
+    let options = [
+        ["--half-mb", "2"],
+        ["--closed-ms", "300"],
+        ["--taken-ms", "1500"],
+        ["--started-ms", "1000"],
+    ];
+    let cluster = Cluster::new(root.path(), &options.concat());
+    let listening = Arc::new(AtomicBool::new(true));
+    for server in 0..4 {
+        cluster.start(server);
+        let (of, listening) = (cluster.clone(), listening.clone());
+        spawn(move || {
+            while listening.load(Ordering::Acquire) {
+                let client = of.client(server);
+                if let Ok(mut watch) = client.watch() {
+                    while let Ok(_gone) = watch.hear() {
+                        of.run(server);
+                    }
+                }
+                sleep(ms(20));
+            }
+        });
+    }
+    cluster.begin("one");
+    cluster.goes_on("the start");
+    let stop = |server: usize| {
+        cluster.up[server].store(false, Ordering::Release);
+        cluster.servers[server].lock().unwrap().kill();
+        cluster.kill_monitors(server);
+    };
+    if c_is_gone {
+        stop(2);
+        cluster.goes_on("c was killed");
+    }
+    let now = || {
+        let monitors = cluster.monitors.lock().unwrap();
+        monitors.iter().rfind(|monitor| !monitor.over()).cloned()
+    };
+    let exchanges = |monitor: &Monitor| {
+        let there = monitor.step() == Step::Before;
+        if there {
+            *monitor.leaving.lock().unwrap() = Some("c".into());
+        }
+    };
+    let start = Instant::now();
+    let monitor = loop {
+        // On a busy computer another one may run it by now.
+        if let Some(monitor) = now() {
+            exchanges(&monitor);
+            let began = Instant::now();
+            while monitor.step() < at && began.elapsed() < ms(100) {
+                sleep(Duration::from_micros(100));
+            }
+            if monitor.step() >= at {
+                break monitor;
+            }
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            cluster.logs();
+            panic!("{what}: it never gets there");
+        }
+    };
+    let mut dice = Dice(seed * 2 + 1);
+    sleep(Duration::from_micros(dice.below(3000) as u64));
+    let back = match stops {
+        Stops::Monitor => {
+            monitor.kill();
+            None
+        }
+        Stops::Keeper(server) => {
+            cluster.servers[server].lock().unwrap().kill();
+            Some(server)
+        }
+        Stops::Server => {
+            stop(monitor.server);
+            Some(monitor.server)
+        }
+    };
+    // With two of the old three gone and the third one alone it has to wait for one of them.
+    let waits = c_is_gone && at < Step::Through && matches!(back, Some(0 | 1));
+    if !waits {
+        cluster.goes_on(&what);
+    }
+    if let Some(server) = back {
+        cluster.start(server);
+        cluster.up[server].store(true, Ordering::Release);
+    }
+    cluster.goes_on(&what);
+    // Whoever runs it now goes through with it. What it began before it counted is asked for again.
+    let start = Instant::now();
+    loop {
+        if let Some(monitor) = now() {
+            exchanges(&monitor);
+            if monitor.step() == Step::Through {
+                break;
+            }
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            cluster.logs();
+            panic!("{what}: c is never exchanged for d");
+        }
+        sleep(ms(5));
+    }
+    // c counts for nothing: it forgets the machine, which goes on, and then a's server is lost for good.
+    if !c_is_gone && cluster.running() == Some(2) {
+        // It took the machine over before anybody knew that it is to leave.
+        stop(2);
+    } else if !c_is_gone {
+        cluster.client(2).leave("m").unwrap();
+        assert!(cluster.client(2).state().unwrap().is_empty());
+    }
+    cluster.goes_on("c left");
+    // d gets its copy, if it was down.
+    let whole = |server: usize| {
+        let state = cluster.client(server).state().unwrap();
+        state
+            .first()
+            .is_some_and(|kept| kept.whole && kept.connected)
+    };
+    let start = Instant::now();
+    while !(whole(1) && whole(3)) {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{what}: b and d never follow"
+        );
+        sleep(ms(5));
+    }
+    cluster.goes_on("b and d follow");
+    stop(0);
+    if now().is_some_and(|monitor| monitor.server == 0) {
+        panic!("{what}: it cannot run there");
+    }
+    cluster.goes_on("a was lost after c");
+    // One alone, but for a moment in which the next one takes over.
+    let start = Instant::now();
+    loop {
+        let monitors = cluster.monitors.lock().unwrap();
+        let run = monitors.iter().filter(|monitor| !monitor.over());
+        let run: Vec<usize> = run.map(|monitor| monitor.server).collect();
+        assert!(!run.contains(&0) && !run.contains(&2), "{what}: {run:?}");
+        if run.len() == 1 {
+            break;
+        }
+        drop(monitors);
+        assert!(start.elapsed() < ms(10_000), "{what}: {run:?}");
+        sleep(ms(5));
+    }
+    listening.store(false, Ordering::Release);
+}
+
+#[test]
+fn a_keeper_is_exchanged_for_another_one_whatever_stops_at_each_step() {
+    // Many keepers and monitors at once, each with its connections.
+    let mut files = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls get a whole rlimit that outlives them.
+    unsafe {
+        libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut files);
+        files.rlim_cur = files.rlim_max;
+        libc::setrlimit(libc::RLIMIT_NOFILE, &raw const files);
+    }
+    let mut all = Vec::new();
+    for at in [Step::Copies, Step::Both, Step::Alone, Step::Through] {
+        for c_is_gone in [true, false] {
+            for stops in [
+                Stops::Monitor,
+                Stops::Keeper(0),
+                Stops::Keeper(1),
+                Stops::Keeper(2),
+                Stops::Keeper(3),
+                Stops::Server,
+            ] {
+                if !(c_is_gone && stops == Stops::Keeper(2)) {
+                    all.push((stops, at, c_is_gone));
+                }
+            }
+        }
+    }
+    // One of them alone: EXCHANGE=17.
+    if let Ok(one) = std::env::var("EXCHANGE") {
+        all = vec![all[one.parse::<usize>().unwrap()]];
+    }
+    let count = all.len();
+    let next = &AtomicUsize::new(0);
+    let all = &all;
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(move || {
+                while let Some((stops, at, gone)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    exchanged(*stops, *at, *gone, next.load(Ordering::Relaxed) as u64);
+                }
+            });
+        }
+    });
+    println!("{count} exchanges");
 }

@@ -34,6 +34,11 @@ service Vmm {
   // Ends that: what its disks were told to write since is written to them
   // first.
   rpc Unprotect(UnprotectRequest) returns (Busy);
+  // Gives a protected machine that runs here another keeper in the place of
+  // one of its three. Answers at once, also when it is at that already: the
+  // new one first gets a copy, for as long as that takes. Busy.kept says how
+  // far it is.
+  rpc Replace(ReplaceRequest) returns (Busy);
   // The machine is to go on on another server, whose keeper claims it next.
   // It stands still from here on, and this answers once two of its keepers
   // have it as it is then, with all that was sent to it. The claim ends this
@@ -343,6 +348,14 @@ message ProtectRequest {
 
 message UnprotectRequest {}
 
+message ReplaceRequest {
+  string leaving = 1;
+  Keeper coming = 2;
+  // The one that comes is to become none after all. Refused once its word
+  // may count: then it does become one.
+  bool give_up = 3;
+}
+
 message HandOverRequest {}
 
 message StandbyRequest {
@@ -385,6 +398,11 @@ message Kept {
   // The cluster's node key, which the keepers ask for and prove to have
   // too. None: the keepers were started without it.
   optional string node_key = 8;
+  // For a machine that goes on while its keepers change, as the claim found
+  // it: the three they are about to become.
+  repeated Keeper next = 9;
+  // Where those listen that were its keepers before, as the claim says it.
+  repeated string before = 10;
 }
 
 message Keeper {
@@ -428,4 +446,11 @@ message KeptNow {
   // Which keepers have the machine and get each save as it is taken. Any
   // other is away, or still gets its copy.
   repeated string follow = 10;
+  // The three keepers that count, once enough of them wrote down that they
+  // do: from then on nobody else is needed for anything.
+  repeated string keepers = 11;
+  // The one that gets a copy, or got it, to become a keeper.
+  optional string coming = 12;
+  // Which of them all, the one that comes too, get their copy now.
+  repeated string copying = 13;
 }

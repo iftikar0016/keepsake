@@ -246,7 +246,7 @@ pub fn given_to_walked(state: &State, worker: &str) -> u64 {
         machine
             .protected
             .as_ref()
-            .is_some_and(|kept| kept.keepers.contains(&named))
+            .is_some_and(|kept| super::protect::heal::keeps(kept, &named))
             && machine.on.as_ref() != Some(&named)
             && machine.moving.as_ref() != Some(&named)
     });

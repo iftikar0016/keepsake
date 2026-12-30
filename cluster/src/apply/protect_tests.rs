@@ -98,6 +98,7 @@ fn kept(term: u64) -> Reported {
                 sequence: 12,
             }),
         }],
+        ..Default::default()
     })
 }
 
@@ -981,3 +982,6 @@ fn a_point_its_worker_cannot_make_fails_and_says_why() {
     done(&mut state, over("w1", "w2", 2));
     assert_eq!(keeping(&state).past_from, None, "w2 has a past of its own");
 }
+
+#[path = "protect/heal_tests.rs"]
+mod heal;

@@ -60,10 +60,13 @@ impl Runs {
             token: "t".into(),
             term,
             on: "a".into(),
-            keepers: vec![Keeper {
-                name: "a".into(),
-                at: server.at.clone(),
-            }],
+            keepers: Set {
+                keepers: vec![Keeper {
+                    name: "a".into(),
+                    at: server.at.clone(),
+                }],
+                ..Set::default()
+            },
             memory: image.memory_runs(),
             disks: image.disks(),
         };

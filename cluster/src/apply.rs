@@ -624,11 +624,12 @@ type Pass = fn(&mut State);
 
 /// What follows every change that is applied, in order, each pass by its
 /// name.
-const SETTLE: [(&str, Pass); 11] = [
+const SETTLE: [(&str, Pass); 12] = [
     ("hosts", |state| public::settle_hosts(state)),
     ("copies", |state| settle_copies(state)),
     ("unplaced", |state| settle_unplaced(state)),
     ("keepers", |state| protect::choose_keepers(state)),
+    ("other keepers", |state| protect::heal::choose_others(state)),
     ("points", |state| fail_points(state)),
     ("unstartable", |state| stop_unstartable(state)),
     ("stranded", |state| tell_stranded(state)),
@@ -1358,6 +1359,9 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
 fn membership(state: &mut State, node: &str, to: proto::Membership) -> Applied {
     worker_at(state, node)?;
     in_place(state, node, |member| member.set_membership(to));
+    if to == proto::Membership::Draining {
+        protect::heal::drains(state, node);
+    }
     settle_drains(state);
     Ok(Answer::of(worker_at(state, node)?))
 }
@@ -5872,6 +5876,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         }
         Some(Reported::Settled(machine)) if crate::rules::sixteenth(state) => {
             protect::settled_again(state, &machine)
+        }
         Some(Reported::NotTaken(not)) if crate::rules::sixteenth(state) => {
             protect::not_taken(state, not)
         }
@@ -6886,6 +6891,7 @@ mod room;
 pub use room::PIECE as POOL_PIECE;
 pub use room::no_piece;
 mod protect;
+pub(crate) use protect::heal::{all as all_keepers, lacks_another};
 pub use protect::is_kept;
 pub(crate) use protect::lacks_keepers;
 #[cfg(test)]

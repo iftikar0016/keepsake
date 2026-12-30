@@ -1213,6 +1213,10 @@ pub struct Protected {
     pub lifted_for: Option<String>,
     /// A point can be taken of it as it was at any moment since: [`Capture::at`](crate::Capture::at). None while it cannot.
     pub past_from: Option<SystemTime>,
+    /// The one of the three that is gone, or is to go: another worker takes its place. Until then it counts.
+    pub leaving: Option<NodeName>,
+    /// The worker that gets a copy to take that place. None while there is none that can.
+    pub coming: Option<NodeName>,
 }
 
 impl Protected {
@@ -1260,6 +1264,8 @@ impl Machine {
                 behind: kept.behind.into_iter().map(NodeName::from).collect(),
                 lifted_for: Some(kept.lifted_for).filter(|why| !why.is_empty()),
                 past_from: wire::time(kept.past_from.as_ref()),
+                leaving: kept.leaving.and_then(wire::some).map(NodeName::from),
+                coming: kept.coming.and_then(wire::some).map(NodeName::from),
             }),
         })
     }

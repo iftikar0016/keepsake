@@ -38,6 +38,9 @@ pub enum Kind {
     /// The machine ended by itself or was stopped; this number was its last save. No body. Nobody takes it over. The keeper
     /// answers with the same frame once it has that on its disk, flushed.
     End = 7,
+    /// Other keepers count for the machine from now on: a [`Set`], after every save its monitor took before it. The keeper
+    /// answers with a frame of the same kind and number, without a body, once it has that on its disk, flushed.
+    Set = 8,
 
     /// Keeper to monitor, the answer to `Open`: an [`Opened`].
     Opened = 20,
@@ -62,6 +65,7 @@ impl Kind {
             5 => Self::Beat,
             6 => Self::Whole,
             7 => Self::End,
+            8 => Self::Set,
             20 => Self::Opened,
             21 => Self::Have,
             22 => Self::Refused,
@@ -212,6 +216,24 @@ pub struct Keeper {
     pub at: String,
 }
 
+/// Who keeps a machine. Three do. While one of them is exchanged for another there are two threes for a moment, and what is to
+/// count takes two of each: any two of the new three may have none in common with some two of the old ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Set {
+    pub keepers: Vec<Keeper>,
+    /// The three they are about to become; none if they stay.
+    #[serde(default)]
+    pub next: Vec<Keeper>,
+    /// Where those listen that were the machine's keepers before: they are told too once it is protected no more.
+    #[serde(default)]
+    pub before: Vec<String>,
+    /// Which monitor said so, by its term, and which of its words that is. The newest counts.
+    #[serde(default)]
+    pub term: u64,
+    #[serde(default)]
+    pub number: u64,
+}
+
 /// A run of the machine's memory. Pages are numbered through all of its runs, in this order, from 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
@@ -234,8 +256,9 @@ pub struct Open {
     pub term: u64,
     /// The server the machine runs on.
     pub on: String,
-    /// All of the machine's keepers, the one spoken to among them.
-    pub keepers: Vec<Keeper>,
+    /// The machine's keepers as they are now, whatever the one spoken to was told before. It need not be among them: it may
+    /// still get the copy with which it can become one.
+    pub keepers: Set,
     pub memory: Vec<Run>,
     pub disks: Vec<Disk>,
 }
@@ -275,6 +298,9 @@ pub enum Ask {
         /// machine whose link to one keeper broke stays where it is.
         #[serde(default)]
         silent: bool,
+        /// Of which date the keepers are that the one who asks knows: term and number of its `Set`.
+        #[serde(default)]
+        knows: (u64, u64),
     },
     /// From a monitor that ends being protected, on a connection of its own, and between keepers: everything the machine
     /// wrote up to the save `at` is in its volumes, flushed. For a monitor that is its last save, in its own term: a keeper
@@ -305,6 +331,9 @@ pub enum Ask {
     Watch,
     /// From the worker: the machine is protected no more, or is no more. Everything kept of it goes.
     Drop { machine: String },
+    /// From the worker: other keepers have the machine now, which goes on being protected. What is kept of it here goes, and
+    /// nobody else is told.
+    Leave { machine: String },
     /// From a monitor on this server that stands by for the machine: where the machine's memory is kept, and then every save,
     /// as `Save` frames, for as long as the connection lasts and the row of them does not break.
     Follow { machine: String },
@@ -334,6 +363,9 @@ pub enum Answer {
         /// It forgot the machine, and has no whole copy since: everything up to this save is in the volumes.
         #[serde(default)]
         forgotten: Option<At>,
+        /// The machine's keepers, as this one was told last.
+        #[serde(default)]
+        keepers: Set,
         /// What the machine is made of, for a keeper that no monitor told it yet.
         #[serde(default)]
         memory: Vec<Run>,
@@ -349,7 +381,7 @@ pub enum Answer {
         at: At,
         dir: String,
         token: String,
-        keepers: Vec<Keeper>,
+        keepers: Set,
     },
     /// The server a machine ran on fell silent, and this keeper claimed the machine for this server.
     Gone {
@@ -913,6 +945,7 @@ mod tests {
             to: "b".into(),
             begin: false,
             silent: true,
+            knows: (3, 1),
         };
         let bytes = says(Kind::Ask, 0, &ask);
         assert_eq!(said::<Ask>(&bytes[HEAD..]).unwrap(), ask);

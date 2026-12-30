@@ -301,6 +301,8 @@ impl Serialize for crate::Protected {
         out.field("behind", &self.behind)?;
         out.maybe("liftedFor", self.lifted_for.as_ref())?;
         out.maybe("pastFrom", self.past_from.map(Time))?;
+        out.maybe("leaving", self.leaving.as_ref())?;
+        out.maybe("coming", self.coming.as_ref())?;
         out.end()
     }
 }

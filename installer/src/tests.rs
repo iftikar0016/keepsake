@@ -1121,7 +1121,7 @@ addresses = ["203.0.113.10"]
 "#
     );
     let given = rendered(&format!(
-        "[cluster]\nelect_after = 0.3\nmove_still = 0.03\nmove_still_at_most = 2\n\n{nodes}"
+        "[cluster]\nelect_after = 0.3\nreplace_keeper_after = 20\nmove_still = 0.03\nmove_still_at_most = 2\n\n{nodes}"
     ));
     let plain = rendered(&nodes);
     let texts = |cluster: &crate::render::RenderedCluster| -> Vec<String> {
@@ -1137,6 +1137,7 @@ addresses = ["203.0.113.10"]
             config.common.elect_after(),
             std::time::Duration::from_millis(300)
         );
+        assert_eq!(config.common.replace_keeper_after, Some(Span(20.0)));
         assert_eq!(config.common.move_still, Some(Span(0.03)), "{text}");
         assert_eq!(config.common.move_still_at_most, Some(Span(2.0)), "{text}");
     }

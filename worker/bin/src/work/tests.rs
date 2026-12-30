@@ -1365,9 +1365,14 @@ struct StartsOf {
     restarting: std::sync::atomic::AtomicBool,
     /// The keepers that do not follow the machines these vmms save.
     away: Mutex<BTreeSet<String>>,
+    /// The keeper that is to leave and the one that comes, as the vmms were
+    /// asked last, how often they were, and whether that one counts by now.
+    exchange: Mutex<Exchange>,
     /// What these vmms were asked and their worker made ready, in order.
     events: Mutex<Vec<String>>,
 }
+
+type Exchange = (Option<(String, String)>, usize, bool);
 
 type Starts = Arc<StartsOf>;
 
@@ -1413,6 +1418,18 @@ impl FakeVmm {
                         let away = self.6.away.lock().unwrap();
                         let keepers = kept.keepers.iter().map(|keeper| keeper.name.clone());
                         keepers.filter(|keeper| !away.contains(keeper)).collect()
+                    },
+                    keepers: {
+                        let names = kept.keepers.iter().map(|keeper| keeper.name.clone());
+                        match &*self.6.exchange.lock().unwrap() {
+                            (Some((leaving, coming)), _, true) => names
+                                .map(|name| match name == *leaving {
+                                    true => coming.clone(),
+                                    false => name,
+                                })
+                                .collect(),
+                            _ => names.collect(),
+                        }
                     },
                     ..Default::default()
                 }),
@@ -1788,6 +1805,23 @@ impl Vmm for FakeVmm {
         if self.6.saves_late.load(std::sync::atomic::Ordering::SeqCst) {
             self.0.lock().unwrap().confirmed = 0;
             return Err(Status::unavailable("two keepers do not have it yet"));
+        }
+        self.busy()
+    }
+
+    async fn replace(
+        &self,
+        request: Request<vmm::ReplaceRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        let asked = request.into_inner();
+        {
+            let mut exchange = self.6.exchange.lock().unwrap();
+            exchange.1 += 1;
+            if asked.give_up && exchange.2 {
+                return Err(Status::failed_precondition("it counts already"));
+            }
+            let coming = asked.coming.map(|keeper| keeper.name).unwrap_or_default();
+            exchange.0 = (!asked.give_up).then_some((asked.leaving, coming));
         }
         self.busy()
     }

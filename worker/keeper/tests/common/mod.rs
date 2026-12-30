@@ -26,10 +26,22 @@ impl Dice {
     }
 }
 
-/// A port that nobody listens on: others test on the same computer.
+/// A port that is this test's until its process ends, also while its keeper is down: others test on the same computer, and
+/// a keeper of theirs would take part here. Not one that a connection may get as its own.
 pub fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 12_000 + ((std::process::id() * 61 + next) % 20_000) as u16;
+        let file = std::env::temp_dir().join(format!("virtax-test-port-{port}"));
+        let Ok(file) = std::fs::File::create(file) else {
+            continue;
+        };
+        if file.try_lock().is_ok() && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            std::mem::forget(file);
+            return port;
+        }
+    }
 }
 
 /// The cluster's node key, as the keepers find it in their servers' configuration.
@@ -179,18 +191,22 @@ impl Image {
 
     /// Reads the directory of a claim.
     pub fn read(dir: &Path) -> Self {
-        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
-        Self {
-            memory: read("memory"),
-            disk: read("disk-0"),
-            map: read("disk-0.map")
+        Self::reads(dir).unwrap()
+    }
+
+    pub fn reads(dir: &Path) -> std::io::Result<Self> {
+        let read = |name: &str| std::fs::read(dir.join(name));
+        Ok(Self {
+            memory: read("memory")?,
+            disk: read("disk-0")?,
+            map: read("disk-0.map")?
                 .as_chunks()
                 .0
                 .iter()
                 .map(|word| u64::from_le_bytes(*word))
                 .collect(),
-            state: read("state"),
-        }
+            state: read("state")?,
+        })
     }
 
     pub fn memory_runs(&self) -> Vec<Run> {

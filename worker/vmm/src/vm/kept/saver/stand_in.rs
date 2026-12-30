@@ -67,6 +67,8 @@ pub struct StandIn {
     /// Each save is written here and flushed before it is answered.
     journal: Option<File>,
     pub slow_ms: AtomicU64,
+    /// It listens and answers no save, as one whose disk is full.
+    pub mute: AtomicBool,
     pub refuses: AtomicBool,
     /// It does not forget the machine.
     pub remembers: AtomicBool,
@@ -114,6 +116,7 @@ impl StandIn {
             check,
             journal: flushes.then(|| open("journal")).transpose()?,
             slow_ms: AtomicU64::new(0),
+            mute: AtomicBool::new(false),
             refuses: AtomicBool::new(false),
             remembers: AtomicBool::new(false),
             quiet_us: AtomicU64::new(0),
@@ -344,6 +347,10 @@ impl StandIn {
                     drop(has);
                     self.answers(&mut stream, head.number)?;
                 }
+                Kind::Set => {
+                    let _: wire::Set = wire::said(&body)?;
+                    stream.write_all(&wire::frame(Kind::Set, head.number, &[]))?;
+                }
                 Kind::End => {
                     anyhow::ensure!(
                         has.whole && has.newest.save == head.number,
@@ -362,7 +369,9 @@ impl StandIn {
         if slow > 0 {
             std::thread::sleep(Duration::from_millis(slow));
         }
-        stream.write_all(&wire::frame(Kind::Have, save, &[]))?;
+        if !self.mute.load(Ordering::Acquire) {
+            stream.write_all(&wire::frame(Kind::Have, save, &[]))?;
+        }
         Ok(())
     }
 }

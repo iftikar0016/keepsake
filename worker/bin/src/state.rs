@@ -301,6 +301,12 @@ pub struct Protected {
     /// Those of its keepers that are away or still get their copy.
     #[serde(default)]
     pub behind: Vec<NodeName>,
+    /// The keeper that is gone or is to go, and the worker that gets a copy
+    /// to take its place, once there is one that can.
+    #[serde(default)]
+    pub leaving: Option<NodeName>,
+    #[serde(default)]
+    pub coming: Option<NodeName>,
     /// Another one of its keepers, whose worker is to go on with it while the
     /// one it is on lives. A machine that moves so has no `moving`, which
     /// stands for a move that copies it.
@@ -325,6 +331,30 @@ pub struct HandOver {
     pub machine: MachineId,
     pub from: NodeName,
     pub to: NodeName,
+}
+
+impl Protected {
+    /// Whether `node` keeps the machine, or is about to.
+    pub fn keeps(&self, node: &NodeName) -> bool {
+        self.keepers.contains(node) || self.coming.as_ref() == Some(node)
+    }
+}
+
+/// What the cluster is told of a machine's keepers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Keepers {
+    /// Who they are now, if they are others than the cluster has.
+    pub keepers: Vec<NodeName>,
+    /// One that was away for too long: another worker is to take its place.
+    pub replace: Option<NodeName>,
+    /// The one that was to come, and is away too.
+    pub given_up: Option<NodeName>,
+}
+
+impl Keepers {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A protected machine goes on on `to`, whose keeper claimed it in `term`.
@@ -831,6 +861,7 @@ pub enum Change {
         volumes: Vec<(VolumeName, LiveLeft)>,
         token: String,
         behind: Vec<NodeName>,
+        keepers: Keepers,
     },
     /// From the sixteenth rules: the machine is protected no more.
     Unprotected {
@@ -858,7 +889,7 @@ impl State {
                 && !kept.ending
                 && kept.term > 0
                 && kept.term < over.term
-                && kept.keepers.contains(&over.to)
+                && kept.keeps(&over.to)
         }) else {
             return Err(Refused::Wrong(String::from(
                 "the machine cannot be taken over as the cluster is",
@@ -2067,6 +2098,7 @@ impl State {
                 volumes,
                 token,
                 behind,
+                keepers,
             } => {
                 let found = self
                     .machines
@@ -2081,6 +2113,17 @@ impl State {
                         kept.volumes.clone_from(volumes);
                         kept.token.clone_from(token);
                         kept.behind.clone_from(behind);
+                        if !keepers.keepers.is_empty() {
+                            kept.keepers.clone_from(&keepers.keepers);
+                            (kept.leaving, kept.coming) = (None, None);
+                        }
+                        if keepers.given_up.is_some() {
+                            kept.coming = None;
+                        }
+                        // Which other worker comes, a test says.
+                        if keepers.replace.is_some() {
+                            kept.leaving.clone_from(&keepers.replace);
+                        }
                         Ok(())
                     }
                     _ => Err(Refused::Wrong(String::from(

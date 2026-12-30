@@ -86,6 +86,8 @@ pub struct ClusterConfig {
     /// Seconds without the leader before the control nodes elect another; a fraction such as 0.3, for nodes in one place
     /// (defaults to 1)
     pub elect_after: Option<f64>,
+    /// Seconds a keeper of a protected machine is away before another worker takes its place (defaults to 300)
+    pub replace_keeper_after: Option<f64>,
     /// Seconds a moved machine's existing outbound connections keep forwarding via its old worker (defaults to 3600)
     pub left_behind: Option<u64>,
     /// Seconds a moving machine is held still for the switch, what a move aims at; a fraction such as 0.05 (defaults to 0.05)
@@ -730,6 +732,7 @@ impl ClusterSpec {
         check_control_count(self.control.len())?;
         check_spans(
             self.cluster.elect_after,
+            self.cluster.replace_keeper_after,
             self.cluster.move_still,
             self.cluster.move_still_at_most,
         )?;
@@ -1442,9 +1445,15 @@ fn check_file_pools(workers: &[WorkerNode]) -> Result<()> {
     )
 }
 
-fn check_spans(elect_after: Option<f64>, still: Option<f64>, at_most: Option<f64>) -> Result<()> {
+fn check_spans(
+    elect_after: Option<f64>,
+    replace_keeper_after: Option<f64>,
+    still: Option<f64>,
+    at_most: Option<f64>,
+) -> Result<()> {
     for (name, given) in [
         ("cluster.elect_after", elect_after),
+        ("cluster.replace_keeper_after", replace_keeper_after),
         ("cluster.move_still", still),
         ("cluster.move_still_at_most", at_most),
     ] {

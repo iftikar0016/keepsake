@@ -2,13 +2,15 @@
 //! begins and ends that, goes on with a machine from its newest save where any other would be booted, takes over one whose
 //! server fell silent, and puts what was kept of a stopped one into its volumes.
 
+pub(super) mod heal;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use virtax_keeper::wire::{Answer, Ask, At, Begin, Keeper};
+use virtax_keeper::wire::{Answer, Ask, At, Begin, Keeper, Set};
 use virtax_vmm as vmm;
 
 use super::entrances::by_ingress;
@@ -18,7 +20,7 @@ use super::{Hand, LEFT_BEHIND, Shared, durable, fresh, lock, refused, unless_sto
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
-use crate::state::{Change, Layer, LiveLeft, Machine, Phase, Protected, State, TakeOver};
+use crate::state::{Change, Keepers, Layer, LiveLeft, Machine, Phase, Protected, State, TakeOver};
 use crate::vmm::{Processes, Settles};
 use crate::waiting;
 
@@ -64,7 +66,7 @@ pub(super) struct GoesOn<P: Processes> {
     at: At,
     dir: PathBuf,
     pub(super) token: String,
-    keepers: Vec<Keeper>,
+    keepers: Set,
     /// The copy that stood by here for the machine, when it is ready.
     pub(super) standing: Option<StandsBy<P>>,
     /// What is sent to the machine comes to that copy's taps already, and its open connections are known.
@@ -150,7 +152,7 @@ pub(super) fn kept_ahead(machine: &Machine, node: &NodeName) -> bool {
         && machine
             .protected
             .as_ref()
-            .is_some_and(|kept| kept.term > 0 && kept.keepers.contains(node))
+            .is_some_and(|kept| kept.term > 0 && kept.keeps(node))
 }
 
 /// Whether another worker went on with machine `id`, so that whatever `node` still has of it is nobody's. `kept`: it is
@@ -349,6 +351,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 volumes: Vec::new(),
                 token: String::new(),
                 behind: Vec::new(),
+                keepers: Keepers::default(),
             })
             .await
             .map_err(|why| anyhow!("the cluster does not let its volumes be written: {why}"))
@@ -724,6 +727,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     pub(super) fn follow_kept(self: &Arc<Self>, state: &State) {
         self.forget_coming_over();
         let node = self.node();
+        self.forget_away(&state.here(&node).map(|(id, _)| id).collect());
         let serves = !self.parts.cluster.draining();
         let ahead = |machine: &Machine| serves && kept_ahead(machine, &node);
         let now: BTreeSet<MachineId> = state
@@ -778,7 +782,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             machine
                                 .protected
                                 .as_ref()
-                                .is_some_and(|kept| kept.keepers.contains(&node))
+                                .is_some_and(|kept| kept.keeps(&node))
                         })
                 })
                 .collect()
@@ -789,9 +793,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         {
             return;
         }
-        for id in stray(&self.parts.cluster.state()) {
+        let state = self.parts.cluster.state();
+        for id in stray(&state) {
             let machine = id.0.clone();
-            match self.keeper(&Ask::Drop { machine }).await {
+            // While others keep it, it goes on being protected: only this one forgets it, and tells nobody.
+            let kept = state.machines.get(&id).and_then(|it| it.protected.as_ref());
+            let ask = match kept.is_some_and(|kept| !kept.keepers.is_empty()) {
+                true => Ask::Leave { machine },
+                false => Ask::Drop { machine },
+            };
+            match self.keeper(&ask).await {
                 Ok(Answer::Dropped) => {
                     tracing::info!(%id, "a machine that is kept here no more is forgotten by this worker's keeper")
                 }
@@ -865,7 +876,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .machines
                 .get(&id)
                 .and_then(|machine| machine.protected.as_ref())
-                .is_some_and(|kept| kept.keepers.contains(&node));
+                .is_some_and(|kept| kept.keeps(&node));
             if !kept && !self.is_kept_here(&id) {
                 let _ = std::fs::remove_file(file.path());
             }
@@ -909,7 +920,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     continue;
                 };
                 self.note_flows(id, carried(id, &node, &nets, connections.clone()));
-                let keepers = kept.keepers.iter().filter(|to| **to != node);
+                let keepers = kept
+                    .keepers
+                    .iter()
+                    .chain(&kept.coming)
+                    .filter(|to| **to != node);
                 let keepers = keepers.map(|to| (To::Keeper(to.clone()), connections.clone()));
                 let ingresses = by_ingress(&connections).into_iter();
                 let ingresses = ingresses.map(|(at, its)| (To::Ingress(at), its));
@@ -1006,7 +1021,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 && machine
                     .protected
                     .as_ref()
-                    .is_some_and(|kept| kept.keepers.contains(&self.node()))
+                    .is_some_and(|kept| kept.keeps(&self.node()))
         });
         if ours {
             self.note_flows(id, request.clone());
@@ -1157,6 +1172,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 kept.keepers.iter().filter(follows).cloned()
             })
             .collect();
+        let mut word = Keepers::default();
         let term = match now {
             // Being saved is not being protected: what is not confirmed can still be lost. It may take long, or have been
             // begun before this worker was started again.
@@ -1164,7 +1180,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.shared.look_again(id, AGAIN);
                 return Ok(());
             }
-            Some(now) => now.term,
+            Some(now) => {
+                word = self.minds_keepers(id, kept, &now).await?;
+                now.term
+            }
             None => self.begin(id, kept).await?,
         };
         if let Some(running) = &self.running {
@@ -1181,9 +1200,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             false => Some(Vec::new()),
         };
-        let Some(behind) = behind else {
+        if behind.is_none() && word.is_empty() {
             return Ok(());
-        };
+        }
+        let was = behind.is_none();
+        let behind = behind.unwrap_or_else(|| kept.behind.clone());
         self.parts
             .cluster
             .decide(Change::Protected {
@@ -1192,9 +1213,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 volumes,
                 token,
                 behind: behind.clone(),
+                keepers: word.clone(),
             })
             .await
             .map_err(|why| anyhow!("the cluster does not take it as protected yet: {why}"))?;
+        if !word.keepers.is_empty() {
+            tracing::info!(%id, keepers = ?word.keepers, "other keepers have the machine from now on");
+        }
+        if known && was {
+            return Ok(());
+        }
         if known {
             tracing::warn!(%id, ?behind, "which of the machine's keepers are away or still get their copy is another now");
             return Ok(());
@@ -1241,7 +1269,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             kept: Some(vmm::Kept {
                 term,
                 on: self.node().0,
-                keepers: to_the_vmm(&keepers),
+                keepers: to_the_vmm(&keepers.keepers),
+                next: to_the_vmm(&keepers.next),
+                before: keepers.before,
                 token: token.clone(),
                 scratch: self.shared.fresh_scratch(id)?,
                 goes_on: None,
@@ -1616,7 +1646,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(vmm::Kept {
             term: from.term,
             on: self.node().0,
-            keepers: to_the_vmm(&from.keepers),
+            keepers: to_the_vmm(&from.keepers.keepers),
+            next: to_the_vmm(&from.keepers.next),
+            before: from.keepers.before.clone(),
             token: from.token.clone(),
             scratch: self.shared.fresh_scratch(id)?,
             goes_on: Some(vmm::GoesOn {

@@ -41,7 +41,7 @@ impl Monitor {
             token: "t".into(),
             term: 1,
             on: "elsewhere".into(),
-            keepers: names.into(),
+            keepers: Set::of(&names),
             memory: image.memory_runs(),
             disks: image.disks(),
         };

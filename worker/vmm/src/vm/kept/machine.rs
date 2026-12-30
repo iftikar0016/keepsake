@@ -351,6 +351,15 @@ impl Vm {
         }
     }
 
+    /// Gives the machine another keeper, or gives that up, while it goes on.
+    pub fn replace_keeper(&self, asked: proto::ReplaceRequest) -> anyhow::Result<()> {
+        let saver = lock(&self.saver);
+        saver
+            .as_ref()
+            .context("the machine is not protected")?
+            .replace(asked)
+    }
+
     /// The machine's devices as its saver sees them, for what is done with them while the machine goes on.
     pub fn kept_devices(&self) -> Vec<Arc<dyn super::gate::Kept>> {
         lock(&self.root)
@@ -411,7 +420,9 @@ impl Vm {
         })?;
         std::thread::spawn(|| {
             std::thread::sleep(UNCLAIMED);
-            tracing::error!("nobody claimed the machine that was handed over: one of its keepers goes on with it");
+            tracing::error!(
+                "nobody claimed the machine that was handed over: one of its keepers goes on with it"
+            );
             std::process::exit(1);
         });
         Ok(())

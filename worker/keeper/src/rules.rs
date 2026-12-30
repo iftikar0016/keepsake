@@ -1,10 +1,135 @@
 //! The decisions of a keeper, each a function of what it knows and nothing else. The keeper calls these, and so does the
 //! model that tries every order of events there can be (`rules/model.rs`).
 
-use crate::wire::At;
+use crate::wire::{At, Keeper, Set};
 
 #[cfg(test)]
 mod model;
+
+impl Set {
+    /// The three a machine begins to be kept by.
+    #[must_use]
+    pub fn of(keepers: &[Keeper]) -> Self {
+        Self {
+            keepers: keepers.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    /// The newer of two is the one that counts.
+    #[must_use]
+    pub fn date(&self) -> (u64, u64) {
+        (self.term, self.number)
+    }
+
+    /// Everybody whose word may count, each once.
+    pub fn all(&self) -> impl Iterator<Item = &Keeper> {
+        let new = |keeper: &&Keeper| self.keepers.iter().all(|it| it.name != keeper.name);
+        self.keepers.iter().chain(self.next.iter().filter(new))
+    }
+
+    /// Whether `name` stays one of the machine's keepers.
+    #[must_use]
+    pub fn stays(&self, name: &str) -> bool {
+        let last = match self.next.is_empty() {
+            true => &self.keepers,
+            false => &self.next,
+        };
+        last.iter().any(|keeper| keeper.name == name)
+    }
+
+    /// The same keepers, as the monitor of a new term begins with them. That takes the place of whatever else a keeper may
+    /// have heard from a monitor before: had it counted, the claim would have found it.
+    #[must_use]
+    pub fn in_term(&self, term: u64) -> Self {
+        Self {
+            term,
+            number: 0,
+            ..self.clone()
+        }
+    }
+
+    /// The first step to other keepers: `coming` is about to take the place of `leaving`. `None` while there is a change
+    /// already, and if that is no change of these three.
+    #[must_use]
+    pub fn changing(&self, leaving: &str, coming: &Keeper) -> Option<Self> {
+        let there = |name: &str| self.keepers.iter().any(|keeper| keeper.name == name);
+        if !self.next.is_empty() || !there(leaving) || there(&coming.name) {
+            return None;
+        }
+        let mut next = self.keepers.clone();
+        for keeper in next.iter_mut().filter(|keeper| keeper.name == leaving) {
+            keeper.clone_from(coming);
+        }
+        Some(Self {
+            next,
+            number: self.number + 1,
+            ..self.clone()
+        })
+    }
+
+    /// The second and last step: the new three alone.
+    #[must_use]
+    pub fn changed(&self) -> Self {
+        let mut before = self.before.clone();
+        let left = self
+            .keepers
+            .iter()
+            .filter(|keeper| !self.stays(&keeper.name));
+        before.extend(left.map(|keeper| keeper.at.clone()));
+        before.retain(|at| self.next.iter().all(|keeper| keeper.at != *at));
+        before.sort_unstable();
+        before.dedup();
+        Self {
+            keepers: self.next.clone(),
+            next: Vec::new(),
+            before,
+            term: self.term,
+            number: self.number + 1,
+        }
+    }
+}
+
+/// Rule 1, and how many it takes for all others: two of the three keepers, and while they change two of the new three as well.
+/// Whatever that many did or know, that many others cannot miss.
+#[must_use]
+pub fn enough(of: &Set, has: impl Fn(&str) -> bool) -> bool {
+    let two = |of: &[Keeper]| of.iter().filter(|keeper| has(&keeper.name)).count() >= 2;
+    two(&of.keepers) && (of.next.is_empty() || two(&of.next))
+}
+
+/// The newest save that enough keepers have, where `have` says up to which one each does.
+#[must_use]
+pub fn confirmed(of: &Set, have: impl Fn(&str) -> u64) -> u64 {
+    let up_to = of.all().map(|keeper| have(&keeper.name));
+    let sure = up_to.filter(|save| enough(of, |name| have(name) >= *save));
+    sure.max().unwrap_or(0)
+}
+
+/// Whether the new three may count alone from now on: enough wrote down that the keepers change, so any claim hears of it, and
+/// every save that was ever confirmed, by the old three alone too, is with two of the new ones.
+#[must_use]
+pub fn may_count_alone(
+    changing: &Set,
+    wrote: impl Fn(&str) -> bool,
+    have: impl Fn(&str) -> u64,
+    ever_confirmed: u64,
+) -> bool {
+    enough(changing, wrote) && confirmed(changing, have) >= ever_confirmed
+}
+
+/// Whether a keeper writes down that these are the machine's keepers: a word of the monitor it promised, and no late one.
+#[must_use]
+pub fn may_change(now: &Promise, heard_in: u64, known: &Set, new: &Set) -> bool {
+    heard_in == now.term && new.term == heard_in && new.date() >= known.date()
+}
+
+/// Whether `who`, who knows the keepers of the date `knows`, is worth a promise. Not one that is no keeper any more and did not
+/// hear of it: it could not go on with the machine, and would keep those from it that can. That is no matter of safety.
+#[must_use]
+pub fn may_ask(known: &Set, who: &str, knows: (u64, u64)) -> bool {
+    knows > known.date() || known.keepers.is_empty() || known.stays(who)
+}
 
 /// The highest term a keeper promised, and to which server.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]

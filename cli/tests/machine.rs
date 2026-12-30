@@ -2364,7 +2364,7 @@ async fn a_paused_machine_moved_with_wait_ends_once_it_is_there_as_it_was() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_is_protected_and_unprotected_and_says_by_whom() {
-    let api = serve(84).await;
+    let api = serve(101).await;
     let said = async |words: &[&str]| {
         let output = vx(api, words, b"").await;
         assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -2391,6 +2391,28 @@ async fn a_machine_is_protected_and_unprotected_and_says_by_whom() {
         now.contains("Protected: by worker-1 (runs it), worker-3 and worker-2\n"),
         "{now}"
     );
+    for (coming, words) in [
+        (
+            Some("worker-4"),
+            "by worker-1 (runs it), worker-3 and worker-2, which is behind; worker-4 gets a copy, to take the place of worker-2\n",
+        ),
+        (
+            None,
+            "by worker-1 (runs it), worker-3 and worker-2, which is behind; another worker is to take the place of worker-2, and none has room for it\n",
+        ),
+    ] {
+        if let Some(kept) = &mut GUARDED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+        {
+            kept.behind = vec!["worker-2".to_owned()];
+            kept.leaving = Some("worker-2".to_owned());
+            kept.coming = coming.map(str::to_owned);
+        }
+        let now = said(&get).await;
+        assert!(now.contains(words), "{now}");
+    }
     let resized = vx(api, &["machine", "resize", "m-guarded", "--cpus", "2"], b"").await;
     let told = text(&resized.stderr);
     assert!(told.contains("protected again by itself"), "{told}");

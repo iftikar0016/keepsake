@@ -246,16 +246,9 @@ impl Try {
     fn new(memory: u64) -> Self {
         let dir = tempfile::tempdir_in("/dev/shm").unwrap();
         let blocks = Served::serve(dir.path(), &tokio::runtime::Handle::current());
-        let mut named = Vec::new();
-        for number in 0..3 {
-            let name = format!("server-{number}");
-            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let at = free.local_addr().unwrap().to_string();
-            drop(free);
-            let home = dir.path().join(&name);
-            std::fs::create_dir(&home).unwrap();
-            named.push(wire::Keeper { name, at });
-        }
+        let named = (0..3)
+            .map(|number| Self::server(dir.path(), number))
+            .collect();
         let mut trial = Self {
             archive: guest(dir.path()),
             blocks,
@@ -278,6 +271,24 @@ impl Try {
             trial.keeper_is_up(number);
         }
         trial
+    }
+
+    fn server(dir: &Path, number: usize) -> wire::Keeper {
+        let name = format!("server-{number}");
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap().to_string();
+        std::fs::create_dir(dir.join(&name)).unwrap();
+        wire::Keeper { name, at }
+    }
+
+    /// One more server, whose keeper has nothing of the machine.
+    fn another(&mut self) -> usize {
+        let number = self.named.len();
+        self.named.push(Self::server(self.dir.path(), number));
+        let keeper = self.start_keeper(number);
+        self.keepers.push(keeper);
+        self.keeper_is_up(number);
+        number
     }
 
     fn start_keeper(&self, number: usize) -> Program {
@@ -354,17 +365,20 @@ impl Try {
     }
 
     fn kept(&self, claimed: &Claimed, on: usize) -> Kept {
-        Kept {
-            term: claimed.term,
-            on: self.named[on].name.clone(),
-            keepers: claimed
-                .keepers
-                .iter()
+        let named = |of: &[virtax_keeper::wire::Keeper]| -> Vec<Keeper> {
+            of.iter()
                 .map(|keeper| Keeper {
                     name: keeper.name.clone(),
                     at: keeper.at.clone(),
                 })
-                .collect(),
+                .collect()
+        };
+        Kept {
+            term: claimed.term,
+            on: self.named[on].name.clone(),
+            keepers: named(&claimed.keepers.keepers),
+            next: named(&claimed.keepers.next),
+            before: claimed.keepers.before.clone(),
             token: claimed.token.clone(),
             scratch: self
                 .dir
@@ -547,6 +561,14 @@ impl Try {
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    async fn kept_now(&self, monitor: &mut Monitor) -> KeptNow {
+        let answer = monitor.client.holding(HoldingRequest::default()).await;
+        let Some(holding_answer::Holding::Busy(busy)) = answer.unwrap().into_inner().holding else {
+            panic!("the monitor has no machine");
+        };
+        busy.kept.expect("it is protected")
     }
 
     async fn guest_starts_again(&self, monitor: &Monitor) {
@@ -1808,4 +1830,83 @@ async fn machines_start_from_moments_of_its_past_and_say_what_it_said_then() {
         );
         vm.going();
     }
+}
+
+/// A keeper is gone for good, and another one gets its place while the guest works and a caller asks it all the time. Then the
+/// first server is lost too: the machine goes on beside each of the two that are left, which only have it since.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others"]
+async fn a_keeper_that_is_gone_is_exchanged_while_the_machine_runs() {
+    let mut trial = Try::new(2048 << 20);
+    trial.fill = 1200;
+    let mut monitor = trial.up(None).await;
+    trial.goes_on("its boot").await;
+    let began = Instant::now();
+    while !trial.heard.filled.load(Ordering::SeqCst) {
+        assert!(began.elapsed() < 6 * WITHIN, "{}", trial.logs());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    trial.protect(&mut monitor, 0).await;
+    let connection = Connection::open();
+    connection.goes_on("it was protected").await;
+    trial.keepers[2].dies();
+    let another = trial.another();
+    let waited = || Duration::from_micros(connection.waited.swap(0, Ordering::SeqCst));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (_, asked) = (waited(), connection.asked.load(Ordering::SeqCst));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (before, two) = (waited(), trial.kept_now(&mut monitor).await);
+    let answered = (connection.asked.load(Ordering::SeqCst) - asked) / 2;
+
+    let asked = connection.asked.load(Ordering::SeqCst);
+    let began = Instant::now();
+    let replace = ReplaceRequest {
+        leaving: trial.named[2].name.clone(),
+        coming: Some(Keeper {
+            name: trial.named[another].name.clone(),
+            at: trial.named[another].at.clone(),
+        }),
+        give_up: false,
+    };
+    monitor.client.replace(replace.clone()).await.unwrap();
+    let names = |of: &[usize]| -> Vec<String> {
+        of.iter().map(|at| trial.named[*at].name.clone()).collect()
+    };
+    let now = loop {
+        let now = trial.kept_now(&mut monitor).await;
+        if now.keepers == names(&[0, 1, another]) {
+            break now;
+        }
+        assert_eq!(now.keepers, names(&[0, 1, 2]), "nobody else, until then");
+        assert!(began.elapsed() < 6 * WITHIN, "{now:?}\n{}", trial.logs());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let took = began.elapsed();
+    let during = waited();
+    let rate = (connection.asked.load(Ordering::SeqCst) - asked) as f64 / took.as_secs_f64();
+    println!(
+        "virtax-try: exchanged in {took:.1?}; {answered} answers a second before, the longest wait {before:.1?}, still {}/{} us; {rate:.0} a second meanwhile, the longest wait {during:.1?}, still {}/{} us",
+        two.still_p50_us, two.still_p99_us, now.still_p50_us, now.still_p99_us
+    );
+    // Asked again it says so, and it is too late to give it up.
+    monitor.client.replace(replace.clone()).await.unwrap();
+    let late = ReplaceRequest {
+        give_up: true,
+        ..replace
+    };
+    monitor.client.replace(late).await.unwrap_err();
+
+    trial.keepers[0].dies();
+    for on in [1, another, 1] {
+        monitor.program.dies();
+        let claimed = trial.keeper(on).claim(NAME, None, WITHIN).unwrap();
+        let kept = trial.kept(&claimed, on);
+        assert_eq!(claimed.keepers.keepers[2].name, trial.named[another].name);
+        monitor = trial.up(Some(kept)).await;
+        trial.goes_on("two servers were lost").await;
+        connection.goes_on("two servers were lost").await;
+    }
+    let (answered, longest) = connection.close();
+    println!("virtax-try: {answered} questions answered in all, the longest wait {longest:.0?}");
+    drop(monitor.program);
 }

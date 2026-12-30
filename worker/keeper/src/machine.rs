@@ -19,7 +19,7 @@ use crate::rules::{self, Opens};
 use crate::store::{
     Bygone, Files, Frame, Free, Journal, Known, Moment, Order, Settling, Shape, Shown, Store,
 };
-use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, says};
+use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, Set, said, says};
 
 /// The last saves stay in memory up to this size, for a keeper that is a few behind.
 const RECENT: usize = 32 << 20;
@@ -209,6 +209,8 @@ struct Held {
     followers: Vec<Follower>,
     /// Claimed for this server, and no monitor has opened it yet.
     claimed: Option<Claimed>,
+    /// This server's worker was answered with that one.
+    given: bool,
     since: Since,
     damaged: Option<String>,
     /// The disk failed, or the machine is dropped: nothing more is said for it.
@@ -298,10 +300,11 @@ pub struct Sizes {
 }
 
 /// What a keeper says with its promise.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Given {
     pub newest: Option<At>,
     pub forgotten: Option<At>,
+    pub keepers: Set,
 }
 
 /// What a machine is forgotten at when the worker says so: nothing can be newer. The worker speaks for the cluster, and has
@@ -355,6 +358,7 @@ impl Machine {
                 connections: 0,
                 followers: Vec::new(),
                 claimed: None,
+                given: false,
                 since: Since::Started(now()),
                 damaged,
                 broken: None,
@@ -494,6 +498,11 @@ impl Machine {
                 to: about.to,
             }));
         }
+        // A word that was sent before the newest one here may come after it.
+        let keepers = match open.keepers.date() >= about.keepers.date() {
+            true => &open.keepers,
+            false => &about.keepers,
+        };
         let said = Shape {
             memory: open.memory.clone(),
             disks: open.disks.clone(),
@@ -501,13 +510,15 @@ impl Machine {
         let same = about.shape == said;
         if opens == Opens::PromiseFirst
             || about.ended
-            || about.keepers != open.keepers
+            || about.keepers != *keepers
+            || about.out
             || about.said != said
         {
             self.change(&mut held, |about| {
                 about.term = open.term;
                 about.to.clone_from(&open.on);
-                about.keepers.clone_from(&open.keepers);
+                about.keepers.clone_from(keepers);
+                about.out = false;
                 about.ended = false;
                 about.said = said;
             })
@@ -560,10 +571,53 @@ impl Machine {
         self.change(&mut held, |about| about.ended = true)
     }
 
-    /// Rule 3. Promises `term` to the server `to` and says what the newest save here is. The promise is on the disk before
+    /// The monitor says who keeps the machine from now on. On the disk once this returns.
+    fn changes(&self, from: From, term: u64, keepers: Set) -> Result<()> {
+        let mut held = lock(&self.held);
+        self.may_write(&held, from)?;
+        let about = self.known.now();
+        ensure!(
+            rules::may_change(&about.promise(), term, &about.keepers, &keepers),
+            "keepers of {:?} do not follow those of {:?}",
+            keepers.date(),
+            about.keepers.date()
+        );
+        let names = |of: &[crate::wire::Keeper]| {
+            let names: Vec<_> = of.iter().map(|keeper| keeper.name.as_str()).collect();
+            names.join(", ")
+        };
+        crate::say!(
+            "{}: kept by {}{}",
+            self.name,
+            names(&keepers.keepers),
+            match keepers.next.is_empty() {
+                true => String::new(),
+                false => format!(", and by {} soon", names(&keepers.next)),
+            }
+        );
+        self.change(&mut held, |about| about.keepers = keepers)
+    }
+
+    /// A claim heard of newer keepers than this one knew.
+    pub fn learns(&self, keepers: &Set) -> Result<()> {
+        let mut held = lock(&self.held);
+        self.may_write(&held, From::Claim)?;
+        if keepers.date() <= self.known.now().keepers.date() {
+            return Ok(());
+        }
+        self.change(&mut held, |about| about.keepers.clone_from(keepers))
+    }
+
+    /// Rule 3. Promises `term` to the server `to`, which knows the keepers of the date `knows`, and says what the newest save here is. The promise is on the disk before
     /// this returns, and the monitor of a lower term is not heard from then on: what it may still have had answered is part
     /// of what this says.
-    pub fn promise(&self, term: u64, to: &str, wanted: For<'_>) -> Result<Given, NotPromised> {
+    pub fn promise(
+        &self,
+        term: u64,
+        to: &str,
+        knows: (u64, u64),
+        wanted: For<'_>,
+    ) -> Result<Given, NotPromised> {
         let no = |why: String| Err(NotPromised::No(why));
         let mut held = lock(&self.held);
         let lost = held
@@ -598,6 +652,9 @@ impl Machine {
                 to: about.to,
             }));
         }
+        if !rules::may_ask(&about.keepers, to, knows) {
+            return no(format!("{to} is no keeper of this machine any more"));
+        }
         self.change(&mut held, |about| {
             about.term = term;
             to.clone_into(&mut about.to);
@@ -620,6 +677,7 @@ impl Machine {
         Ok(Given {
             newest: rules::has_to_go_on_from(held.newest, held.open),
             forgotten: about.forgotten,
+            keepers: about.keepers,
         })
     }
 
@@ -891,6 +949,14 @@ impl Machine {
         lock(&self.held).claimed.clone()
     }
 
+    /// The claim that is there for this server's worker, which gets it once. A monitor of that term may have had saves confirmed
+    /// by the two other keepers since, and died before this one heard of it: asked again, a claim asks them again.
+    pub fn gives_claimed(&self) -> Option<Claimed> {
+        let mut held = lock(&self.held);
+        let given = std::mem::replace(&mut held.given, true);
+        held.claimed.clone().filter(|_| !given)
+    }
+
     /// Whether this is another reason than the one before it.
     pub fn is_news(&self, why: &str) -> bool {
         let mut said = lock(&self.why_not);
@@ -912,6 +978,7 @@ impl Machine {
         );
         held.since = Since::Promised(now());
         held.claimed = Some(claimed.clone());
+        held.given = false;
         lock(&self.why_not).clear();
         Ok(())
     }
@@ -933,12 +1000,9 @@ impl Machine {
         {
             return None;
         }
-        let line = about
-            .keepers
-            .iter()
-            .filter(|keeper| keeper.name != about.to);
+        let line = about.keepers.all().map(|keeper| &keeper.name);
         let line = line
-            .map(|keeper| &keeper.name)
+            .filter(|name| **name != about.to && about.keepers.stays(name))
             .position(|name| name == me)?;
         let (since, wait) = match held.since {
             Since::Started(at) => (at, times.started),
@@ -1009,6 +1073,33 @@ impl Machine {
             // From here on nothing is promised, taken in or answered.
             self.fail_held(&mut held, "it is protected no more");
         }
+        self.empties(|about| {
+            about.lost = false;
+            about.out = false;
+            // A late word of less changes nothing about who is still to be told.
+            if about.forgotten < Some(at) {
+                about.forgotten = Some(at);
+                about.left = left;
+            }
+        })
+        .map_err(failed)
+    }
+
+    /// Other keepers have the machine now, and it goes on being protected: what is kept of it here may be removed once this
+    /// returns. What was promised still holds, and nothing is said of what was here. This `Machine` is of no more use.
+    pub fn leave(&self) -> Result<()> {
+        {
+            let mut held = lock(&self.held);
+            if let Some(why) = &held.broken {
+                bail!("{why}");
+            }
+            self.fail_held(&mut held, "other keepers have it");
+        }
+        Ok(self.empties(|about| (about.lost, about.out) = (true, true))?)
+    }
+
+    /// Nothing that is kept counts any more, and that is written down with the `change`.
+    fn empties(&self, change: impl FnOnce(&mut crate::store::About)) -> std::io::Result<()> {
         // The threads may still be writing down how far the files are. That has to be over first.
         self.pace.hurry(Duration::from_hours(1));
         lock(&self.orders).take();
@@ -1021,17 +1112,10 @@ impl Machine {
         if let Some(keeps_past) = keeps_past {
             let _ = keeps_past.join();
         }
-        self.known
-            .change(|about| {
-                about.laid = None;
-                about.lost = false;
-                // A late word of less changes nothing about who is still to be told.
-                if about.forgotten < Some(at) {
-                    about.forgotten = Some(at);
-                    about.left = left;
-                }
-            })
-            .map_err(failed)?;
+        self.known.change(|about| {
+            about.laid = None;
+            change(about);
+        })?;
         self.place.close();
         Ok(())
     }
@@ -1056,12 +1140,13 @@ impl Machine {
         });
     }
 
-    /// A machine that was forgotten begins to be kept again, under another token.
-    pub fn begin_again(&self, token: &str, keepers: &[crate::wire::Keeper]) -> Result<()> {
+    /// A machine that was forgotten, or was kept elsewhere at last, begins to be kept again, under another token.
+    pub fn begin_again(&self, token: &str, keepers: &Set) -> Result<()> {
         let mut held = lock(&self.held);
         self.may_write(&held, From::Claim)?;
+        let about = self.known.now();
         ensure!(
-            self.known.now().forgotten.is_some(),
+            about.forgotten.is_some() || about.out,
             "it is still kept under another token"
         );
         self.change(&mut held, |about| about.begin_again(token, keepers))?;
@@ -1070,6 +1155,7 @@ impl Machine {
         }
         // A journal that was made for the old token is not read with the new one.
         held.journal = None;
+        held.damaged = None;
         held.followers.clear();
         held.since = Since::Promised(now());
         Ok(())
@@ -1171,7 +1257,7 @@ impl<'a> Intake<'a> {
     }
 
     /// Takes one frame. What is to be answered, if anything: `Have` with the number of the save up to which all is on the disk
-    /// now, or `End` as it came.
+    /// now, or `End` or `Set` as it came.
     pub fn take(&mut self, head: &Head, blocks: Blocks) -> Result<Option<Kind>> {
         let taken = self.take_in(head, blocks);
         if let Err(error) = &taken
@@ -1247,6 +1333,12 @@ impl<'a> Intake<'a> {
                 self.machine.ended(number)?;
                 crate::say!("{}: it ended with save {}", self.machine.name, head.number);
                 Some(Kind::End)
+            }
+            Kind::Set => {
+                let body = &blocks[HEAD..HEAD + head.length as usize];
+                head.holds(body)?;
+                self.machine.changes(self.from, self.term, said(body)?)?;
+                Some(Kind::Set)
             }
             kind => bail!("a {kind:?} is nothing a monitor says"),
         };

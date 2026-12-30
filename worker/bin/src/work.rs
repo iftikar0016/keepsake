@@ -1467,6 +1467,10 @@ struct Shared<C, P: Processes> {
     /// The keepers of each machine that runs here that are behind, or behind
     /// no more, and since when, until the cluster's record says so.
     lagging: Mutex<BTreeMap<MachineId, (Vec<NodeName>, Instant)>>,
+    /// Since when keepers of the machines here are away, and after how long
+    /// another worker is to take the place of one.
+    away: Mutex<protect::heal::Away>,
+    replaced_after: Duration,
     /// The protected machines that are being handed over to this worker.
     taking_handed: Mutex<BTreeSet<MachineId>>,
     /// Those that are to be handed over from here, to whom and since when.
@@ -4329,6 +4333,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 asked_to_stand_by: Mutex::default(),
                 coming_over: Mutex::default(),
                 lagging: Mutex::default(),
+                away: Mutex::default(),
+                replaced_after: protect::heal::REPLACED_AFTER,
                 taking_handed: Mutex::default(),
                 handing: Mutex::default(),
                 settling: Mutex::default(),
@@ -4487,6 +4493,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// With this server's keeper, which has machines protected.
     pub fn with_keeper(mut self, at: PathBuf) -> Self {
         self.shared_mut().keeper = Some(at);
+        self
+    }
+
+    /// With the time after which another worker takes the place of a keeper
+    /// that is away, if it is not the usual one.
+    pub fn with_replaced_after(mut self, after: Option<Duration>) -> Self {
+        if let Some(after) = after {
+            self.shared_mut().replaced_after = after;
+        }
         self
     }
 

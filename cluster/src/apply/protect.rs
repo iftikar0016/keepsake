@@ -4,6 +4,8 @@
 //! to a volume or freeze it is refused meanwhile, since those ends would no longer be true: its protection is lifted first
 //! ([`lift`]).
 
+pub mod heal;
+
 use std::collections::{BTreeSet, HashSet};
 
 use virtax_machine::proto as model;
@@ -140,21 +142,34 @@ pub(super) fn past_from(state: &mut State, past: &proto::reported::PastFrom) -> 
     noted()
 }
 
-/// Why `worker` cannot leave the cluster while it keeps a protected machine.
-/// Unprotected and protected again, that machine gets three keepers that are
-/// there.
+/// Why `worker` cannot leave the cluster while it keeps a protected machine,
+/// or is about to: until that machine has another keeper ([`heal::replace`]).
 pub(super) fn kept_by(state: &State, worker: &str) -> Option<Refusal> {
     let machine = state.table::<Machines>().in_order().find(|machine| {
         machine
             .protected
             .as_ref()
-            .is_some_and(|kept| kept.keepers.iter().any(|keeper| keeper == worker))
+            .is_some_and(|kept| heal::keeps(kept, worker))
     })?;
+    let goes = machine.protected.as_ref().and_then(|kept| {
+        let coming = || {
+            kept.coming
+                .as_deref()
+                .unwrap_or("no other worker yet: none has room")
+        };
+        (kept.leaving.as_deref() == Some(worker)).then(coming)
+    });
     let mut refusal = protected(machine);
-    refusal.reason = format!(
-        "worker {worker} is one of the three that keep the protected machine {}: unprotect the machine first, and protect it again once the worker has left",
-        machine.id
-    );
+    refusal.reason = match goes {
+        Some(coming) => format!(
+            "worker {worker} keeps the protected machine {} until another worker does in its place: {coming}",
+            machine.id
+        ),
+        None => format!(
+            "worker {worker} is one of the three that keep the protected machine {}: a keeper that is gone is exchanged for another one after a while, or unprotect the machine first, and protect it again once the worker has left",
+            machine.id
+        ),
+    };
     Some(refusal)
 }
 
@@ -330,6 +345,7 @@ pub(super) fn said(state: &mut State, said: proto::reported::Kept) -> Applied {
             return Err(malformed("volumes whose frozen layers the pool has whole"));
         }
     }
+    heal::said(state, &said)?;
     change_machine(state, &said.machine, |machine| {
         if let Some(kept) = &mut machine.protected {
             if said.term > kept.term {
@@ -381,7 +397,8 @@ fn expected<'s>(
     if (machine.phase(), machine.wanted()) != (Phase::Running, Phase::Running) {
         return Err("the machine is not wanted running, or does not run");
     }
-    if to == from || !kept.keepers.iter().any(|keeper| keeper == to) {
+    // One that is about to become a keeper may count already, by what the machine's keepers know.
+    if to == from || !heal::keeps(kept, to) {
         return Err("the worker is not another one of the machine's keepers");
     }
     worker_at(state, to).map_err(|_| "the worker is not a member")?;
@@ -443,6 +460,7 @@ fn goes_on_at(
         if let Some(kept) = &mut machine.protected {
             // What the worker before knew of them. This one says anew.
             kept.behind.clear();
+            heal::went_on(kept, to);
             change(kept);
             kept.past_from = None;
         }

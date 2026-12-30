@@ -777,7 +777,7 @@ fn new_trial(seed: u64, disk: Sim, broken: Break) -> Trial {
     let about = About {
         machine: "m".into(),
         token: "token".into(),
-        keepers: Vec::new(),
+        keepers: crate::wire::Set::default(),
         term: 1,
         to: "a".into(),
         ended: false,
@@ -788,6 +788,7 @@ fn new_trial(seed: u64, disk: Sim, broken: Break) -> Trial {
         journal: journal::FIRST,
         forgotten: None,
         lost: false,
+        out: false,
         left: Vec::new(),
         past: Vec::new(),
     };

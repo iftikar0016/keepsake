@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use kvm_ioctls::{Kvm, VcpuFd};
 use virtax_keeper::wire::{Run, SECTOR};
@@ -193,6 +193,8 @@ struct Outside {
     heard: Mutex<Vec<u64>>,
     wrong: Mutex<Vec<String>>,
     keepers: Vec<Arc<StandIn>>,
+    /// The devices write so many bytes at once besides.
+    much: AtomicUsize,
     /// The keeper that was told to forget, until it is whole again.
     forgets: Mutex<Option<usize>>,
 }
@@ -231,6 +233,12 @@ impl Scribbler {
                 guest
                     .write_slice(&bytes, GuestAddress(at))
                     .expect("written");
+            }
+            let much = self.outside.much.load(Ordering::Acquire);
+            if self.disk && much > 0 {
+                let bytes = vec![1 + dice.roll(255) as u8; much];
+                let at = GuestAddress(u64::from(FIRST) + dice.roll(8 << 20));
+                guest.write_slice(&bytes, at).expect("written");
             }
             if self.disk {
                 let (sector, count) = (dice.roll(4000), 1 + dice.roll(8));
@@ -585,7 +593,15 @@ fn trouble(outside: &Outside, time: Duration, dice: &mut Dice) {
 }
 
 fn outside(directory: &std::path::Path, checked: &Arc<AtomicU64>) -> Arc<Outside> {
-    let keepers = (0..3).map(|_| {
+    outside_with(3, directory, checked)
+}
+
+fn outside_with(
+    keepers: usize,
+    directory: &std::path::Path,
+    checked: &Arc<AtomicU64>,
+) -> Arc<Outside> {
+    let keepers = (0..keepers).map(|_| {
         StandIn::start("127.0.0.1:0", directory, false, check(checked.clone())).expect("a stand-in")
     });
     Arc::new(Outside {
@@ -856,6 +872,110 @@ fn nothing_is_let_go_while_only_one_keeper_answers() {
     slow(0..1, 0);
     until(&|| saver.now().confirmed > after.taken + 10 && lock(&outside.heard).len() > heard);
     slow(0..2, 0);
+    drop(saver);
+    running.stops();
+    nothing_wrong(&outside);
+}
+
+/// However much the machine writes, one that keeps up becomes a keeper. That each save is on its way to it for a moment, and is
+/// large, is no sign that it does not.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn one_that_comes_becomes_a_keeper_of_a_machine_that_writes_much() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside_with(4, directory.path(), &Arc::default());
+    let keepers = &outside.keepers;
+    let (mut running, subject) = Running::new(None, None, &outside, 67);
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, &keepers[..3])).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    // A little slower than the others, so that most saves are still on their way to it as those have them.
+    keepers[3].slow_ms.store(10, Ordering::Release);
+    outside.much.store(6 << 20, Ordering::Release);
+    let asked = proto::ReplaceRequest {
+        leaving: "k2".into(),
+        coming: Some(proto::Keeper {
+            name: "k3".into(),
+            at: keepers[3].at.clone(),
+        }),
+        give_up: false,
+    };
+    saver.replace(asked).expect("it begins");
+    let (began, from) = (Instant::now(), saver.now());
+    while saver.now().keepers != ["k0", "k1", "k3"] {
+        assert!(began.elapsed() < 4 * SOON, "{:?}", saver.now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let now = saver.now();
+    println!(
+        "{} saves of {} KiB each until it was one, {:?}",
+        now.confirmed - from.confirmed,
+        (now.bytes - from.bytes) / (now.taken - from.taken).max(1) / 1024,
+        began.elapsed()
+    );
+    drop(saver);
+    running.stops();
+    nothing_wrong(&outside);
+}
+
+/// A keeper that listens and writes nothing down, since its disk is full, has nothing: it never counts as the one that comes, and
+/// is said to be behind as one of the three.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn one_that_only_listens_does_not_follow_and_never_becomes_a_keeper() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside_with(4, directory.path(), &Arc::default());
+    let keepers = &outside.keepers;
+    let (mut running, subject) = Running::new(None, None, &outside, 61);
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, &keepers[..3])).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    let until = |what: &dyn Fn(&proto::KeptNow) -> bool| {
+        let until = Instant::now() + 2 * SOON;
+        while !what(&saver.now()) {
+            assert!(Instant::now() < until, "{:?}", saver.now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until(&|now| now.follow == ["k0", "k1", "k2"]);
+    keepers[2..]
+        .iter()
+        .for_each(|it| it.mute.store(true, Ordering::Release));
+    let coming = Some(proto::Keeper {
+        name: "k3".into(),
+        at: keepers[3].at.clone(),
+    });
+    let asked = proto::ReplaceRequest {
+        leaving: "k2".into(),
+        coming,
+        give_up: false,
+    };
+    saver.replace(asked.clone()).expect("it begins");
+    assert!(keepers[3].waits_for(1, SOON), "it got a copy");
+    std::thread::sleep(Duration::from_secs(3));
+    let now = saver.now();
+    assert_eq!(now.keepers, ["k0", "k1", "k2"]);
+    assert_eq!(
+        (now.coming.as_deref(), &now.follow[..]),
+        (Some("k3"), &["k0", "k1"].map(String::from)[..])
+    );
+    // There is room again.
+    keepers[3].mute.store(false, Ordering::Release);
+    keepers[3].cut();
+    until(&|now| now.keepers == ["k0", "k1", "k3"]);
+    // It counts from now on, and the one that left does not.
+    keepers[2].mute.store(false, Ordering::Release);
+    keepers[0].slow_ms.store(4_000, Ordering::Release);
+    let from = saver.now().confirmed;
+    until(&|now| now.confirmed > from + 20);
+    keepers[3].mute.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(200));
+    let from = saver.now().confirmed;
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(saver.now().confirmed <= from + 2, "k1 alone is not enough");
+    keepers[0].slow_ms.store(0, Ordering::Release);
+    keepers[3].mute.store(false, Ordering::Release);
+    until(&|now| now.confirmed > from + 20);
     drop(saver);
     running.stops();
     nothing_wrong(&outside);

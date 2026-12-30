@@ -108,7 +108,7 @@ fn a_machine_that_fails(how: io::ErrorKind, dir: &Path, fails: &Arc<AtomicBool>)
     ));
     let store = Store::read(place.clone()).unwrap().unwrap_or_else(|| {
         let about = serde_json::json!({
-            "machine": "m", "token": "t", "keepers": [], "term": 1, "to": "a", "ended": false,
+            "machine": "m", "token": "t", "keepers":{"keepers":[]}, "term": 1, "to": "a", "ended": false,
             "said": Shape::default(), "shape": Shape::default(), "turn": 0, "laid": null,
         });
         let about: About = serde_json::from_value(about).unwrap();
@@ -131,7 +131,7 @@ fn open(machine: &Machine) -> From {
         token: "t".into(),
         term: 1,
         on: "a".into(),
-        keepers: Vec::new(),
+        keepers: Set::default(),
         memory: shape().memory,
         disks: Vec::new(),
     };
@@ -221,7 +221,7 @@ fn what_is_saved_while_the_disk_is_full_is_there_once_it_has_room() {
     drop(intake);
     std::thread::sleep(Duration::from_millis(1200));
     assert!(!machine.is_given_up(), "it counts as lost");
-    let given = machine.promise(2, "b", For::Itself).ok().unwrap();
+    let given = machine.promise(2, "b", (0, 0), For::Itself).ok().unwrap();
     assert_eq!(given.newest, Some(at(9)), "and is still promised");
     let made = full.clone();
     std::thread::spawn(move || {
@@ -251,7 +251,7 @@ fn a_copy_of_the_same_save_takes_the_place_of_damaged_files() {
 
     let machine = a_machine(dir.path(), &never);
     assert!(machine.is_damaged());
-    machine.promise(2, "b", For::Itself).ok().unwrap();
+    machine.promise(2, "b", (0, 0), For::Itself).ok().unwrap();
     let mut intake = Intake::new(&machine, From::Claim, 2, shape());
     copy(&mut intake, 1).unwrap();
     machine.hand_out(2).unwrap();
@@ -317,7 +317,7 @@ fn an_open_save_is_nothing_to_go_on_from() {
 
     // It is in the journal.
     let machine = a_machine(dir.path(), &never);
-    let given = machine.promise(2, "b", For::Itself).ok().unwrap();
+    let given = machine.promise(2, "b", (0, 0), For::Itself).ok().unwrap();
     assert_eq!((given.newest, machine.newest()), (None, Some(at(2))));
     drop(machine);
 
@@ -330,6 +330,6 @@ fn an_open_save_is_nothing_to_go_on_from() {
     take(&mut intake, &a_save(2)).unwrap();
     drop(intake);
     assert_eq!(says(&machine), (Some(at(2)), true));
-    let given = machine.promise(2, "b", For::Itself).ok().unwrap();
+    let given = machine.promise(2, "b", (0, 0), For::Itself).ok().unwrap();
     assert_eq!(given.newest, Some(at(2)));
 }

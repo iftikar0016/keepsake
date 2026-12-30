@@ -3610,6 +3610,8 @@ fn protected_of(kept: &cluster::Protected) -> crate::state::Protected {
             .past_from
             .as_ref()
             .map(|from| nanos_of(from.seconds, from.nanos)),
+        leaving: kept.leaving.as_deref().map(NodeName::from),
+        coming: kept.coming.as_deref().map(NodeName::from),
     }
 }
 

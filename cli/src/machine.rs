@@ -303,6 +303,15 @@ fn protected(kept: &virtax::Protected, on: Option<&virtax::NodeName>) -> String 
         _ => ", which are both behind",
     };
     let by = format!("by {} and {last}{behind}", by.join(", "));
+    let by = match (&kept.leaving, &kept.coming) {
+        (Some(leaving), Some(coming)) => {
+            format!("{by}; {coming} gets a copy, to take the place of {leaving}")
+        }
+        (Some(leaving), None) => format!(
+            "{by}; another worker is to take the place of {leaving}, and none has room for it"
+        ),
+        _ => by,
+    };
     match kept.now() {
         true => by,
         false => format!("not yet: it is being saved, {by}"),

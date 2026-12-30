@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::disk::{Blocks, File, Place};
 use crate::rules::Promise;
-use crate::wire::{At, HEAD, Head, Keeper, Kind, Save, frame, said, says};
+use crate::wire::{At, HEAD, Head, Kind, Save, Set, frame, said, says};
 pub use files::{Files, Shape, Shown};
 pub use journal::{Frame, Free, Journal, Written};
 pub use past::{Moment, Past as Bygone};
@@ -96,7 +96,7 @@ pub struct About {
     pub machine: String,
     pub token: String,
     /// All of the machine's keepers; none until its first monitor said them.
-    pub keepers: Vec<Keeper>,
+    pub keepers: Set,
     pub term: u64,
     /// The server the term was promised to: the one the machine runs on.
     pub to: String,
@@ -119,6 +119,9 @@ pub struct About {
     /// What this keeper had of the machine is lost, or may be: until there is a whole copy it says nothing of what it has.
     #[serde(default)]
     pub lost: bool,
+    /// Other keepers have the machine, and what was kept of it here is gone. What was promised still holds.
+    #[serde(default)]
+    pub out: bool,
     /// Where the keepers listen that are still to be told so.
     #[serde(default)]
     pub left: Vec<String>,
@@ -163,11 +166,12 @@ impl Past {
 
 impl About {
     /// The machine begins to be kept again, under another token.
-    pub fn begin_again(&mut self, token: &str, keepers: &[Keeper]) {
+    pub fn begin_again(&mut self, token: &str, keepers: &Set) {
         let token = std::mem::replace(&mut self.token, token.to_owned());
         let left = std::mem::take(&mut self.left);
         Past::note(&mut self.past, Past { token, left });
-        self.keepers = keepers.to_vec();
+        self.keepers.clone_from(keepers);
+        (self.lost, self.out) = (false, false);
         (self.term, self.to) = (0, String::new());
         self.ended = false;
         self.forgotten = None;
