@@ -64,6 +64,7 @@ virtax.cluster.Gateway.HostKey
 virtax.cluster.Gateway.LabelsEntry
 virtax.cluster.GivenCertificate
 virtax.cluster.GrowDisk
+virtax.cluster.HandOver
 virtax.cluster.HasSaid
 virtax.cluster.HeldCapture
 virtax.cluster.HibernateMachine
@@ -103,6 +104,7 @@ virtax.cluster.LeaderElected
 virtax.cluster.Learner
 virtax.cluster.LeaveNode
 virtax.cluster.LeftLayer
+virtax.cluster.LiftProtection
 virtax.cluster.LinkSeen
 virtax.cluster.Listener
 virtax.cluster.LiveLeft
