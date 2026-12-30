@@ -46,6 +46,7 @@ fn said(phase: Phase, wanted: Option<Phase>, waiting: Option<&str>) -> Arc<View>
             phase,
             wanted,
             waiting: waiting.map(str::to_owned),
+            protected: false,
             nets: Vec::new(),
         }],
         ..Default::default()

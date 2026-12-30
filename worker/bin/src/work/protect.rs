@@ -11,6 +11,7 @@ use anyhow::{Context, anyhow, bail};
 use virtax_keeper::wire::{Answer, Ask, At, Begin, Keeper};
 use virtax_vmm as vmm;
 
+use super::entrances::by_ingress;
 use super::redirect::Toward;
 use super::standby::StandsBy;
 use super::{Hand, LEFT_BEHIND, Shared, durable, fresh, lock, refused, unless_stopped};
@@ -122,6 +123,13 @@ fn carried(
             .map(|(_, address, _)| address.to_string())
             .collect(),
     }
+}
+
+/// Who is told of the open connections here.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum To {
+    Keeper(NodeName),
+    Ingress(std::net::Ipv4Addr),
 }
 
 /// Whether `machine` is protected, runs elsewhere, and has the keeper of `node`.
@@ -849,16 +857,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// Tells the other two keepers' workers of the open connections of each protected machine here, for as long as this
-    /// worker works: they are nowhere else, and without them what the machine sends on one is dropped after a takeover.
+    /// worker works: they are nowhere else, and without them what the machine sends on one is dropped after a takeover. And
+    /// each ingress node of those that came by it, which may have lost its power.
     pub(super) async fn tell_flows(self: Arc<Self>) {
-        let mut told: BTreeMap<(MachineId, NodeName), (crate::proto::Connections, Instant)> =
+        let mut told: BTreeMap<(MachineId, To), (crate::proto::Connections, Instant)> =
             BTreeMap::new();
-        // One telling at a time to each worker, and none waits for another's: a server that is dead takes a second to say
+        // One telling at a time to each, and none waits for another's: a server that is dead takes a second to say
         // nothing.
-        let mut telling: BTreeMap<NodeName, tokio::task::JoinHandle<Vec<_>>> = BTreeMap::new();
+        let mut telling: BTreeMap<To, tokio::task::JoinHandle<Vec<_>>> = BTreeMap::new();
         loop {
             tokio::time::sleep(FLOWS_EVERY).await;
-            let over: Vec<NodeName> = telling
+            let over: Vec<To> = telling
                 .iter()
                 .filter(|(_, telling)| telling.is_finished())
                 .map(|(to, _)| to.clone())
@@ -868,7 +877,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     told.extend(telling.await.unwrap_or_default());
                 }
             }
-            let mut to_tell: BTreeMap<NodeName, Vec<_>> = BTreeMap::new();
+            let mut to_tell: BTreeMap<To, Vec<_>> = BTreeMap::new();
             let (state, node) = (self.parts.cluster.state(), self.node());
             told.retain(|(id, _), _| state.machines.contains_key(id));
             for (id, machine) in state.here(&node) {
@@ -884,20 +893,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     continue;
                 };
                 self.note_flows(id, carried(id, &node, &nets, connections.clone()));
-                for to in kept.keepers.iter().filter(|to| **to != node) {
+                let keepers = kept.keepers.iter().filter(|to| **to != node);
+                let keepers = keepers.map(|to| (To::Keeper(to.clone()), connections.clone()));
+                let ingresses = by_ingress(&connections).into_iter();
+                let ingresses = ingresses.map(|(at, its)| (To::Ingress(at), its));
+                for (to, connections) in keepers.chain(ingresses) {
                     let key = (id.clone(), to.clone());
-                    if telling.contains_key(to)
+                    if telling.contains_key(&to)
                         || told.get(&key).is_some_and(|(before, at)| {
                             *before == connections && at.elapsed() < FLOWS_AGAIN
                         })
                     {
                         continue;
                     }
-                    to_tell.entry(to.clone()).or_default().push((
-                        id.clone(),
-                        nets.clone(),
-                        connections.clone(),
-                    ));
+                    to_tell
+                        .entry(to)
+                        .or_default()
+                        .push((id.clone(), nets.clone(), connections));
                 }
             }
             for (to, machines) in to_tell {
@@ -905,15 +917,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 let task = tokio::spawn(async move {
                     let mut told = Vec::new();
                     for (id, nets, connections) in machines {
-                        match shared
-                            .tell_flows_to(&id, &nets, &to, connections.clone())
-                            .await
-                        {
+                        let answered = match &to {
+                            To::Keeper(to) => {
+                                shared
+                                    .tell_flows_to(&id, &nets, to, connections.clone())
+                                    .await
+                            }
+                            To::Ingress(at) => shared.tell_ingress(&id, *at, &connections).await,
+                        };
+                        match answered {
                             Ok(()) => {
                                 told.push(((id, to.clone()), (connections, Instant::now())));
                             }
                             Err(error) => {
-                                tracing::debug!(%id, %to, "the machine's connections are not told: {error:#}");
+                                tracing::debug!(%id, ?to, "the machine's connections are not told: {error:#}");
                                 if error.is::<tokio::time::error::Elapsed>() {
                                     break;
                                 }
@@ -980,10 +997,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Before the first processor of a machine taken over runs here: its open connections are known here, and what is sent
     /// to it comes here. A connection answered before would be dropped as one nobody opened.
-    fn point_here(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+    fn point_here(self: &Arc<Self>, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
         let nets = self.nets_of(id, wanted);
         // Left there: a start that fails is tried again.
         let told = self.noted_flows(id);
+        if let Some(connections) = told.as_ref().and_then(|told| told.connections.as_ref()) {
+            self.tell_ingresses_at_once(id, connections);
+        }
         #[cfg(test)]
         if let Some(connections) = told.as_ref().and_then(|told| told.connections.as_ref()) {
             let count = connections.public.len() + connections.outside.len();

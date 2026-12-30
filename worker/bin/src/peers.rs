@@ -19,6 +19,14 @@ pub type Client = wire::workers_client::WorkersClient<
     >,
 >;
 
+/// An ingress node, as it is told of open connections.
+pub type Ingress = wire::entrances_client::EntrancesClient<
+    tonic::service::interceptor::InterceptedService<
+        tonic::transport::Channel,
+        virtax_cluster::proof::Carry,
+    >,
+>;
+
 #[derive(Debug)]
 pub enum Asked {
     Expect {
