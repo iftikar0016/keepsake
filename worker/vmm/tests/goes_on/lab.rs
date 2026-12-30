@@ -2031,6 +2031,141 @@ fn a_place_of_its_own() {
     }
 }
 
+/// What a run did, as its record has it after each round.
+#[derive(Debug, Default, Clone, Copy)]
+struct Did {
+    rounds: u64,
+    /// All cuts, also those of a monitor alone and of a keeper that loses its disk for good.
+    all: u64,
+    cuts: [u64; SERVERS],
+    exchanged: [u64; 3],
+    ms: u64,
+}
+
+impl Did {
+    fn and(self, more: Self) -> Self {
+        Self {
+            rounds: self.rounds + more.rounds,
+            all: self.all + more.all,
+            cuts: std::array::from_fn(|at| self.cuts[at] + more.cuts[at]),
+            exchanged: std::array::from_fn(|at| self.exchanged[at] + more.exchanged[at]),
+            ms: self.ms + more.ms,
+        }
+    }
+}
+
+/// The record of a run, for one that ends with the computer it runs on. The same run started again goes on after it, with
+/// other dice. Only rounds that ended count.
+struct Record {
+    /// What the parts before this one did, and how many there were.
+    before: Did,
+    part: u64,
+    seed: u64,
+    lines: Option<std::sync::mpsc::Sender<String>>,
+    writes: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Record {
+    fn open(seed: u64) -> Self {
+        let mut record = Self {
+            before: Did::default(),
+            part: 0,
+            seed,
+            lines: None,
+            writes: None,
+        };
+        let Some(path) = std::env::var_os("VIRTAX_TRY_RECORD").map(PathBuf::from) else {
+            return record;
+        };
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        if old.lines().any(|line| line.starts_with("over")) {
+            // That run came to its end. This one is another.
+            std::fs::rename(&path, path.with_extension("record.before")).unwrap();
+        } else if old.lines().any(|line| line.starts_with("part")) {
+            let mut parts: BTreeMap<u64, Did> = BTreeMap::new();
+            for line in old.lines() {
+                let mut words = line.split(' ');
+                let kind = words.next();
+                let numbers: Result<Vec<u64>, _> = words.map(str::parse).collect();
+                match (kind, numbers.as_deref()) {
+                    (Some("part"), Ok([part, _])) => {
+                        parts.insert(*part, Did::default());
+                    }
+                    // The last line may be half there.
+                    (
+                        Some("round"),
+                        Ok([part, rounds, all, a, b, c, d, lost, alive, not, ms, 0]),
+                    ) => {
+                        let did = Did {
+                            rounds: *rounds,
+                            all: *all,
+                            cuts: [*a, *b, *c, *d],
+                            exchanged: [*lost, *alive, *not],
+                            ms: *ms,
+                        };
+                        parts.insert(*part, did);
+                    }
+                    _ => {}
+                }
+            }
+            record.before = parts.values().copied().fold(Did::default(), Did::and);
+            record.part = parts.keys().max().map_or(0, |last| last + 1);
+            record.seed = Dice::new(seed, 1 << 41 | record.part).next() % 1_000_000_007;
+        }
+        let mut file = File::options()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let (says, hears) = std::sync::mpsc::channel::<String>();
+        // A disk that is slow with this is not to hold up the lab.
+        let writes = std::thread::spawn(move || {
+            while let Ok(mut lines) = hears.recv() {
+                lines.extend(hears.try_iter());
+                file.write_all(lines.as_bytes()).unwrap();
+                file.sync_all().unwrap();
+            }
+        });
+        if record.part == 0 {
+            let _ = says.send(
+                "# part NUMBER SEED; round PART ROUNDS CUTS OF-ONE OF-TWO OF-THREE OF-FOUR LOST ALIVE GIVEN-UP MS 0: all of that part up to there\n"
+                    .into(),
+            );
+        } else {
+            let _ = says.send(format!(
+                "\n# part {} was cut off. The round it was in counts as nothing.\n",
+                record.part - 1
+            ));
+        }
+        let _ = says.send(format!("part {} {}\n", record.part, record.seed));
+        (record.lines, record.writes) = (Some(says), Some(writes));
+        record
+    }
+
+    fn says(&self, line: String) {
+        if let Some(lines) = &self.lines {
+            lines.send(line).expect("the record can be written");
+        }
+    }
+
+    fn round(&self, did: Did) {
+        let ([a, b, c, d], [lost, alive, not]) = (did.cuts, did.exchanged);
+        self.says(format!(
+            "round {} {} {} {a} {b} {c} {d} {lost} {alive} {not} {} 0\n",
+            self.part, did.rounds, did.all, did.ms
+        ));
+    }
+
+    /// The run came to its end, whether anything was wrong or not.
+    fn ends(mut self, failed: Option<&str>) {
+        self.says(format!("over: {}\n", failed.unwrap_or("nothing was wrong")));
+        self.lines = None;
+        if let Some(writes) = self.writes.take() {
+            writes.join().unwrap();
+        }
+    }
+}
+
 fn given(name: &str) -> Option<u64> {
     std::env::var(name)
         .ok()
@@ -2047,7 +2182,15 @@ fn everything_of_a_server_is_killed_at_any_moment_on_disks_that_forget() {
         now.as_nanos() as u64 % 1_000_000_007
     });
     let first = given("VIRTAX_TRY_FIRST").unwrap_or(0);
+    let record = Record::open(seed);
+    let (seed, before) = (record.seed, record.before);
     println!("virtax-try: seed {seed}");
+    if record.part > 0 {
+        println!(
+            "virtax-try: it goes on after {} parts that were cut off, with {} cuts in {} rounds that ended",
+            record.part, before.all, before.rounds
+        );
+    }
     a_place_of_its_own();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -2059,13 +2202,15 @@ fn everything_of_a_server_is_killed_at_any_moment_on_disks_that_forget() {
         let mut number = first;
         let mut compared = 0;
         let came = loop {
-            if lab.cuts >= most || lab.began.elapsed() >= seconds {
+            let so_long = lab.began.elapsed() + Duration::from_millis(before.ms);
+            if before.all + lab.cuts >= most || so_long >= seconds {
                 break lab.compares().await;
             }
             if let Err(why) = lab.round(number).await {
                 break Err(why);
             }
             number += 1;
+            record.round(lab.did());
             if lab.cuts >= compared + 200 {
                 compared = lab.cuts;
                 if let Err(why) = lab.compares().await {
@@ -2074,13 +2219,25 @@ fn everything_of_a_server_is_killed_at_any_moment_on_disks_that_forget() {
                 lab.trims();
             }
         };
-        lab.reports(number, came);
+        lab.reports(number, came, record);
     });
 }
 
 impl Lab {
+    fn did(&self) -> Did {
+        let tally = &self.tally;
+        Did {
+            rounds: tally.rounds,
+            all: self.cuts,
+            cuts: tally.cuts,
+            exchanged: [tally.exchanged_lost, tally.exchanged_alive, tally.given_up],
+            ms: self.began.elapsed().as_millis() as u64,
+        }
+    }
+
     /// Says what was tried and what came of it, and fails if anything was wrong.
-    fn reports(mut self, round: u64, came: Outcome) {
+    fn reports(mut self, round: u64, came: Outcome, record: Record) {
+        let did = self.did();
         let seconds = self.began.elapsed().as_secs_f64();
         let mut failed = came.err();
         if let Some(why) = &failed {
@@ -2166,7 +2323,7 @@ impl Lab {
             took(90)
         );
         println!(
-            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three},{four}],\"exchanged\":[{},{},{}],\"of_both\":{},\"silent\":{},\"away\":{},\"saves\":{},\"packed\":{},\"monitors\":{},\"asked_again\":{},\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"torn\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
+            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three},{four}],\"exchanged\":[{},{},{}],\"of_both\":{},\"silent\":{},\"away\":{},\"saves\":{},\"packed\":{},\"monitors\":{},\"asked_again\":{},\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"torn\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"all\":{},\"parts_before\":{},\"before\":{{\"rounds\":{},\"all\":{},\"cuts\":{:?},\"exchanged\":{:?},\"seconds\":{}}},\"failed\":{}}}",
             self.seed,
             tally.exchanged_lost,
             tally.exchanged_alive,
@@ -2187,10 +2344,28 @@ impl Lab {
             tally.forgot,
             tally.torn,
             longest.as_millis(),
+            did.all,
+            record.part,
+            record.before.rounds,
+            record.before.all,
+            record.before.cuts,
+            record.before.exchanged,
+            record.before.ms / 1000,
             failed
                 .as_ref()
                 .map_or("null".into(), |why| format!("{why:?}"))
         );
+        let total = did.and(record.before);
+        println!(
+            "virtax-try: in all, with {} parts before that were cut off: {} cuts, {:?} of them of one server, two, three and all four; {:?} keepers exchanged for one that was gone, one that was alive, and given up; {} rounds in {} s",
+            record.part,
+            total.all,
+            total.cuts,
+            total.exchanged,
+            total.rounds,
+            total.ms / 1000
+        );
+        record.ends(failed.as_deref());
         if let Some(why) = failed {
             panic!("seed {}, round {round}: {why}", self.seed);
         }
