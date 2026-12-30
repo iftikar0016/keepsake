@@ -1174,7 +1174,7 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
     copy(&mut stream, &mut image, 1, &mut dice);
 
     // A save larger than a half has a file of its own, which cannot be made.
-    let in_the_way = server.dir.join("data/m/journal-large");
+    let in_the_way = server.dir.join("data/m/journal-2");
     std::fs::create_dir(&in_the_way).unwrap();
     let large = image.save(number(2), number(1), 0, 3000, 64, &mut dice);
     send(&mut stream, &large).unwrap();
