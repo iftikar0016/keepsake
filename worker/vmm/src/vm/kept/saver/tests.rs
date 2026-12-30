@@ -303,17 +303,13 @@ impl Kept for Scribbler {
         Box::new(Closed(lock(&self.busy)))
     }
 
-    /// Rules 1 and 2, as the outside sees them: what goes out is in a save that two keepers have.
+    /// Rules 1 and 2, as the outside sees them: what goes out is in a save that two keepers said to have. One of them may have
+    /// forgotten it since.
     fn let_go(&self, save: u64) {
-        let have = self
-            .outside
-            .keepers
-            .iter()
-            .filter(|keeper| keeper.newest().is_some_and(|newest| newest.save >= save))
-            .count();
-        // One that forgot had the save as it said so.
-        let asked = !self.outside.keepers.is_empty();
-        if asked && have < 2 && lock(&self.outside.forgets).is_none() {
+        let keepers = &self.outside.keepers;
+        let said = |keeper: &&Arc<StandIn>| keeper.said.load(Ordering::Acquire) >= save;
+        let have = keepers.iter().filter(said).count();
+        if !keepers.is_empty() && have < 2 {
             lock(&self.outside.wrong).push(format!("save {save} is let go, and {have} have it"));
         }
         let mut busy = lock(&self.busy);
@@ -1063,9 +1059,7 @@ fn a_machine_is_protected_until_two_keepers_forgot_it() {
     assert!(whole >= 2, "{whole} have all of it");
     running.goes();
 
-    // Only the first forgets it. The devices may be told of a save only after a keeper that had it forgot it again: whether
-    // two have what is let go isn't looked at from here on.
-    *lock(&outside.forgets) = Some(0);
+    // Only the first forgets it.
     let remember = |all: bool| {
         keepers[1..]
             .iter()

@@ -74,6 +74,8 @@ pub struct StandIn {
     pub remembers: AtomicBool,
     /// The longest that it heard nothing on an open connection.
     pub quiet_us: AtomicU64,
+    /// The newest save it ever said to have.
+    pub said: AtomicU64,
     stream: Mutex<Option<TcpStream>>,
 }
 
@@ -120,6 +122,7 @@ impl StandIn {
             refuses: AtomicBool::new(false),
             remembers: AtomicBool::new(false),
             quiet_us: AtomicU64::new(0),
+            said: AtomicU64::new(0),
             stream: Mutex::new(None),
         });
         let serving = keeper.clone();
@@ -243,6 +246,8 @@ impl StandIn {
             has.ended = None;
             (has.whole.then_some(has.newest), has.connection)
         };
+        self.said
+            .fetch_max(newest.map_or(0, |at| at.save), Ordering::AcqRel);
         stream.write_all(&wire::says(Kind::Opened, 0, &wire::Opened { newest }))?;
         let mut began = false;
         // The newest save that came with a full copy that is not whole yet.
@@ -372,6 +377,7 @@ impl StandIn {
             std::thread::sleep(Duration::from_millis(slow));
         }
         if !self.mute.load(Ordering::Acquire) {
+            self.said.fetch_max(save, Ordering::AcqRel);
             stream.write_all(&wire::frame(Kind::Have, save, &[]))?;
         }
         Ok(())
