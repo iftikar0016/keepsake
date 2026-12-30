@@ -878,6 +878,8 @@ fn applied(state: &mut State, change: Change) -> Applied {
             Ok(Answer::of(&proto::ReportOutcomes { outcomes }))
         }
         Change::Join(change) => join(state, change),
+        // Its keeper stays the keeper of the machines it keeps. Where a fourth worker has room, that one is to take its place:
+        // here for the machines that run elsewhere, and in `protect::hand_over` for one that just left.
         Change::Drain(change) => membership(state, &change.node, proto::Membership::Draining),
         Change::Undrain(change) => membership(state, &change.node, proto::Membership::Serving),
         Change::Exclude(change) => placement(state, &change.node, proto::Placement::Excluded),

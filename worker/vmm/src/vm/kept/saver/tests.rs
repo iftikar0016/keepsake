@@ -877,7 +877,7 @@ fn a_machine_is_protected_until_two_keepers_forgot_it() {
 
     // It stands still with nothing of it missing, and goes on.
     running.stops();
-    saver.last().expect("all of it is confirmed");
+    saver.last(LAST).expect("all of it is confirmed");
     let whole = keepers
         .iter()
         .filter(|keeper| {
@@ -912,7 +912,7 @@ fn a_machine_is_protected_until_two_keepers_forgot_it() {
     }
     remember(false);
     let _ = running.machine.processors.pause();
-    saver.last().expect("all of it is confirmed");
+    saver.last(LAST).expect("all of it is confirmed");
     let begun = Instant::now();
     saver.forget().expect("two forget it");
     println!("forgotten in {:?}", begun.elapsed());
@@ -1012,7 +1012,7 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
     let first = claims(0, begin("t")).expect("it begins to be kept");
     let (mut running, saver) = runs(None, 0, &first, 61);
     running.stops();
-    saver.last().expect("all of it is confirmed");
+    saver.last(LAST).expect("all of it is confirmed");
     println!("{:?}", saver.now());
     drop(saver);
     let next = claims(1, None).expect("another server goes on");
@@ -1034,7 +1034,7 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
 
     let (mut running, saver) = runs(Some(&memory), 1, &next, 71);
     running.stops();
-    saver.last().expect("all of it is confirmed");
+    saver.last(LAST).expect("all of it is confirmed");
     saver.forget().expect("two forget it");
     drop(saver);
     let none = claims(2, None).expect_err("nobody goes on from it");

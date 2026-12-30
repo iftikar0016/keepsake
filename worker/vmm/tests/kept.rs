@@ -1462,7 +1462,10 @@ async fn a_machine_handed_over_while_it_runs_forgets_nothing_and_speaks_with_one
         standstills[standstills.len() - 1].1,
     );
     // A question that got lost is asked again after 200 ms at the earliest.
-    assert!(waits[half] < Duration::from_millis(200), "questions get lost");
+    assert!(
+        waits[half] < Duration::from_millis(200),
+        "questions get lost"
+    );
     let (answered, longest) = connection.close();
     println!(
         "virtax-try: one connection was open through all of it: {answered} questions answered, the longest wait {longest:.0?}"

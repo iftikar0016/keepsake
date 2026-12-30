@@ -8,6 +8,17 @@ impl Three {
         self.change(|m| m.protected.as_mut().unwrap().hands_to = Some(to.into()));
     }
 
+    /// The cluster agreed that worker-2 goes on with it, and that one is gone by then.
+    async fn handed_over_to_nobody(&self) {
+        let over = crate::state::HandOver {
+            machine: "m".into(),
+            from: "worker-0".into(),
+            to: "worker-2".into(),
+        };
+        let there = self.local.beside("worker-2".into());
+        there.hand_over(over).await.unwrap().unwrap();
+    }
+
     fn kept(&self) -> Protected {
         self.m().protected.unwrap()
     }
@@ -121,17 +132,7 @@ async fn a_machine_nobody_claims_after_it_was_handed_over_goes_on_at_another_kee
     let mut three = Three::standing_by().await;
     three.sides[2].stop().await;
     three.moves("worker-2");
-    three
-        .local
-        .beside("worker-2".into())
-        .hand_over(crate::state::HandOver {
-            machine: "m".into(),
-            from: "worker-0".into(),
-            to: "worker-2".into(),
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    three.handed_over_to_nobody().await;
     three
         .until("its old vmm is ended", |three| {
             three.sides[0].vmms("m").is_empty()
@@ -147,19 +148,22 @@ async fn a_machine_nobody_claims_after_it_was_handed_over_goes_on_at_another_kee
     three.end().await;
 }
 
-/// Its old worker is asked by nobody but the one the cluster agreed on.
+/// Its old worker does as nobody but the one the cluster agreed on asks.
 #[tokio::test]
 async fn a_machine_stands_still_only_for_the_worker_it_was_handed_over_to() {
-    let three = Three::standing_by().await;
-    let asks = |node: &str| {
+    let mut three = Three::standing_by().await;
+    three.sides[2].stop().await;
+    let asks = |three: &Three, node: &str| {
         let local = three.local.beside(node.into());
         async move { local.stand_still(&"worker-0".into(), &"m".into()).await }
     };
-    assert!(asks("worker-1").await.is_err());
     three.moves("worker-2");
-    assert!(asks("worker-1").await.is_err());
-    assert!(three.keepers.claims_of("worker-1") == 0);
-    three.sides[0].vmm_dies("m");
+    assert!(asks(&three, "worker-2").await.is_err(), "not agreed yet");
+    three.handed_over_to_nobody().await;
+    assert!(asks(&three, "worker-1").await.is_err());
+    assert!(!three.stands_still(0));
+    asks(&three, "worker-2").await.unwrap();
+    assert!(three.stands_still(0));
     three.end().await;
 }
 

@@ -1191,11 +1191,7 @@ impl Cluster for Local {
 
     async fn hand_over(&self, over: crate::state::HandOver) -> Result<Result<(), String>, String> {
         #[cfg(test)]
-        if self
-            .unanswered
-            .swap(0, std::sync::atomic::Ordering::SeqCst)
-            > 0
-        {
+        if self.unanswered.swap(0, std::sync::atomic::Ordering::SeqCst) > 0 {
             let _ = self.change(|state| state.hand_over(&over));
             return Err(String::from("a control node did not answer in time"));
         }
