@@ -26,6 +26,10 @@ pub const MOST: u64 = 1 << 30;
 /// So much is packed at a time, at most: what is not unpacked in one go needs no more room than this.
 pub const BLOCK_MOST: usize = 256 << 10;
 
+/// Where a save's size stands for the work it is, it counts as no less than its changes by this: however well they are packed,
+/// they are compared, unpacked and laid one by one. On average packing makes them this much smaller.
+pub const PACKED: usize = 4;
+
 pub(crate) const MAGIC: [u8; 4] = *b"vxkp";
 /// What a keeper that asks for proof says before anything else: see `proof.rs`.
 pub(crate) const ASKS: [u8; 4] = *b"vxkn";

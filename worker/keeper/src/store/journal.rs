@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::Order;
 use super::past::{Instead, Past};
 use crate::disk::{BLOCK, Blocks, File, Place, is_full};
-use crate::wire::{At, Broken, HEAD, Head, Kind, Save};
+use crate::wire::{At, Broken, HEAD, Head, Kind, PACKED, Save};
 
 /// The place in [`Free`] of the file for saves larger than a half.
 pub const LARGE: usize = 2;
@@ -22,9 +22,6 @@ pub const LARGE: usize = 2;
 pub const FIRST: [u64; 3] = [0, 1, 2];
 /// After each frame, at the end of its last block.
 const SEAL: usize = 16;
-/// A half is full too once what its saves unpack to is this many times its size, however well they were packed: it is free again
-/// only when all of that is in the files, and whoever reads it back after a power cut has to lay all of it.
-const UNPACKED: u64 = 4;
 
 /// A save as it came, in memory that can be written to the disk as it is.
 pub struct Frame {
@@ -306,10 +303,12 @@ impl Journal {
         }))
     }
 
-    /// Whether `frame` belongs into the other half. One that has a half for itself always finds room there.
+    /// Whether `frame` belongs into the other half. A half is full of changes too, however well they are packed: it is free again
+    /// only once all of them are in the files, and whoever reads it back after a power cut has to lay them all. A save that has
+    /// a half for itself always finds room there.
     fn is_full_for(&self, frame: &Frame) -> bool {
         self.at + frame.blocks.len() as u64 > self.size
-            || self.at > 0 && self.unpacked + frame.unpacked > self.size * UNPACKED
+            || self.at > 0 && self.unpacked + frame.unpacked > self.size * PACKED as u64
     }
 
     /// The part that has to be free before `frame` can be written.
@@ -483,7 +482,7 @@ impl Journal {
     /// How full the half is that is written now, of a thousand, and whether the other one still waits to be free.
     #[must_use]
     pub fn filled(&self) -> (u64, bool) {
-        let unpacked = self.unpacked * 1000 / (self.size * UNPACKED);
+        let unpacked = self.unpacked * 1000 / (self.size * PACKED as u64);
         (
             (self.at * 1000 / self.size).max(unpacked).min(1000),
             self.free.held().held[1 - self.half],

@@ -221,17 +221,17 @@ fn a_follower_that_does_not_listen_holds_nobody_up_and_is_left() {
     };
     let alone = time(60);
     let (_, _, deaf) = keeper.client().follow("m").unwrap();
-    let with = time(200);
+    let with = time(400);
     println!(
-        "a save of 4 MiB takes {alone:?} alone and {with:?} beside a follower that does not listen"
+        "a save of 4 MiB, half of it packed, takes {alone:?} alone and {with:?} beside a follower that does not listen"
     );
     assert!(with < alone * 2, "{alone:?} {with:?}");
     // It gets what was on its way, and then the end.
     let mut deaf = deaf;
     deaf.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut frames = 0;
-    while read(&mut deaf, MOST, || ()).is_ok() {
-        frames += 1;
+    let mut waited = 0;
+    while let Ok((head, _)) = read(&mut deaf, MOST, || ()) {
+        waited += head.length >> 20;
     }
-    assert!(frames < 150, "{frames} frames waited for it");
+    assert!(waited < 600, "{waited} MiB waited for it");
 }

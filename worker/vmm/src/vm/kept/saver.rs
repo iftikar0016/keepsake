@@ -62,7 +62,7 @@ struct Pace {
 const IDLE_SHARE: f64 = 0.35;
 /// A save that is larger is taken sooner after the one before.
 const SMALL: usize = links::HEAVY / 2;
-/// While a save with more changes than this is looked through, a machine that goes on changes as much again: so for some saves after it
+/// While a save larger than this is looked through, a machine that goes on changes as much again: so for some saves after it
 /// the machine stands still until they are on their way.
 const HUGE: usize = 4 * links::HEAVY;
 const SOME: u32 = 20;
@@ -605,13 +605,13 @@ impl Taker {
         };
         let state = state.encode_to_vec();
         let frame = wire::save(save, &head, &state, &changes, &writes, &packets);
-        self.bytes = frame.len();
         let changed: usize = changes.iter().map(Changes::size).sum();
-        self.holds = match changed > HUGE {
+        self.bytes = frame.len().max(changed / wire::PACKED);
+        self.holds = match self.bytes > HUGE {
             true => SOME,
             false => self.holds.saturating_sub(1),
         };
-        links.send(save, frame, began, held);
+        links.send(save, frame, self.bytes, began, held);
         Ok(Some((held, still)))
     }
 }

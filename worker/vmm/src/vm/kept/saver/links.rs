@@ -509,8 +509,9 @@ impl Links {
             .0
     }
 
-    /// Hands a save over to be sent. One larger than any frame may be isn't: whoever lacks it gets a full copy.
-    pub fn send(&self, save: u64, frame: Vec<u8>, began: Instant, still: Duration) {
+    /// Hands a save over to be sent, which is as much work as `bytes` say. One larger than any frame may be isn't: whoever lacks it
+    /// gets a full copy.
+    pub fn send(&self, save: u64, frame: Vec<u8>, bytes: usize, began: Instant, still: Duration) {
         let mut talk = lock(&self.talk);
         let after = talk.taken;
         talk.taken = At {
@@ -522,7 +523,7 @@ impl Links {
             save,
             began,
             still,
-            bytes: frame.len(),
+            bytes,
         });
         keep(&mut talk.still, micros(still));
         if (frame.len() - HEAD) as u64 <= wire::MOST {

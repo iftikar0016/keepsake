@@ -8,7 +8,8 @@ use std::sync::mpsc::channel;
 use super::files::All;
 use super::*;
 use crate::wire::{
-    CHUNK, Changes, Disk, PAGE, Packet, PageHead, Piece, Run, SECTOR, SaveHead, Write, lay, save,
+    CHUNK, Changes, Disk, PACKED, PAGE, Packet, PageHead, Piece, Run, SECTOR, SaveHead, Write, lay,
+    save,
 };
 
 /// Numbers that look random, the same ones again for the same seed.
@@ -935,6 +936,45 @@ fn the_past_makes_way_before_the_machine_lacks_room() {
     let why = (0..20).find_map(|seed| fills_up(seed, false).err());
     let why = why.expect("nobody noticed that the past stayed");
     println!("where it does not make way: {why}");
+}
+
+/// However well they are packed, what a half's saves change is never more than four times its size: all of it has to be laid
+/// before the half is free again, and after a power cut before the machine goes on.
+#[test]
+fn changes_that_pack_to_nothing_fill_a_half_too() {
+    let place: Arc<dyn Place> = Arc::new(sim(Break::Nothing));
+    let journal = &mut Journal::new(place, journal::FIRST, "token", HALF, Arc::default()).unwrap();
+    let pages = HALF as usize * PACKED / 10 / PAGE;
+    let (mut at, mut changed) = (At::default(), 0);
+    loop {
+        let head = SaveHead {
+            term: 1,
+            after: at,
+            ..SaveHead::default()
+        };
+        at = At {
+            term: 1,
+            save: at.save + 1,
+        };
+        let page = |page: usize| PageHead {
+            page: page as u64,
+            chunks: u64::MAX,
+        };
+        let mut changes = Changes::new((0..pages).map(page).collect(), vec![0; pages * PAGE]);
+        changes.pack(0);
+        let mut frame = Frame::of(&save(at.save, &head, b"", &[changes], &[], &[])).unwrap();
+        let written = journal.write(&mut frame).unwrap();
+        if written.left.is_some() {
+            break;
+        }
+        changed += pages * PAGE;
+        assert!(changed <= HALF as usize * PACKED, "{changed} bytes to lay");
+    }
+    assert!(
+        changed > HALF as usize * PACKED * 8 / 10,
+        "full with only {changed} bytes"
+    );
+    assert!(journal.filled().0 < 200, "the other half begins empty");
 }
 
 /// Bytes that rot in the middle of the journal are said, and what is left is not used.
