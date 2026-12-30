@@ -38,7 +38,19 @@ fn protected() -> Lagging {
         rules,
         ..Default::default()
     };
-    Lagging::level(crate::machines_held::with(state, vec![machine]))
+    let mut state = crate::machines_held::with(state, vec![machine]);
+    let joins = proto::change::Change::Join(proto::JoinNode {
+        name: "w1".to_owned(),
+        at: "10.0.0.1".to_owned(),
+        kind: proto::NodeKind::Worker.into(),
+        applies: Some(virtax_cluster::APPLIES),
+        has: None,
+    });
+    let joins = proto::Change {
+        change: Some(joins),
+    };
+    assert!(matches!(apply_to(&mut state, joins), Outcome::Done(_)));
+    Lagging::level(state)
 }
 
 fn to(cpus: u32) -> ResizeRequest {
