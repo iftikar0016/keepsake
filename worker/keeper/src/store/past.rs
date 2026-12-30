@@ -23,6 +23,8 @@ use crate::wire::At;
 
 /// So much of the journal is read in one go.
 const READ: u64 = 4 << 20;
+/// The most that is in memory of what was read and is not laid yet.
+const WAITING: u64 = 128 << 20;
 /// How long the past is left alone after it was dropped: twice as long after each time, up to the second.
 const AGAIN: [Duration; 2] = match cfg!(test) {
     true => [Duration::ZERO; 2],
@@ -691,7 +693,8 @@ impl Past {
         Ok((oldest.number, oldest.file))
     }
 
-    /// Lays these saves, up to `last`.
+    /// Lays these saves, up to `last`. `paced`: with rests, as there is time. Then they are read bit by bit, but laid at once: most
+    /// pages are in many of the saves, and the system would write them out again and again meanwhile.
     fn lay(
         &self,
         turn: u64,
@@ -703,6 +706,8 @@ impl Past {
         let all: u64 = saves.iter().map(|save| save.length).sum::<u64>().max(1);
         let (mut done, mut from) = (0, 0);
         let spread = (Instant::now(), self.within());
+        let mut waiting: Vec<(&[Entry], Blocks)> = Vec::new();
+        let mut size = 0;
         while from < saves.len() && saves[from].at <= last {
             // Those that lie one after the other in one file.
             let first = saves[from];
@@ -729,26 +734,20 @@ impl Past {
             };
             let mut read = Blocks::new((end - first.offset) as usize);
             file.read_at(first.offset, &mut read)?;
-            for save in &saves[from..until] {
-                let start = (save.offset - first.offset) as usize;
-                let (at, said, _) = Frame::read(&read[start..][..save.length as usize])?;
-                ensure!(
-                    at == save.at,
-                    "where save {:?} was there is {at:?}",
-                    save.at
-                );
-                #[cfg(test)]
-                if self.leaves_out.load(Ordering::Relaxed) && at.save % 7 == 0 {
-                    files.say(at, &said);
-                    continue;
-                }
-                files.lay(at, &said)?;
-            }
+            waiting.push((&saves[from..until], read));
+            size += end - first.offset;
             done += end - first.offset;
             from = until;
             if paced {
-                // Laid is half of the work.
+                // Read is half of the work.
                 self.paces(spread, done, 2 * all);
+            }
+            let is_last = saves.get(from).is_none_or(|save| save.at > last);
+            if !paced || is_last || size >= WAITING {
+                for (saves, read) in waiting.drain(..) {
+                    self.lay_read(files, saves, &read)?;
+                }
+                size = 0;
             }
         }
         if paced {
@@ -759,6 +758,27 @@ impl Past {
                 region.write_out()?;
                 ensure!(!self.is_over(turn), "it was dropped");
             }
+        }
+        Ok(())
+    }
+
+    /// Lays saves that lie one after the other in what was read.
+    fn lay_read(&self, files: &mut Files, saves: &[Entry], read: &[u8]) -> Result<()> {
+        let first = saves.first().map_or(0, |save| save.offset);
+        for save in saves {
+            let start = (save.offset - first) as usize;
+            let (at, said, _) = Frame::read(&read[start..][..save.length as usize])?;
+            ensure!(
+                at == save.at,
+                "where save {:?} was there is {at:?}",
+                save.at
+            );
+            #[cfg(test)]
+            if self.leaves_out.load(Ordering::Relaxed) && at.save % 7 == 0 {
+                files.say(at, &said);
+                continue;
+            }
+            files.lay(at, &said)?;
         }
         Ok(())
     }

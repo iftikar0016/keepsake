@@ -4699,7 +4699,10 @@ fn a_live_layer_that_has_nothing_is_followed_to_its_end_and_taken_over() {
     let destination = place.worker("worker-1");
     let followed = destination.follow(&volume, None).expect("a follow");
     // As the worker asks before it opens a volume from what was followed.
-    assert!(followed.ready && followed.at >= released.tail.end, "{followed:?}");
+    assert!(
+        followed.ready && followed.at >= released.tail.end,
+        "{followed:?}"
+    );
     assert_eq!(followed.seq, released.tail.seq);
     switched(&place, "v-1", "worker-0", "worker-1");
     // Without where its newest checkpoint is: the record does not say it.

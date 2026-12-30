@@ -130,6 +130,14 @@ fn a_save_of_300_kb() {
         println!("  over 20 ms: {slow:?}");
     }
     println!("{:?}", server.client().state().unwrap());
+    let kept = server.client().state().unwrap()[0].past_bytes >> 20;
+    let start = Instant::now();
+    if let Ok((at, ..)) = server.client().moment("m", None, Duration::from_secs(60)) {
+        println!(
+            "the machine of 1 GiB as of save {at:?}, from {kept} MB of past: {} ms",
+            start.elapsed().as_millis()
+        );
+    }
     let log = std::fs::read_to_string(server.dir.join("log")).unwrap();
     let past = log.lines().filter(|line| line.contains("its past"));
     past.for_each(|line| println!("  {line}"));
