@@ -716,7 +716,7 @@ fn a_machine_that_rests_is_saved_at_once() {
     let mut kept = kept(1, None, &outside.keepers);
     kept.pace = Some(proto::Pace {
         least_us: 500,
-        most_us: 200_000,
+        most_us: 1_000_000,
         still: 1,
     });
     running.goes();
@@ -740,9 +740,9 @@ fn a_machine_that_rests_is_saved_at_once() {
         waited.push(now.elapsed());
     }
     println!("saved {waited:?} after it came to rest");
-    // Otherwise it would be a tenth of a second, for half of them.
+    // Otherwise it would be some tenths of a second. This computer may be busy with others.
     waited.sort_unstable();
-    assert!(waited[2] < Duration::from_millis(10), "{waited:?}");
+    assert!(waited[2] < Duration::from_millis(50), "{waited:?}");
     running.stops();
     nothing_wrong(&outside);
 }

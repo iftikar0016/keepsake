@@ -61,6 +61,10 @@ struct Pace {
 const IDLE_SHARE: f64 = 0.35;
 /// A save that is larger is taken sooner after the one before.
 const SMALL: usize = links::HEAVY / 2;
+/// While a save larger than this is looked through, a machine that goes on changes as much again: so for some saves after it
+/// the machine stands still until they are on their way.
+const HUGE: usize = 4 * links::HEAVY;
+const SOME: u32 = 20;
 /// So long at most a machine stands still because too much is on its way to its keepers. If they are gone, that helps nobody.
 const BRAKED: Duration = Duration::from_secs(1);
 /// How much the last save counts in how busy the machine is taken to be.
@@ -368,6 +372,8 @@ struct Taker {
     wiped: bool,
     /// How large the last save was.
     bytes: usize,
+    /// For how many more the machine stands still until they are on their way.
+    holds: u32,
 }
 
 impl Taker {
@@ -397,6 +403,7 @@ impl Taker {
             state: subject.state,
             wiped,
             bytes: 0,
+            holds: 0,
         };
         Ok((taker, place))
     }
@@ -559,10 +566,9 @@ impl Taker {
         // Before a device goes on: what a full copy reads of a disk from now on may be in no save up to this one.
         *turn = save;
         drop(shuts);
-        // The machine goes on. One whose last save was too much does not until this one is on its way: while this one is looked
-        // through it would change as much again, and never get out of that.
+        // The machine goes on, but not after a huge save.
         still.since = Instant::now();
-        let still = (!open && self.bytes > links::HEAVY).then_some(still);
+        let still = (!open && self.holds > 0).then_some(still);
         let held = began.elapsed();
         // Full copies wait until what they read is what this save leaves.
         let changes = self.finder.changes();
@@ -584,6 +590,10 @@ impl Taker {
         let state = state.encode_to_vec();
         let frame = wire::save(save, &head, &state, &heads, &chunks, &writes, &packets);
         self.bytes = frame.len();
+        self.holds = match self.bytes > HUGE {
+            true => SOME,
+            false => self.holds.saturating_sub(1),
+        };
         links.send(save, frame, began, held);
         Ok(Some((held, still)))
     }

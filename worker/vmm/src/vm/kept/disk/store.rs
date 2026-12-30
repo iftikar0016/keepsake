@@ -17,7 +17,7 @@ use crate::vm::kept::gate::Write;
 /// How much a disk may change for one save, by what is written to it and by what is read from it into the machine's memory:
 /// past that its requests wait for the save after. So a save stays small however much a program moves, and whoever hears from
 /// another one does not wait long behind it.
-pub const CHANGES_MOST: usize = 2 << 20;
+pub const CHANGES_MOST: usize = 1 << 20;
 /// The same while the machine only begins to be protected, and nobody waits for a save.
 const OPEN_MOST: usize = 256 << 20;
 
