@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|everything|monitor|both|split|freeze|move|moving|drain|heal [ROUNDS]
+#   cut.sh one|all|everything|monitor|both|split|freeze|move|moving|drain|heal|attempt [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
@@ -19,6 +19,8 @@
 #          cluster calls it drained it goes down, and nobody may notice that. It needs four workers
 # heal     a server that keeps "memory" is gone for good, all but the control node on it. Once a fourth one has its copies, the
 #          one "memory" runs on goes down too. It needs four workers, with replace_keeper_after = 20 in [common] of each one's /etc/virtax/worker.toml
+# attempt  in both machines something is attempted that writes eight files in four seconds, and while it does or just after it the
+#          server "memory" runs on goes down. All eight are there afterwards or none, as the attempt itself said
 #
 # Runs on a computer outside the cluster (README.md). setup.sh writes ~/proof.env: NODES names the workers as ssh reaches
 # them, EDGE_NODE the one with the pool and the public addresses, CONTROLS the addresses of the control nodes, MACHINE_memory and MACHINE_bank the machines, PORT_memory and PORT_bank their public ports at EDGE. Each round is a
@@ -65,7 +67,7 @@ table ip cut_off {
 RULES
 }
 for round in $(seq "$rounds"); do
-  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null
+  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null tries=() attempts=null
   declare -A boots=(); for server in "${!NODES[@]}" ${EDGE_NODE:+edge}; do boots[$server]=$(boot "$server"); [ -n "${boots[$server]}" ]; done; hit=1
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
   python3 bank.py "$EDGE" "$PORT_bank" "$seconds" 8 < /dev/null > said.bank 2>&1 & bank=$!
@@ -79,6 +81,9 @@ for round in $(seq "$rounds"); do
       # The crash comes two seconds after down is called. The move may find that its other end is gone.
       down "$second" & falls=$!; sleep "1.$((500 + RANDOM % 500))"; timeout 10 vx machine move "$MACHINE_memory" --to "$to" --wait > said.move 2>&1 || true; wait $falls ;;
     one) down "$from" ;;
+    attempt) for machine in "$MACHINE_memory" "$MACHINE_bank"; do
+        { code=0; vx machine attempt "$machine" -- sh -c "for n in 1 2 3 4 5 6 7 8; do echo $cut > /part\$n; sleep 0.5; done" < /dev/null > "said.$machine" 2>&1 || code=$?; echo $code > "code.$machine"; } & tries+=($!)
+      done; sleep "$((RANDOM % 3)).$((RANDOM % 1000))"; down "$from"; wait "${tries[@]}" ;;
     all) down "${!NODES[@]}" ;;
     everything) down "${!NODES[@]}" edge ;;
     both) down "$from"; second=$from; for _ in $(seq 100); do second=$(on "$MACHINE_memory"); [ "$second" != "$from" ] && break; sleep 0.1; done
@@ -102,6 +107,10 @@ for round in $(seq "$rounds"); do
   # What was to go down did go down: a round in which less happened than its name says is not counted as a good one.
   case $how in
     one) went_down "$from" || hit=0 ;;
+    attempt) went_down "$from" || hit=0; attempts='{}'
+      for machine in "$MACHINE_memory" "$MACHINE_bank"; do code=$(cat "code.$machine"); parts=$(vx machine exec "$machine" -- sh -c "cat /part* 2> /dev/null | grep -cxF $cut; true" < /dev/null)
+        case $code/$parts in 0/8 | 1/0 | 125/0 | 125/8) ;; *) failed=1; echo "the attempt in $machine ended with $code, and $parts of 8 files are there" ;; esac
+        attempts=$(jq -c --arg it "$([ "$machine" = "$MACHINE_memory" ] && echo memory || echo bank)" --argjson code "$code" --argjson parts "0$parts" '. + {($it): {code: $code, parts: $parts}}' <<< "$attempts"); done ;;
     moving) went_down "$second" || hit=0 ;;
     all) went_down "${!NODES[@]}" || hit=0 ;;
     everything) went_down "${!NODES[@]}" edge || hit=0 ;;
@@ -116,8 +125,8 @@ for round in $(seq "$rounds"); do
   # Nobody noticed anything: then the machine was not hit either.
   if [ $failed = 0 ] && { [ $hit = 0 ] || { [[ "$how" != move && "$how" != drain ]] && ! jq -e '([.longest_silence_s, .longest_deaf_s] | max) > 0.09' <<< "$said_memory" > /dev/null; }; }; then echo "$how $round: the machine was not hit; not counted"; continue; fi
   jq -nc --arg how "$how" --argjson round "$round" --argjson failed "$failed" --arg cut "$cut" --arg from "$from" --arg to "$(on "$MACHINE_memory")" --arg bank_from "$bank_from" --arg bank_to "$(on "$MACHINE_bank")" \
-    --argjson memory "$(jq -c 'if . then del(.marks) else . end' <<< "$said_memory")" --argjson bank "$said_bank" --argjson healed "$healed" \
-    '{how:$how,round:$round,failed:$failed,cut:$cut,from:$from,to:$to,bank_from:$bank_from,bank_to:$bank_to,memory:$memory,bank:$bank} + (if $healed then {healed_s:$healed} else {} end)' | tee -a results.jsonl |
-    jq -r '"\(.how) \(.round): \(if .failed == 0 then "all well" else "FAILED" end); memory \(.from) to \(.to), silent \(.memory.longest_silence_s) s, listeners \(.memory.longest_deaf_s) s, \(.memory.answers) answers; bank \(.bank_from) to \(.bank_to), silent \(.bank.longest_silence_s) s, \(.bank.commits) commits"'
+    --argjson memory "$(jq -c 'if . then del(.marks) else . end' <<< "$said_memory")" --argjson bank "$said_bank" --argjson healed "$healed" --argjson attempts "$attempts" \
+    '{how:$how,round:$round,failed:$failed,cut:$cut,from:$from,to:$to,bank_from:$bank_from,bank_to:$bank_to,memory:$memory,bank:$bank} + (if $healed then {healed_s:$healed} else {} end) + (if $attempts then {attempts:$attempts} else {} end)' | tee -a results.jsonl |
+    jq -r '"\(.how) \(.round): \(if .failed == 0 then "all well" else "FAILED" end); memory \(.from) to \(.to), silent \(.memory.longest_silence_s) s, listeners \(.memory.longest_deaf_s) s, \(.memory.answers) answers; bank \(.bank_from) to \(.bank_to), silent \(.bank.longest_silence_s) s, \(.bank.commits) commits\(if .attempts then "; attempts: \(.attempts | map_values("\(.code)/\(.parts)") | to_entries | map("\(.key) \(.value)") | join(", "))" else "" end)"'
   [ "$failed" = 0 ] || { mkdir -p failed; cp said.memory "failed/$how.$cut.memory"; cp said.bank "failed/$how.$cut.bank"; grep -hE "WRONG|BROKEN|FORGOTTEN|REBORN|Error" said.memory said.bank | head -5 || true; }
 done
