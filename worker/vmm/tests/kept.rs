@@ -2193,10 +2193,11 @@ async fn wherever_it_is_cut_off_an_attempt_is_there_whole_or_never_was() {
             Cut::Claimed,
         ];
         let cut = cuts[round as usize % cuts.len()];
-        // Half of them about when it ends.
-        let at = match round / 5 % 2 {
+        // Somewhere in it, about when it ends, or the moment the word on it is there.
+        let at = match round / 5 % 3 {
             0 => takes.mul_f64((round * 37 % 100) as f64 / 100.0),
-            _ => takes.mul_f64(0.85 + (round * 37 % 60) as f64 / 200.0),
+            1 => takes.mul_f64(0.85 + (round * 37 % 60) as f64 / 200.0),
+            _ => WITHIN,
         };
         let (name, after) = (
             format!("cut-{round}"),
@@ -2207,7 +2208,11 @@ async fn wherever_it_is_cut_off_an_attempt_is_there_whole_or_never_was() {
         let said = {
             let asked = attempts(&monitor, &command, &name, 20);
             tokio::pin!(asked);
+            let began = Instant::now();
             let early = tokio::time::timeout(at, &mut asked).await.ok();
+            if early.is_some() {
+                takes = began.elapsed();
+            }
             // SAFETY: a plain system call, on programs of this test that nobody has waited for.
             let kill = |program: &Program| unsafe {
                 libc::kill(program.0.id() as i32, libc::SIGKILL);
@@ -2354,9 +2359,13 @@ async fn nobody_gets_a_save_while_an_attempt_is_under_way() {
         trial.keeper_is_up(2);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let now = trial.kept_by(&mut client).await;
-        assert_eq!(now.whole.len(), 2, "it got a copy: {now:?}");
-        let state = trial.keeper(2).state().unwrap();
-        println!("virtax-try: the keeper that lost everything has {state:?}");
+        assert_eq!(now.copying, [trial.named[2].name.clone()], "it waits for one");
+        // A copy that has only begun is in its files already.
+        let took = Command::new("du").arg("-sk").arg(&home).output().unwrap();
+        let took = String::from_utf8(took.stdout).unwrap();
+        let took: u64 = took.split_whitespace().next().unwrap().parse().unwrap();
+        println!("virtax-try: the keeper that lost everything has {took} kB");
+        assert!(took < 1024, "it gets a copy of what is only attempted");
         let said = asked.await.unwrap();
         assert_eq!(said.outcome(), Outcome::Failed, "{said:?}");
     }
