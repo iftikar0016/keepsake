@@ -1120,26 +1120,38 @@ fn one_that_only_comes_forgets_the_machine_too_as_its_protection_ends() {
 }
 
 /// The third keeper may be slow to forget the machine, and claim it meanwhile. It refuses then, and that ends nothing: the
-/// machine runs on unprotected. This whole program would end.
+/// machine runs on unprotected. Nor does it if it answers before the second one. This whole program would end.
 #[test]
 #[ignore = "needs /dev/kvm"]
-fn who_refuses_once_two_forgot_ends_nothing() {
-    let directory = tempfile::tempdir().expect("a directory");
-    let outside = outside(directory.path(), &Arc::default());
-    let keepers = &outside.keepers;
-    let (mut running, subject) = Running::new(None, None, &outside, 74);
-    running.goes();
-    let saver = Saver::start(subject, &kept(1, None, keepers)).expect("it starts");
-    saver.protected(SOON).expect("protected");
-    running.stops();
-    saver.last(LAST).expect("all of it is confirmed");
-    keepers[2].remembers.store(true, Ordering::Release);
-    saver.forget().expect("two forget it");
-    drop(saver);
-    keepers[2].has().promised = 2;
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(keepers[2].has().forgot, 0, "it refused");
-    nothing_wrong(&outside);
+fn who_refuses_while_two_forget_ends_nothing() {
+    for first in [false, true] {
+        let directory = tempfile::tempdir().expect("a directory");
+        let outside = outside(directory.path(), &Arc::default());
+        let keepers = &outside.keepers;
+        let (mut running, subject) = Running::new(None, None, &outside, 74);
+        running.goes();
+        let saver = Saver::start(subject, &kept(1, None, keepers)).expect("it starts");
+        saver.protected(SOON).expect("protected");
+        running.stops();
+        saver.last(LAST).expect("all of it is confirmed");
+        let slow = &keepers[if first { 1 } else { 2 }];
+        slow.remembers.store(true, Ordering::Release);
+        std::thread::scope(|scope| {
+            if first {
+                keepers[2].has().promised = 2;
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(500));
+                    slow.remembers.store(false, Ordering::Release);
+                });
+            }
+            saver.forget().expect("two forget it");
+        });
+        drop(saver);
+        keepers[2].has().promised = 2;
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(keepers[2].has().forgot, 0, "it refused, first: {first}");
+        nothing_wrong(&outside);
+    }
 }
 
 /// The end of being kept, as `Vm::unprotect` does it. While two keepers don't forget the machine it goes on protected, and
@@ -1330,7 +1342,7 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
 }
 
 /// Rule 5: a vmm that a keeper refuses ends at once, with the exit code that says why. So does one whose term another vmm
-/// has already saved the machine in.
+/// has already saved the machine in, and one that two keepers do not forget, once that is known.
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_vmm_that_is_not_the_one_ends_at_once() {
@@ -1339,7 +1351,7 @@ fn a_vmm_that_is_not_the_one_ends_at_once() {
         // The one outside made it, and removes it: this one is to end without a chance to.
         let directory = std::env::current_dir().expect("a directory");
         let outside = outside(&directory, &Arc::default());
-        let (running, subject) = Running::new(None, None, &outside, 41);
+        let (mut running, subject) = Running::new(None, None, &outside, 41);
         running.goes();
         let saver = Saver::start(subject, &kept(1, None, &outside.keepers)).expect("it starts");
         saver.protected(SOON).expect("protected");
@@ -1351,13 +1363,20 @@ fn a_vmm_that_is_not_the_one_ends_at_once() {
                 save: 1_000_000,
             };
             outside.keepers[1].cut();
+        } else if how == "not forgotten" {
+            running.stops();
+            saver.last(LAST).expect("all of it is confirmed");
+            outside.keepers[0].remembers.store(true, Ordering::Release);
+            outside.keepers[1].has().promised = 2;
+            assert!(saver.forget().is_err());
+            running.goes();
         } else {
             outside.keepers[1].refuses.store(true, Ordering::Release);
         }
         std::thread::sleep(SOON);
         std::process::exit(1);
     }
-    for how in ["refused", "twice"] {
+    for how in ["refused", "twice", "not forgotten"] {
         let directory = tempfile::tempdir().expect("a directory");
         let ended = std::process::Command::new(std::env::current_exe().expect("this program"))
             .current_dir(directory.path())
