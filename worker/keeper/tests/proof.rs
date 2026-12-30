@@ -159,6 +159,23 @@ fn strangers_keep_nobody_out() {
     drop(crowd);
 }
 
+/// The keeper gets to a caller only once that one hung up: it writes down all the same who came without the key.
+#[test]
+fn who_hung_up_is_told_of_too() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let server = a_keeper(root.path());
+    let process = server.child.as_ref().unwrap().id().cast_signed();
+    // SAFETY: it is the keeper that this test started, and it has not ended.
+    assert_eq!(unsafe { libc::kill(process, libc::SIGSTOP) }, 0);
+    let mut stream = TcpStream::connect(&server.at).unwrap();
+    send(&mut stream, &a_word()).unwrap();
+    drop(stream);
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(process, libc::SIGCONT) }, 0);
+    let told = "127.0.0.1: it was started without the cluster's node key";
+    assert_eq!(said(&server, told), 1);
+}
+
 /// What proved a caller, or a keeper, on one connection proves nobody on another.
 #[test]
 fn a_proof_is_good_for_one_connection() {

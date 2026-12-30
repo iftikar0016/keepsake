@@ -129,8 +129,9 @@ pub fn serve(options: Options) -> Result<()> {
             std::thread::spawn(move || of.hear_worker(stream));
         }
     });
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
+    loop {
+        // A caller that is gone by the time it is judged has no address any more: that is known only here.
+        let Ok((stream, from)) = listener.accept() else {
             // Out of files, most likely: some of them close soon.
             std::thread::sleep(TICK);
             continue;
@@ -140,10 +141,7 @@ pub fn serve(options: Options) -> Result<()> {
         };
         let of = keeper.clone();
         let hears = std::thread::Builder::new().spawn(move || {
-            let from = stream
-                .peer_addr()
-                .map_or_else(|_| "?".into(), |at| at.to_string());
-            if let Err(error) = of.hear(stream, number)
+            if let Err(error) = of.hear(stream, number, from.ip())
                 && !ended(&error)
             {
                 crate::say!("from {from}: {error:#}");
@@ -154,7 +152,6 @@ pub fn serve(options: Options) -> Result<()> {
             std::thread::sleep(TICK);
         }
     }
-    Ok(())
 }
 
 /// Whether a connection just ended, which is nothing to write down.
@@ -339,14 +336,13 @@ impl Keeper {
         true
     }
 
-    fn hear(&self, mut stream: TcpStream, number: u64) -> Result<()> {
+    fn hear(&self, mut stream: TcpStream, number: u64, from: IpAddr) -> Result<()> {
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         let proven = self.options.key.ask(&mut stream);
         self.came_in(number);
         if let Err(error) = proven {
-            let from = stream.peer_addr().ok().map(|at| at.ip());
-            return if self.tells_of(from, &error) {
+            return if self.tells_of(Some(from), &error) {
                 Ok(())
             } else {
                 Err(error)

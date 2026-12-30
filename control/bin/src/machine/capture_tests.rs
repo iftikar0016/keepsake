@@ -256,6 +256,7 @@ async fn a_protected_machine_is_captured_as_it_was() {
             },
             vec![Placed {
                 protected: Some(proto::Protected {
+                    keepers: ["w1", "w2", "w3"].map(String::from).to_vec(),
                     term: 1,
                     ..Default::default()
                 }),
