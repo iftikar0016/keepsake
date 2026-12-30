@@ -322,6 +322,11 @@ pub enum Answer {
         /// It forgot the machine, and has no whole copy since: everything up to this save is in the volumes.
         #[serde(default)]
         forgotten: Option<At>,
+        /// What the machine is made of, for a keeper that no monitor told it yet.
+        #[serde(default)]
+        memory: Vec<Run>,
+        #[serde(default)]
+        disks: Vec<Disk>,
     },
     /// The machine may run here, in `term`, with these keepers. `dir` holds what it goes on from; nothing, and `at` 0, for
     /// one that begins to be kept.
@@ -344,6 +349,11 @@ pub enum Answer {
     /// To `Drop` and `Forget`: done, and written down. To `Claim` and `Promise`: the machine is kept no more, and everything it
     /// wrote is in its volumes. Nobody goes on from anything a keeper has.
     Dropped,
+    /// To `Claim`: two keepers promised the term, and neither has a save that anybody may go on from. So none was ever confirmed,
+    /// and what the machine said is in its volumes. One keeper alone never says this: the other two may have such a save.
+    Nothing {
+        why: String,
+    },
     /// The file of the machine's memory: all of its runs, one after the other. It has every save up to `at`, and any part of
     /// those after it, which follow this answer as frames. Whoever reads it now and then lays those frames, in their order,
     /// has the machine exactly.

@@ -518,9 +518,12 @@ impl Keeper {
                             "{machine}: promised term {term} to {to}, newest save here {:?}",
                             given.newest
                         );
+                        let made_of = found.known.now().said;
                         Answer::Promised {
                             newest: given.newest,
                             forgotten: given.forgotten,
+                            memory: made_of.memory,
+                            disks: made_of.disks,
                         }
                     }
                     Err(NotPromised::Promised(refused)) => {
@@ -539,6 +542,8 @@ impl Keeper {
                     Answer::Promised {
                         newest: found.newest(),
                         forgotten: None,
+                        memory: Vec::new(),
+                        disks: Vec::new(),
                     }
                 }
                 None => Answer::No {
@@ -774,8 +779,10 @@ impl Keeper {
                         .machine(&machine)
                         .context("this keeper has nothing of that machine")?,
                 };
-                let Some(claimed) = self.claim(&found, begins, None)? else {
-                    return Ok(Answer::Dropped);
+                let claimed = match self.claim(&found, begins, None)? {
+                    Got::Claimed(claimed) => claimed,
+                    Got::Over => return Ok(Answer::Dropped),
+                    Got::Nothing(why) => return Ok(Answer::Nothing { why }),
                 };
                 let about = found.known.now();
                 Answer::Claimed {
@@ -873,9 +880,12 @@ impl Keeper {
         let mut pause = Duration::from_millis(100);
         // From the first promise of its own on, nobody else sees to the machine: it goes on trying until somebody does.
         loop {
-            match self.claim(machine, false, Some(was)) {
-                Ok(None) => return,
-                Ok(Some(claimed)) => {
+            let got = self.claim(machine, false, Some(was));
+            match got.and_then(|got| match got {
+                Got::Nothing(why) => Err(anyhow!(why)),
+                got => Ok(got),
+            }) {
+                Ok(Got::Claimed(claimed)) => {
                     crate::say!(
                         "{}: {was} fell silent, claimed for this server in term {} from save {:?} in {} ms",
                         machine.name,
@@ -888,6 +898,7 @@ impl Keeper {
                     }
                     return;
                 }
+                Ok(_) => return,
                 Err(error) => {
                     let why = format!("{error:#}");
                     if machine.is_news(&why) {
@@ -912,24 +923,18 @@ impl Keeper {
 
     // Claims: rule 4.
 
-    /// `was`: the server that fell silent, if this keeper claims by itself for that. `None` is the answer for a machine that is
-    /// kept no more.
-    fn claim(
-        &self,
-        machine: &Arc<Machine>,
-        begin: bool,
-        was: Option<&str>,
-    ) -> Result<Option<Claimed>> {
+    /// `was`: the server that fell silent, if this keeper claims by itself for that.
+    fn claim(&self, machine: &Arc<Machine>, begin: bool, was: Option<&str>) -> Result<Got> {
         let _one = lock(&machine.claim);
         if let Some(claimed) = machine.claimed() {
-            return Ok(Some(claimed));
+            return Ok(Got::Claimed(claimed));
         }
         if machine.known.now().forgotten == Some(FOR_GOOD) {
             if self.two_forgot(&machine.name).is_err() {
                 self.tell_forgotten(Some(&machine.name));
                 self.two_forgot(&machine.name)?;
             }
-            return Ok(None);
+            return Ok(Got::Over);
         }
         let me = &self.options.name;
         let before = machine.known.now();
@@ -957,7 +962,7 @@ impl Keeper {
             let term = above.max(about.term) + 1;
             let was = was.map(str::to_owned);
             match self.try_claim(machine, term, &others, begin, silent, was) {
-                Ok(claimed) => return Ok(Some(claimed)),
+                Ok(claimed) => return Ok(Got::Claimed(claimed)),
                 Err(NotClaimed::Higher(there, error)) => {
                     above = above.max(there);
                     why = error;
@@ -965,8 +970,9 @@ impl Keeper {
                 Err(NotClaimed::Over(at)) => {
                     self.end(machine, at)?;
                     self.two_forgot(&machine.name)?;
-                    return Ok(None);
+                    return Ok(Got::Over);
                 }
+                Err(NotClaimed::Nothing(why)) => return Ok(Got::Nothing(why)),
                 Err(NotClaimed::Crossed(error)) => {
                     silent = false;
                     why = error;
@@ -1012,6 +1018,7 @@ impl Keeper {
         let needed = if machine.is_damaged() { 2 } else { 1 };
         let mut promised = Vec::new();
         let mut forgotten = Vec::new();
+        let mut made_of = None;
         let mut above = 0;
         let mut whys = Vec::new();
         for (place, reply) in &answers {
@@ -1021,7 +1028,12 @@ impl Keeper {
                 Ok(Reply::Said(Answer::Promised {
                     newest,
                     forgotten: at,
+                    memory,
+                    disks,
                 })) => {
+                    if !memory.is_empty() {
+                        made_of = Some(Shape { memory, disks });
+                    }
                     promised.push((place, newest));
                     forgotten.push((newest, at));
                     if promised.len() == needed {
@@ -1084,6 +1096,15 @@ impl Keeper {
             rules::From::Mine(at) => at,
             rules::From::Theirs(place, at) => {
                 let start = Instant::now();
+                // Its monitor may never have spoken to this keeper.
+                if let Some(made_of) = made_of
+                    && machine.known.now().said.memory.is_empty()
+                {
+                    machine
+                        .known
+                        .change(|about| about.said = made_of)
+                        .map_err(|error| NotClaimed::No(error.into()))?;
+                }
                 self.fetch(machine, term, &token, &others[place])
                     .with_context(|| {
                         format!(
@@ -1105,7 +1126,7 @@ impl Keeper {
             return Err(NotClaimed::No(anyhow!("what was fetched is not {base:?}")));
         }
         if base.is_none() && !begin {
-            return Err(NotClaimed::No(anyhow!(
+            return Err(NotClaimed::Nothing(format!(
                 "neither this keeper nor {} has a save to go on from; {}",
                 others[promised[0].0].name,
                 whys.join("; ")
@@ -1238,6 +1259,15 @@ impl Keeper {
     }
 }
 
+/// How a claim ended.
+enum Got {
+    Claimed(Claimed),
+    /// The machine is kept no more.
+    Over,
+    /// Two keepers promised, and neither has a save to go on from.
+    Nothing(String),
+}
+
 enum NotClaimed {
     /// Somebody promised this higher term.
     Higher(u64, anyhow::Error),
@@ -1245,6 +1275,8 @@ enum NotClaimed {
     Crossed(anyhow::Error),
     /// The machine is kept no more, and everything up to this save is in its volumes.
     Over(At),
+    /// Two promised, and neither has a save to go on from.
+    Nothing(String),
     No(anyhow::Error),
 }
 
