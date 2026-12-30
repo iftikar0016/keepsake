@@ -761,11 +761,19 @@ impl Lab {
             now,
         });
         if let Err(error) = stands_by
-            && self.is_up(on)
+            && !self.is_killed(on)
         {
             return Err(format!("nobody can stand by on {on}: {error}"));
         }
         Ok(())
+    }
+
+    /// Whether the monitor of a server was killed, with all of the server or alone.
+    fn is_killed(&self, on: usize) -> bool {
+        let number = self.monitors[on].as_ref();
+        let number = number.map(|mine| mine.monitor.program.0.id() as i32);
+        let held = lock(&self.held[on]);
+        !held.up || number.is_some_and(|number| held.killed.contains(&number))
     }
 
     /// A monitor with nothing in it, which dies with its server from here on. `None`: that was cut meanwhile.

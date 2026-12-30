@@ -21,7 +21,7 @@ if [ "${1:-}" = mistake ]; then
   [ -d "$copy/target" ] || { mkdir "$copy/target"; [ ! -d target/quick ] || cp -a --reflink=auto target/quick "$copy/target/"; }
   patch --quiet -d "$copy" -p1 < "proof/mistakes/$mistake.patch"; echo; head -n 1 "proof/mistakes/$mistake.patch"; cd "$copy"
 fi
-cuts=${1:-200} seed=${2:-$((RANDOM * 32768 + RANDOM))}
+cuts=${1:-200}; [ -z "${SECONDS_LONG:-}" ] || cuts=999999999; seed=${2:-$((RANDOM * 32768 + RANDOM))}
 # The guest's kernel is the one virtax 0.1.27 comes with: proof/here.sh fetches it, and says whether it is the right one.
 kernel=$tree/target/keepsake/bzImage
 [ -s "$kernel" ] || { mkdir -p "${kernel%/*}"
@@ -30,10 +30,10 @@ echo "3761f715fc7f8e49eb4c821bfccde49d72b8faa4abf1356f13c01c6aab4b539c  $kernel"
 program() { sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1; }
 keeper=$(cargo build --quiet --profile quick -p virtax-keeper --message-format=json | program)
 kept=$(cargo test --quiet --profile quick -p virtax-vmm --test kept --no-run --message-format=json | grep '"kind":\["test"\]' | program)
-echo "${mistake:+with the mistake $mistake: }$cuts cuts, seed $seed"
+echo "${mistake:+with the mistake $mistake: }$([ -n "${SECONDS_LONG:-}" ] && echo "for $SECONDS_LONG s" || echo "$cuts cuts"), seed $seed"
 keep=$tree/target/lab/$mistake$seed; said=$keep.said; mkdir -p "${keep%/*}"
 came=0; sudo env VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_KEEPER="$keeper" VIRTAX_TRY_KEEP="$keep" VIRTAX_TRY_SEED="$seed" \
-  ${SAYS:+VIRTAX_TRY_SAYS=1} VIRTAX_TRY_CUTS="${SECONDS_LONG:+999999999}${SECONDS_LONG:-$cuts}" ${SECONDS_LONG:+VIRTAX_TRY_SECONDS="$SECONDS_LONG"} ${FIRST:+VIRTAX_TRY_FIRST="$FIRST"} \
+  ${SAYS:+VIRTAX_TRY_SAYS=1} VIRTAX_TRY_CUTS="$cuts" ${SECONDS_LONG:+VIRTAX_TRY_SECONDS="$SECONDS_LONG"} ${FIRST:+VIRTAX_TRY_FIRST="$FIRST"} \
   "$kept" --ignored --nocapture --exact "$test" > "$said" 2>&1 || came=$?
 sed -n 's/^virtax-try: /  /p' "$said"
 commit=${COMMIT:-$(git -C "$tree" rev-parse --short HEAD 2> /dev/null || echo unknown)}
