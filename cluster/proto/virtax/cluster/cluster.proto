@@ -237,7 +237,7 @@ message Change {
     ProtectMachine protect_machine = 125;
     UnprotectMachine unprotect_machine = 126;
     TakeOver take_over = 127;
-    CaptureMoment capture_moment = 128;
+    CaptureMoment capture_moment = 130;
   }
 }
 
@@ -316,7 +316,7 @@ message Protected {
   repeated string behind = 6;
   // It can be captured as it was at any moment from then on, as its worker
   // last said. Absent while it cannot.
-  optional google.protobuf.Timestamp past_from = 7;
+  optional google.protobuf.Timestamp past_from = 11;
 }
 
 message KeptVolume {
@@ -763,9 +763,9 @@ message Reported {
     // From rules 16: a machine, by its id, that is protected no more. What was
     // kept of its volumes is written to them.
     string unprotected = 30;
-    NotTaken not_taken = 31;
-    PastFrom past_from = 32;
-    MomentTaken moment_taken = 33;
+    NotTaken not_taken = 32;
+    PastFrom past_from = 33;
+    MomentTaken moment_taken = 34;
   }
   string by = 100;
   uint64 incarnation = 101;
