@@ -528,16 +528,18 @@ impl Changes {
         self.heads.iter().map(PageHead::size).sum()
     }
 
-    /// Packs the chunks, if there are `least` bytes of them or more. Once is enough.
+    /// Packs the chunks that are not packed yet, if there are `least` bytes of them or more. Others may follow them: a thread
+    /// that is late packs what is still being filled for the next save.
     pub fn pack(&mut self, least: usize) {
-        if !self.blocks.is_empty() || self.heads.is_empty() || self.chunks.len() < least {
+        let (packed, bytes) = self.packed();
+        if packed == self.heads.len() || self.chunks.len() - bytes < least {
             return;
         }
-        let chunks = std::mem::take(&mut self.chunks);
+        let chunks = self.chunks.split_off(bytes);
         let mut left = &chunks[..];
         let mut room = vec![0; lz4_flex::block::get_maximum_output_size(BLOCK_MOST)];
         let (mut pages, mut size) = (0, 0);
-        let mut heads = self.heads.iter().peekable();
+        let mut heads = self.heads[packed..].iter().peekable();
         while let Some(head) = heads.next() {
             pages += 1;
             size += head.size();
@@ -559,11 +561,20 @@ impl Changes {
         }
     }
 
-    /// How many pages and how many bytes each block has: all in one, as they are, unless they are packed.
+    /// How many pages the blocks have, and how many bytes.
+    fn packed(&self) -> (usize, usize) {
+        let blocks = self.blocks.iter();
+        blocks.fold((0, 0), |(pages, bytes), (more, length)| {
+            (pages + *more as usize, bytes + *length as usize)
+        })
+    }
+
+    /// How many pages and how many bytes each block has: what is not packed is the last one, as it is.
     fn blocks(&self) -> impl Iterator<Item = (u32, u32)> {
-        let whole = (self.blocks.is_empty() && !self.heads.is_empty())
-            .then_some((self.heads.len() as u32, self.chunks.len() as u32));
-        self.blocks.iter().copied().chain(whole)
+        let (pages, bytes) = self.packed();
+        let left = (self.heads.len() - pages, self.chunks.len() - bytes);
+        let left = (left.0 > 0).then_some((left.0 as u32, left.1 as u32));
+        self.blocks.iter().copied().chain(left)
     }
 }
 
@@ -753,19 +764,14 @@ impl<'a> Save<'a> {
         };
         let (mut heads, mut blocks) = (pages, chunks);
         while Came::next(&mut heads, &mut blocks)?.is_some() {}
-        let sectors: usize = writes
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|write| u32_at(write, 8) as usize * SECTOR)
-            .sum();
-        let bytes: usize = packets
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|packet| u32_at(packet, 0) as usize)
-            .sum();
-        if sectors != written.len() || bytes != said.len() {
+        let sizes = writes.as_chunks::<16>().0.iter();
+        let mut sizes = sizes.map(|write| u32_at(write, 8) as usize * SECTOR);
+        let lengths = packets.as_chunks::<8>().0.iter();
+        let mut lengths = lengths.map(|packet| u32_at(packet, 0) as usize);
+        // Whoever sent it may have it say anything.
+        let sectors = sizes.try_fold(0, usize::checked_add);
+        let bytes = lengths.try_fold(0, usize::checked_add);
+        if sectors != Some(written.len()) || bytes != Some(said.len()) {
             return Err(Broken::Save(
                 "its heads name other lengths than its data has",
             ));
