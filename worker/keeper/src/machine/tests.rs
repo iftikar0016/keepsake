@@ -39,6 +39,12 @@ impl Place for Failing {
     fn names(&self) -> io::Result<Vec<String>> {
         self.0.names()
     }
+    fn within(&self, name: &str) -> io::Result<Arc<dyn Place>> {
+        self.0.within(name)
+    }
+    fn clear(&self) -> io::Result<()> {
+        self.0.clear()
+    }
     fn hand_out(
         &self,
         to: &str,
@@ -75,6 +81,9 @@ impl File for FailingFile {
     fn size(&self) -> io::Result<u64> {
         self.0.size()
     }
+    fn copy_to(&self, to: &dyn File, step: &dyn Fn(u64, u64) -> io::Result<()>) -> io::Result<()> {
+        self.0.copy_to(to, step)
+    }
 }
 
 fn shape() -> Shape {
@@ -97,7 +106,11 @@ fn a_machine(dir: &Path, fails: &Arc<AtomicBool>) -> Arc<Machine> {
         let about: About = serde_json::from_value(about).unwrap();
         Store::begin(place.clone(), about).unwrap()
     });
-    Machine::new("m", place, store, 1 << 20)
+    let sizes = Sizes {
+        half: 1 << 20,
+        past: 4 << 20,
+    };
+    Machine::new("m", place, store, sizes)
 }
 
 /// A connection of the monitor of term 1.

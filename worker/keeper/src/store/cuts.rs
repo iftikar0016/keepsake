@@ -2,6 +2,7 @@
 //! written since the last flush is found as it was after any of those writes, or before all of them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
 
 use super::files::All;
@@ -38,6 +39,10 @@ enum Break {
     SettleWithoutFlush,
     /// The journal is written over before what it holds is laid.
     FreeEarly,
+    /// Which files the journal is in is written down, but not flushed before they are written.
+    WordWithoutFlush,
+    /// One save of the past is not laid.
+    LeaveOneOut,
 }
 
 enum Change {
@@ -90,8 +95,9 @@ impl Inside {
     }
 }
 
+/// With what the names in this place begin.
 #[derive(Clone)]
-struct Sim(Arc<Mutex<Inside>>);
+struct Sim(Arc<Mutex<Inside>>, String);
 struct SimFile(Sim, usize);
 
 impl Sim {
@@ -135,8 +141,19 @@ impl Sim {
 }
 
 impl Place for Sim {
+    fn within(&self, name: &str) -> io::Result<Arc<dyn Place>> {
+        Ok(Arc::new(Self(self.0.clone(), format!("{}{name}/", self.1))))
+    }
+    fn clear(&self) -> io::Result<()> {
+        self.with(|inside| {
+            inside.step()?;
+            inside.names.retain(|name, _| !name.starts_with(&self.1));
+            Ok(())
+        })
+    }
     fn open(&self, name: &str, _: bool) -> io::Result<Option<Arc<dyn File>>> {
-        let found = self.with(|inside| inside.names.get(name).copied());
+        let name = format!("{}{name}", self.1);
+        let found = self.with(|inside| inside.names.get(&name).copied());
         Ok(found.map(|file| Arc::new(SimFile(self.clone(), file)) as Arc<dyn File>))
     }
     fn create(&self, name: &str, size: u64, _: bool) -> io::Result<Arc<dyn File>> {
@@ -148,19 +165,23 @@ impl Place for Sim {
                 waiting: Vec::new(),
             });
             let file = inside.files.len() - 1;
-            inside.names.insert(name.to_owned(), file);
+            inside.names.insert(format!("{}{name}", self.1), file);
             Ok(Arc::new(SimFile(self.clone(), file)) as Arc<dyn File>)
         })
     }
     fn remove(&self, name: &str) -> io::Result<()> {
         self.with(|inside| {
             inside.step()?;
-            inside.names.remove(name);
+            inside.names.remove(&format!("{}{name}", self.1));
             Ok(())
         })
     }
     fn names(&self) -> io::Result<Vec<String>> {
-        Ok(self.with(|inside| inside.names.keys().cloned().collect()))
+        let own = |name: &String| {
+            let name = name.strip_prefix(&self.1)?;
+            (!name.contains('/')).then(|| name.to_owned())
+        };
+        Ok(self.with(|inside| inside.names.keys().filter_map(own).collect()))
     }
     fn hand_out(
         &self,
@@ -201,11 +222,19 @@ impl File for SimFile {
                 return Ok(());
             }
             inside.step()?;
+            let word =
+                |(name, file): (&String, &usize)| *file == self.1 && name.starts_with("about");
+            if inside.broken == Break::WordWithoutFlush && inside.names.iter().any(word) {
+                return Ok(());
+            }
             let file = &mut inside.files[self.1];
             file.waiting.clear();
             file.safe = file.now.clone();
             Ok(())
         })
+    }
+    fn copy_to(&self, to: &dyn File, step: &dyn Fn(u64, u64) -> io::Result<()>) -> io::Result<()> {
+        crate::disk::copy_by_pieces(self, to, step)
     }
     fn wipe(&self) -> io::Result<()> {
         self.0.with(|inside| {
@@ -237,6 +266,16 @@ impl File for SimFile {
     fn size(&self) -> io::Result<u64> {
         Ok(self.0.with(|inside| inside.files[self.1].now.len() as u64))
     }
+}
+
+fn sim(broken: Break) -> Sim {
+    let inside = Inside {
+        names: BTreeMap::new(),
+        files: Vec::new(),
+        left: usize::MAX,
+        broken,
+    };
+    Sim(Arc::new(Mutex::new(inside)), String::new())
 }
 
 const PAGES: usize = 40;
@@ -352,6 +391,7 @@ impl Subject {
             term,
             after,
             confirmed: after.save.saturating_sub(1),
+            taken: self.at.save,
             wiped,
             ..SaveHead::default()
         };
@@ -386,16 +426,87 @@ struct Trial {
     promised: u64,
     broken: Break,
     turns: u64,
+    /// How many moments of the past were compared.
+    moments: usize,
+}
+
+const MOST: u64 = 6 * HALF;
+
+/// The store, with its past.
+fn with_past(mut store: Store, broken: Break) -> Store {
+    let journal = store.known.now().journal;
+    let past = Bygone::new("m", &store.back.place, journal, MOST, Box::new(|_, _| ()));
+    past.leaves_out
+        .store(broken == Break::LeaveOneOut, Ordering::Relaxed);
+    store.back.past = Some(Arc::new(past));
+    store
 }
 
 impl Trial {
+    fn past(&self) -> &Bygone {
+        self.store.back.past.as_ref().unwrap()
+    }
+
+    /// What the thread that keeps the past does. Nothing is laid meanwhile here.
+    fn keep(&mut self) -> anyhow::Result<()> {
+        while !self.orders.is_empty() {
+            self.lay()?;
+        }
+        let files = &self.store.back.files;
+        let shown = || Ok(files.as_ref().ok_or(io::Error::other("none"))?.shown());
+        self.past().step(&shown);
+        self.disk.with(|inside| {
+            anyhow::ensure!(inside.left > 0, "the power is gone");
+            Ok(())
+        })
+    }
+
+    /// Any moment of the past is what the machine was then.
+    fn look_back(&mut self) -> anyhow::Result<()> {
+        let until = self
+            .subject
+            .at
+            .save
+            .saturating_sub(self.dice.below(16) as u64);
+        // Mostly without a cut: none of it is needed after one.
+        let whole = !self.dice.one_in(4);
+        let left = self.disk.with(|inside| inside.left);
+        if whole {
+            self.disk.with(|inside| inside.left = usize::MAX);
+        }
+        let made = self.past().make(Some(until));
+        let Ok((moment, files)) = made else {
+            self.disk.with(|inside| inside.left = left.min(inside.left));
+            return Ok(());
+        };
+        anyhow::ensure!(moment.taken <= until, "it is later than what was asked");
+        let (was, _) = &self.subject.was[&moment.at];
+        let all = files.all()?;
+        anyhow::ensure!(
+            all == *was,
+            "it is not what the machine was at {:?}",
+            moment.at
+        );
+        self.moments += 1;
+        drop(moment);
+        self.disk.with(|inside| inside.left = left.min(inside.left));
+        Ok(())
+    }
+
     /// One step of what goes on in the background: laying, and settling at the same time.
     fn back(&mut self) -> anyhow::Result<()> {
         if self.orders.is_empty() || self.dice.one_in(3) {
             if let Some(settling) = self.settling.pop_front() {
                 settling.run()?;
             }
-        } else if let Some(order) = self.orders.pop_front() {
+        } else {
+            self.lay()?;
+        }
+        Ok(())
+    }
+
+    fn lay(&mut self) -> anyhow::Result<()> {
+        if let Some(order) = self.orders.pop_front() {
             if let (Order::Settle(_), Some(files)) = (&order, &mut self.store.back.files) {
                 for region in files.regions() {
                     region.write_out()?;
@@ -417,11 +528,13 @@ impl Trial {
         }
         let journal = self.store.journal.as_mut().unwrap();
         let free = self.store.back.free.clone();
+        let half = journal.half_size();
         let written = journal.write(&mut frame)?;
+        self.past().note(&frame, &written, half);
         self.had = Some(frame.at);
         for order in written.orders(&Arc::new(frame)) {
             if let (Order::Settle(part), Break::FreeEarly) = (&order, self.broken) {
-                free.free(*part);
+                free.free(*part, None);
             }
             self.orders.push_back(order);
         }
@@ -474,7 +587,9 @@ impl Trial {
         let frame = Frame::of(&self.subject.save(self.term, &mut self.dice))?;
         files.lay(frame.at, &frame.save()?)?;
         if self.store.journal.is_none() {
-            let journal = Journal::new(place, "token", HALF, self.store.back.free.clone())?;
+            let numbers = self.store.known.now().journal;
+            let free = self.store.back.free.clone();
+            let journal = Journal::new(place, numbers, "token", HALF, free)?;
             self.store.journal = Some(journal);
         }
         let (done, _answer) = channel();
@@ -527,6 +642,8 @@ impl Trial {
             match self.dice.below(60) {
                 0 => self.copy()?,
                 1..30 => self.back()?,
+                30..36 => self.keep()?,
+                36..38 => self.look_back()?,
                 _ => {
                     let frame = self.subject.save(self.term, &mut self.dice);
                     self.put(&frame)?;
@@ -578,19 +695,20 @@ impl Trial {
                 return Err("its last packet is lost".into());
             }
         }
+        let journal = store.known.now().journal;
+        let names = store.back.place.names().unwrap();
+        let mut parts = names.iter().filter_map(|name| journal::number_of(name));
+        if let Some(left) = parts.find(|number| !journal.contains(number)) {
+            return Err(format!("journal-{left} is left of a past that is gone"));
+        }
         self.had = store.newest;
-        self.store = store;
+        self.store = with_past(store, self.broken);
         Ok(())
     }
 }
 
-fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
-    let disk = Sim(Arc::new(Mutex::new(Inside {
-        names: BTreeMap::new(),
-        files: Vec::new(),
-        left: usize::MAX,
-        broken,
-    })));
+fn trial(seed: u64, cuts: usize, broken: Break) -> Result<usize, String> {
+    let disk = sim(broken);
     let about = About {
         machine: "m".into(),
         token: "token".into(),
@@ -602,6 +720,7 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
         shape: Shape::default(),
         turn: 0,
         laid: None,
+        journal: journal::FIRST,
         forgotten: None,
         lost: false,
         left: Vec::new(),
@@ -609,7 +728,7 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
     };
     let mut trial = Trial {
         dice: Dice(seed * 2 + 1),
-        store: Store::begin(Arc::new(disk.clone()), about).unwrap(),
+        store: with_past(Store::begin(Arc::new(disk.clone()), about).unwrap(), broken),
         disk,
         orders: VecDeque::new(),
         settling: VecDeque::new(),
@@ -619,6 +738,7 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
         promised: 1,
         broken,
         turns: 0,
+        moments: 0,
     };
     for cut in 0..cuts {
         let left = trial.dice.below(1 << (4 + cut % 8));
@@ -631,18 +751,24 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
             .check()
             .map_err(|why| format!("seed {seed}, cut {cut}: {why}"))?;
     }
-    Ok(())
+    Ok(trial.moments)
 }
 
 #[test]
 fn after_any_power_cut_exactly_a_save_is_there_and_none_it_answered_for_is_lost() {
-    std::thread::scope(|scope| {
-        for part in 0..8 {
-            scope.spawn(move || {
-                (0..32).for_each(|seed| trial(part * 32 + seed, 40, Break::Nothing).unwrap())
-            });
-        }
+    let moments: usize = std::thread::scope(|scope| {
+        let part = |part: u64| {
+            move || {
+                (0..32)
+                    .map(|seed| trial(part * 32 + seed, 40, Break::Nothing).unwrap())
+                    .sum::<usize>()
+            }
+        };
+        let parts: Vec<_> = (0..8).map(|number| scope.spawn(part(number))).collect();
+        parts.into_iter().map(|part| part.join().unwrap()).sum()
     });
+    println!("{moments} moments of the past were what the machine was");
+    assert!(moments > 1000, "only {moments}");
 }
 
 #[test]
@@ -651,6 +777,8 @@ fn a_broken_rule_is_noticed() {
         Break::AnswerBeforeFlush,
         Break::SettleWithoutFlush,
         Break::FreeEarly,
+        Break::WordWithoutFlush,
+        Break::LeaveOneOut,
     ] {
         let found = (0..20).find_map(|seed| trial(seed, 40, broken).err());
         println!("{broken:?}: {}", found.expect("nobody noticed"));
@@ -660,14 +788,10 @@ fn a_broken_rule_is_noticed() {
 /// Bytes that rot in the middle of the journal are said, and what is left is not used.
 #[test]
 fn damage_is_refused_in_plain_words() {
-    let disk = Sim(Arc::new(Mutex::new(Inside {
-        names: BTreeMap::new(),
-        files: Vec::new(),
-        left: usize::MAX,
-        broken: Break::Nothing,
-    })));
+    let disk = sim(Break::Nothing);
     let place: Arc<dyn Place> = Arc::new(disk.clone());
-    let journal = &mut Journal::new(place.clone(), "token", HALF, Arc::default()).unwrap();
+    let journal =
+        &mut Journal::new(place.clone(), journal::FIRST, "token", HALF, Arc::default()).unwrap();
     let mut subject = Subject::new();
     let mut ends = Vec::new();
     for _ in 0..3 {
@@ -695,7 +819,7 @@ fn damage_is_refused_in_plain_words() {
     }
     assert_eq!(journal.read(At::default()).unwrap().0.len(), 3);
     // Another machine's token opens none of it.
-    let mut other = Journal::open(place, "another", Arc::default())
+    let mut other = Journal::open(place, journal::FIRST, "another", Arc::default())
         .unwrap()
         .unwrap();
     assert_eq!(other.read(At::default()).unwrap().0.len(), 0);

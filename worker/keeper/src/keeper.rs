@@ -16,8 +16,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::disk::Dir;
 use crate::machine::{
-    Claimed, FOR_GOOD, For, From, Intake, Machine, NotOpened, NotPromised, Times, lock, now, read,
-    send_since,
+    Claimed, FOR_GOOD, For, From, Intake, Machine, NotOpened, NotPromised, Sizes, Times, lock, now,
+    read, send_since,
 };
 use crate::proof::{Key, Unproven};
 use crate::rules;
@@ -49,8 +49,7 @@ pub struct Options {
     pub data: PathBuf,
     pub socket: PathBuf,
     pub times: Times,
-    /// The size of each half of a machine's journal.
-    pub half: u64,
+    pub sizes: Sizes,
     /// The cluster's node key, which whoever connects has to have.
     pub key: Key,
 }
@@ -242,7 +241,7 @@ impl Keeper {
             "it says it is another machine"
         );
         let newest = store.newest;
-        let machine = Machine::new(name, place, store, self.options.half);
+        let machine = Machine::new(name, place, store, self.options.sizes);
         lock(&self.machines).insert(name.to_owned(), machine);
         Ok(Some(newest))
     }
@@ -283,13 +282,14 @@ impl Keeper {
                 shape: Shape::default(),
                 turn: 0,
                 laid: None,
+                journal: crate::store::journal::FIRST,
                 forgotten: None,
                 lost,
                 left: Vec::new(),
                 past: Vec::new(),
             },
         )?;
-        let machine = Machine::new(name, place, store, self.options.half);
+        let machine = Machine::new(name, place, store, self.options.sizes);
         machines.insert(name.to_owned(), machine.clone());
         crate::say!("{name}: begins to be kept");
         Ok(machine)
@@ -450,7 +450,7 @@ impl Keeper {
                 return Ok(there);
             }
         };
-        let machine = Machine::new(name, place, store, self.options.half);
+        let machine = Machine::new(name, place, store, self.options.sizes);
         lock(&self.machines).insert(name.clone(), machine.clone());
         Ok(machine)
     }
@@ -589,7 +589,7 @@ impl Keeper {
         );
         let store = Store::read(place.clone()).map_err(failed)?;
         let store = store.ok_or_else(|| failed(anyhow!("it cannot be read back")))?;
-        let machine = Machine::new(name, place, store, self.options.half);
+        let machine = Machine::new(name, place, store, self.options.sizes);
         lock(&self.machines).insert(name.to_owned(), machine);
         crate::say!("{name}: kept no more, everything up to {at:?} is in its volumes");
         Ok(())
@@ -700,6 +700,12 @@ impl Keeper {
                     Ok(()) => break,
                     Err(error) => Err(error),
                 },
+                Ok(Ask::Moment { machine, until }) => {
+                    match self.hand_moment(&machine, until, &mut stream) {
+                        Ok(()) => break,
+                        Err(error) => Err(error),
+                    }
+                }
                 Ok(ask) => self.answer_worker(ask),
                 Err(error) => Err(error),
             };
@@ -714,6 +720,29 @@ impl Keeper {
             self.watching.fetch_sub(1, Ordering::AcqRel);
         }
         let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    /// Hands out the machine as it was, for as long as whoever asked stays.
+    fn hand_moment(&self, name: &str, until: Option<u64>, stream: &mut UnixStream) -> Result<()> {
+        let start = Instant::now();
+        let machine = self
+            .machine(name)
+            .context("this keeper has nothing of that machine")?;
+        let moment = machine.moment(until)?;
+        crate::say!(
+            "{name}: made as it was at save {:?}, in {} ms",
+            moment.at,
+            start.elapsed().as_millis()
+        );
+        let answer = Answer::Moment {
+            at: moment.at,
+            taken: moment.taken,
+            dir: moment.dir.display().to_string(),
+        };
+        if stream.write_all(&says(Kind::Answer, 0, &answer)).is_ok() {
+            let _ = std::io::Read::read(stream, &mut [0]);
+        }
+        Ok(())
     }
 
     /// Passes every save of the machine on to a monitor that stands by, until one of the two has enough.

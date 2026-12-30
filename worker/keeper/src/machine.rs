@@ -16,7 +16,9 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::disk::{Blocks, Place};
 use crate::rules::{self, Opens};
-use crate::store::{Files, Frame, Free, Journal, Known, Order, Settling, Shape, Store};
+use crate::store::{
+    Bygone, Files, Frame, Free, Journal, Known, Moment, Order, Settling, Shape, Shown, Store,
+};
 use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, says};
 
 /// The last saves stay in memory up to this size, for a keeper that is a few behind.
@@ -89,19 +91,33 @@ impl Pace {
         now() < self.hurry.load(Ordering::Acquire)
     }
 
+    /// Returns when `done` of `all` is what is to be done by now of work that has to be over once the half that is written now is
+    /// full, or when somebody waits.
+    fn waits(&self, done: u64, all: u64) {
+        let start = Instant::now();
+        while done * 1000 / all.max(1) >= self.filled.load(Ordering::Acquire) * 1000 / SPREAD
+            && start.elapsed() < SLOWEST
+            && !self.is_hurried()
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The same for what may be left undone, and so waits when somebody waits for something else.
+    fn gives_way(&self, done: u64, all: u64) {
+        let start = Instant::now();
+        while self.is_hurried() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.waits(done, all);
+    }
+
     /// Brings what was laid to the disk little by little. Nothing is laid meanwhile, so that what is flushed at the end is not
     /// more than this. If somebody waits, all of it is left to that flush.
     fn write_out(&self, files: &mut Files) -> std::io::Result<()> {
         let regions = files.regions();
         for (done, region) in regions.iter().enumerate() {
-            let start = Instant::now();
-            while done as u64 * 1000 / regions.len() as u64
-                >= self.filled.load(Ordering::Acquire) * 1000 / SPREAD
-                && start.elapsed() < SLOWEST
-                && !self.is_hurried()
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            self.waits(done as u64, regions.len() as u64);
             if self.is_hurried() {
                 break;
             }
@@ -244,6 +260,9 @@ pub struct Machine {
     /// Until the machine is dropped.
     orders: Mutex<Option<Sender<Order>>>,
     back: Mutex<Option<std::thread::JoinHandle<()>>>,
+    past: Arc<Bygone>,
+    /// The thread that sees to it.
+    keeps_past: Mutex<Option<std::thread::JoinHandle<()>>>,
     held: Mutex<Held>,
     heard: AtomicU64,
     /// A word of its monitor is being written down: it is not silent, however long the disk takes.
@@ -263,6 +282,15 @@ pub struct Machine {
     half: u64,
 }
 
+/// How much is kept of one machine.
+#[derive(Debug, Clone, Copy)]
+pub struct Sizes {
+    /// Each half of its journal.
+    pub half: u64,
+    /// The most of its saves that are kept once they are laid. 0: none.
+    pub past: u64,
+}
+
 /// What a keeper says with its promise.
 #[derive(Debug, Clone, Copy)]
 pub struct Given {
@@ -272,13 +300,10 @@ pub struct Given {
 
 /// What a machine is forgotten at when the worker says so: nothing can be newer. The worker speaks for the cluster, and has
 /// written everything to the volumes.
-pub const FOR_GOOD: At = At {
-    term: u64::MAX,
-    save: u64::MAX,
-};
+pub const FOR_GOOD: At = At::MOST;
 
 impl Machine {
-    pub fn new(name: &str, place: Arc<dyn Place>, store: Store, half: u64) -> Arc<Self> {
+    pub fn new(name: &str, place: Arc<dyn Place>, store: Store, sizes: Sizes) -> Arc<Self> {
         let (orders, work) = channel();
         let Store {
             known,
@@ -295,9 +320,21 @@ impl Machine {
                 "{name}: DAMAGED, nothing goes on from here until a monitor sends a full copy: {why}"
             );
         }
+        let pace = Arc::<Pace>::default();
+        let gives_way = pace.clone();
+        let past = Arc::new(Bygone::new(
+            name,
+            &place,
+            known.now().journal,
+            sizes.past,
+            Box::new(move |done, all| gives_way.gives_way(done, all)),
+        ));
+        back.past = Some(past.clone());
         let machine = Arc::new(Self {
             name: name.to_owned(),
             place,
+            past,
+            keeps_past: Mutex::new(None),
             known,
             free: back.free.clone(),
             orders: Mutex::new(Some(orders)),
@@ -325,11 +362,16 @@ impl Machine {
             not_before: AtomicU64::new(0),
             why_not: Mutex::default(),
             failed: AtomicU64::new(0),
-            pace: Arc::default(),
+            pace,
             copies: AtomicU64::new(0),
             making: Mutex::new(()),
-            half,
+            half: sizes.half,
         });
+        let (past, of) = (machine.past.clone(), Arc::downgrade(&machine));
+        let keeps_past = std::thread::spawn(move || {
+            past.work(&|| of.upgrade().context("the machine is dropped")?.shown());
+        });
+        *lock(&machine.keeps_past) = Some(keeps_past);
         // One thread lays, one flushes: laying need not wait for the disk when somebody waits for it.
         let (settle, settling) = channel::<Settling>();
         let of = Arc::downgrade(&machine);
@@ -378,6 +420,7 @@ impl Machine {
 
     fn fail_held(&self, held: &mut Held, why: &str) {
         self.free.stop();
+        self.past.stop();
         if held.broken.is_none() {
             crate::say!("{}: given up: {why}", self.name);
             held.broken = Some(why.to_owned());
@@ -625,6 +668,8 @@ impl Machine {
                 }
             };
             let took = start.elapsed().as_micros() as u32;
+            let half = journal.half_size();
+            self.past.note(&frame, &written, half);
             if held.flushes.len() == 1000 {
                 held.flushes.pop_front();
             }
@@ -676,7 +721,9 @@ impl Machine {
             }
             drop(held);
             let token = self.known.now().token;
-            let journal = Journal::new(self.place.clone(), &token, self.half, self.free.clone())
+            let numbers = self.known.now().journal;
+            let free = self.free.clone();
+            let journal = Journal::new(self.place.clone(), numbers, &token, self.half, free)
                 .context("the journal cannot be made")?;
             lock(&self.held).journal = Some(journal);
         }
@@ -724,7 +771,25 @@ impl Machine {
         held.recent_size = 0;
         // Other files hold the machine now, and no save leads to them from the one before.
         held.followers.clear();
+        (self.past).breaks("a full copy took the place of what was here");
         Ok(())
+    }
+
+    /// The machine's files as they are now, with every save written down before this in them.
+    fn shown(&self) -> Result<Shown> {
+        let (done, wait) = channel();
+        self.order(Order::Show(done))?;
+        Ok(wait.recv().context("the files are given up")??)
+    }
+
+    /// The machine as of the newest save that two keepers have, and that was taken at `until` or before.
+    pub fn moment(&self, until: Option<u64>) -> Result<Moment> {
+        self.past.moment(until)
+    }
+
+    /// Its monitor says that two keepers have this save.
+    pub fn is_confirmed(&self, save: u64) {
+        self.past.confirmed(save);
     }
 
     /// For a monitor that stands by: the machine's memory, and every save after it.
@@ -879,10 +944,10 @@ impl Machine {
         self.pace.hurry(FAILED);
         lock(&self.orders).take();
         // Never waited for: a disk that fails may take its time.
-        if lock(&self.back)
-            .as_ref()
-            .is_some_and(|it| !it.is_finished())
-        {
+        let goes_on = |thread: &Mutex<Option<std::thread::JoinHandle<()>>>| {
+            lock(thread).as_ref().is_some_and(|it| !it.is_finished())
+        };
+        if goes_on(&self.back) || goes_on(&self.keeps_past) {
             return false;
         }
         self.failed.store(now(), Ordering::Release);
@@ -924,6 +989,11 @@ impl Machine {
         let back = lock(&self.back).take();
         if let Some(back) = back {
             let _ = back.join();
+        }
+        self.past.ends();
+        let keeps_past = lock(&self.keeps_past).take();
+        if let Some(keeps_past) = keeps_past {
+            let _ = keeps_past.join();
         }
         self.known
             .change(|about| {
@@ -993,6 +1063,7 @@ impl Machine {
         let spans = held.saves.front().zip(held.saves.back());
         let nanos = spans.map_or(0, |(first, last)| last.0.saturating_sub(first.0));
         let bytes: usize = held.saves.iter().map(|save| save.2).sum();
+        let past = self.past.since();
         Kept {
             machine: self.name.clone(),
             on: about.to.clone(),
@@ -1011,6 +1082,8 @@ impl Machine {
             bytes_each: (bytes / held.saves.len().max(1)) as u64,
             still_p50_us: still(50),
             still_p99_us: still(99),
+            past_since: past.map(|(since, _)| since),
+            past_bytes: past.map_or(0, |(_, bytes)| bytes),
         }
     }
 }
@@ -1123,6 +1196,7 @@ impl<'a> Intake<'a> {
             }
             Kind::Beat => {
                 self.speaks();
+                self.machine.is_confirmed(head.number);
                 None
             }
             Kind::End => {

@@ -31,6 +31,12 @@ impl Shape {
             .fold(0, u64::saturating_add)
     }
 
+    /// The bytes of its memory.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.pages().saturating_mul(PAGE as u64)
+    }
+
     fn has(&self, disk: u16, sector: u64, count: u64) -> bool {
         self.disks
             .get(usize::from(disk))
@@ -220,6 +226,8 @@ pub struct Files {
     pub shape: Shape,
     /// The save that these files are as of.
     pub at: At,
+    /// When that one was taken.
+    pub taken: u64,
     /// That one is open: nobody goes on from it.
     pub open: bool,
     memory: Arc<dyn File>,
@@ -230,6 +238,33 @@ pub struct Files {
     /// The packets of the last saves, each with its save's number.
     packets: VecDeque<(u64, Packet)>,
     packets_size: usize,
+}
+
+/// Files as they are at one moment, for whoever copies them while more saves are laid into them.
+pub struct Shown {
+    pub turn: u64,
+    pub shape: Shape,
+    /// Everything up to this save is laid.
+    pub at: At,
+    taken: u64,
+    memory: Arc<dyn File>,
+    /// The data and the map of each disk.
+    disks: Vec<[Arc<dyn File>; 2]>,
+    state: Vec<u8>,
+}
+
+impl Shown {
+    /// The most that a copy of them takes on the disk.
+    pub fn size(&self) -> io::Result<u64> {
+        let mut size = self.shape.size();
+        for [_, map] in &self.disks {
+            let mut bits = vec![0; map.size()? as usize];
+            map.read_at(0, &mut bits)?;
+            let sectors: u64 = bits.iter().map(|byte| u64::from(byte.count_ones())).sum();
+            size += sectors * SECTOR as u64;
+        }
+        Ok(size)
+    }
 }
 
 fn memory_name(turn: u64) -> String {
@@ -263,13 +298,50 @@ impl Files {
             }
             Ok(file)
         })?;
-        for disk in &mut files.disks {
+        files.read_maps()?;
+        Ok(files)
+    }
+
+    fn read_maps(&mut self) -> io::Result<()> {
+        for disk in &mut self.disks {
             let mut bytes = vec![0; disk.bits.len() * 8];
             disk.map.read_at(0, &mut bytes)?;
             for (bits, bytes) in disk.bits.iter_mut().zip(bytes.as_chunks().0) {
                 *bits = u64::from_le_bytes(*bytes);
             }
         }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn shown(&self) -> Shown {
+        let disks = self.disks.iter();
+        Shown {
+            turn: self.turn,
+            shape: self.shape.clone(),
+            at: self.at,
+            taken: self.taken,
+            memory: self.memory.clone(),
+            disks: disks.map(|it| [it.data.clone(), it.map.clone()]).collect(),
+            state: self.state.clone(),
+        }
+    }
+
+    /// New files in `place` with everything up to the save that `of` is as of, and any part of what is laid into those
+    /// meanwhile. `step` is called for each piece written: the file, where in it, and how long.
+    pub fn copy_of(
+        place: &dyn Place,
+        of: &Shown,
+        step: &dyn Fn(&dyn File, u64, u64) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut files = Self::create(place, 0, of.shape.clone())?;
+        let from = std::iter::once(&of.memory).chain(of.disks.iter().flatten());
+        for (from, to) in from.zip(files.all_files()) {
+            from.copy_to(&*to, &|at, length| step(&*to, at, length))?;
+        }
+        files.read_maps()?;
+        (files.at, files.taken) = (of.at, of.taken);
+        files.state.clone_from(&of.state);
         Ok(files)
     }
 
@@ -299,6 +371,7 @@ impl Files {
             turn,
             shape,
             at: At::default(),
+            taken: 0,
             open: false,
             dirty: Dirty::default(),
             disks,
@@ -380,6 +453,7 @@ impl Files {
     pub fn say(&mut self, at: At, save: &Save<'_>) {
         self.at = at;
         self.open = save.head.open;
+        self.taken = save.head.taken;
         self.state.clear();
         self.state.extend_from_slice(save.state);
         self.confirmed = save.head.confirmed;
@@ -411,6 +485,7 @@ impl Files {
             &SaveHead {
                 term: self.at.term,
                 confirmed: self.confirmed,
+                taken: self.taken,
                 open: self.open,
                 ..SaveHead::default()
             },

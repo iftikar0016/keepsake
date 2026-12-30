@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use virtax_keeper::client::{Client, SOCKET};
 use virtax_keeper::keeper::{Options, serve};
-use virtax_keeper::machine::Times;
+use virtax_keeper::machine::{Sizes, Times};
 use virtax_keeper::proof::Key;
 
 const HELP: &str = "\
@@ -17,6 +17,8 @@ virtax-keeper serve [OPTIONS]        keeps the saves of protected machines
   --node-key-in FILE   the node's configuration with the cluster's node key (node_key in [common]): whoever connects has to
                        prove that it has the same one. Without this, whoever reaches ADDRESS is believed
   --half-mb N          size of each half of a machine's journal (128)
+  --past-mb N          so much of a machine's saves is kept, for points of moments that are past (1024). It takes the size of
+                       the machine's memory besides. 0 keeps none
   --silence-ms N       a server is taken for dead after hearing nothing for so long (250)
   --line-ms N          and so much later by the second keeper in line (150)
   --closed-ms N        after its connection was closed without a last word (1000)
@@ -24,6 +26,12 @@ virtax-keeper serve [OPTIONS]        keeps the saves of protected machines
   --started-ms N       after this keeper started (3000)
 virtax-keeper state [--socket PATH]  shows what it has
 virtax-keeper drop MACHINE [--socket PATH]  removes everything kept of a machine, on all its keepers";
+
+/// How long ago that is, a time in nanoseconds since 1970.
+fn seconds_since(nanos: u64) -> u64 {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    now.saturating_sub(Duration::from_nanos(nanos)).as_secs()
+}
 
 fn main() -> Result<()> {
     let mut given = std::env::args().skip(1);
@@ -34,7 +42,10 @@ fn main() -> Result<()> {
         data: "/var/lib/virtax/keeper".into(),
         socket: SOCKET.into(),
         times: Times::default(),
-        half: 128 << 20,
+        sizes: Sizes {
+            half: 128 << 20,
+            past: 1 << 30,
+        },
         key: Key::default(),
     };
     let mut plain = Vec::new();
@@ -58,7 +69,8 @@ fn main() -> Result<()> {
             "--data" => options.data = value.into(),
             "--socket" => options.socket = value.into(),
             "--node-key-in" => options.key = Key::read(value.as_ref())?,
-            "--half-mb" => options.half = number()?.max(1) << 20,
+            "--half-mb" => options.sizes.half = number()?.max(1) << 20,
+            "--past-mb" => options.sizes.past = number()? << 20,
             "--silence-ms" => times.silence = Duration::from_millis(number()?),
             "--line-ms" => times.line = Duration::from_millis(number()?),
             "--closed-ms" => times.closed = Duration::from_millis(number()?),
@@ -81,7 +93,7 @@ fn main() -> Result<()> {
                     format!("save {} of term {}", at.save, at.term)
                 });
                 println!(
-                    "{}  on {}  term {}  {newest}  {}  heard {} ms ago  journal {} MB  {} saves/s of {} KB  still {} / {} us  flushes {} / {} us",
+                    "{}  on {}  term {}  {newest}  {}  heard {} ms ago  journal {} MB  {} saves/s of {} KB  still {} / {} us  flushes {} / {} us  past {} s, {} MB",
                     it.machine,
                     it.on,
                     it.promised,
@@ -98,6 +110,8 @@ fn main() -> Result<()> {
                     it.still_p99_us,
                     it.flush_p50_us,
                     it.flush_p99_us,
+                    it.past_since.map_or(0, seconds_since),
+                    it.past_bytes >> 20,
                 );
             }
             Ok(())
