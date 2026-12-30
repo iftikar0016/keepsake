@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Three servers on one Linux computer (x86-64 with KVM, root through sudo, a C compiler, Rust, the kernel's module nbd), and
-# again and again every program of one, two or all three is killed at one instant, on disks that forget what was not flushed:
-# at any moment of an ordinary run, and while the machine is going on after the cut before.
+# Four servers on one Linux computer (x86-64 with KVM, root through sudo, a C compiler, Rust, the kernel's module nbd). Three of
+# them keep the machine, and the fourth takes the place of one now and then. Again and again every program of one or more is
+# killed at one instant, on disks that forget what was not flushed: at any moment of an ordinary run, while the machine is going
+# on after the cut before, and at each step to other keepers.
 #
 #   proof/lab.sh [CUTS] [SEED]       200 cuts, and any seed; it stops at the first fault, and keeps all there is to see of it
 #   proof/lab.sh mistake [NAME]      the same with a mistake put back in, in a copy of the tree: proof/mistakes/NAME.patch

@@ -205,6 +205,8 @@ impl Round {
             };
             let within = match (at, dice.below(3)) {
                 (Event::Copies, 0) => ms(1800),
+                // Over in some milliseconds.
+                (Event::Both, 0 | 1) => ms(1),
                 _ if first && !steps => ms(0),
                 (Event::Any, _) => ms(700),
                 (_, 0) => ms(2),
@@ -1398,8 +1400,11 @@ impl Lab {
             .path()
             .join(format!("server-{on}/data"))
             .join(NAME);
-        for number in 0..3 {
-            let all = std::fs::read(data.join(format!("journal-{number}"))).unwrap_or_default();
+        // The past has journals too.
+        let files = std::fs::read_dir(data).into_iter().flatten().flatten();
+        let is_journal = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with("journal-");
+        for file in files.filter(|file| is_journal(&file.file_name())) {
+            let all = std::fs::read(file.path()).unwrap_or_default();
             let mut at = 0;
             while let Some(head) = all.get(at..).and_then(|left| left.first_chunk()) {
                 at += 4096;
