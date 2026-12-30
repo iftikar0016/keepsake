@@ -268,6 +268,28 @@ pub fn brief(word: &str) -> Result<Duration, String> {
     }
 }
 
+/// A moment that is past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    Ago(Duration),
+    At(std::time::SystemTime),
+}
+
+pub fn then(word: &str) -> Result<Then, String> {
+    let ago = brief(word).or_else(|_| span(word).map(Duration::from_secs));
+    ago.map(Then::Ago)
+        .or_else(|_| {
+            let at: jiff::Timestamp = word.parse().map_err(|_| ())?;
+            let since = u64::try_from(at.as_nanosecond()).map_err(|_| ())?;
+            Ok(Then::At(std::time::UNIX_EPOCH + Duration::from_nanos(since)))
+        })
+        .map_err(|()| {
+            format!(
+                "'{word}' is neither so long ago, such as 3s, 250ms or 5m, nor a time such as 2026-12-31T10:14:07.250Z"
+            )
+        })
+}
+
 pub fn span(word: &str) -> Result<u64, String> {
     let wrong = || format!("'{word}' is not a span of time, such as 30s, 10m or 1h30m");
     if let Some(seconds) = number(word) {
@@ -580,6 +602,18 @@ mod tests {
         assert!(span("h").is_err());
         assert!(span("1h30").is_err());
         assert!(span("1w").unwrap_err().contains("'1w'"));
+    }
+
+    #[test]
+    fn moments_that_are_past() {
+        let ago = |ms| Ok(Then::Ago(Duration::from_millis(ms)));
+        assert_eq!(then("250ms"), ago(250));
+        assert_eq!(then("3s"), ago(3000));
+        assert_eq!(then("1m30s"), ago(90_000));
+        let at = std::time::UNIX_EPOCH + Duration::from_millis(1_798_712_047_250);
+        assert_eq!(then("2026-12-31T10:14:07.250Z"), Ok(Then::At(at)));
+        assert!(then("yesterday").unwrap_err().contains("'yesterday'"));
+        assert!(then("").is_err());
     }
 
     #[test]

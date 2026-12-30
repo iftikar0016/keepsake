@@ -3565,6 +3565,10 @@ fn protected_of(kept: &cluster::Protected) -> crate::state::Protected {
             .iter()
             .map(|keeper| NodeName::from(keeper.as_str()))
             .collect(),
+        past_from: kept
+            .past_from
+            .as_ref()
+            .map(|from| nanos_of(from.seconds, from.nanos)),
     }
 }
 
@@ -3722,6 +3726,13 @@ fn carrier_of(agreed: &Agreed, point: &str) -> String {
         .map_or_else(|| point.to_owned(), |row| row.hidden.clone())
 }
 
+/// A time in nanoseconds since 1970.
+fn nanos_of(seconds: i64, nanos: i32) -> u64 {
+    let seconds = u64::try_from(seconds).unwrap_or(0);
+    let nanos = u64::try_from(nanos).unwrap_or(0);
+    seconds.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
 /// A point the cluster lists, without its places.
 fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point {
     let found = agreed
@@ -3730,7 +3741,13 @@ fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point
     let (shape, blocks) = shape(agreed, point.shape.as_ref());
     Point {
         of: point.of.as_str().into(),
-        kept: Kept::ForCallers,
+        kept: match &point.moment {
+            None => Kept::ForCallers,
+            Some(moment) => {
+                let asked = moment.asked.as_ref();
+                Kept::Moment(asked.map(|at| nanos_of(at.seconds, at.nanos)))
+            },
+        },
         shape,
         boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),
         taken: found.and_then(|found| {

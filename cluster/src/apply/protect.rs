@@ -5,6 +5,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use virtax_machine::proto as model;
+
+use super::pool::has_segments;
 use super::{
     Answer, Applied, Is, Machines, Phase, Points, Refusal, Taken, Volumes, blocks, change_machine,
     disk_layer, given, machine_at, malformed, not_arriving, noted, on_its_way, place, proto,
@@ -38,6 +41,91 @@ pub(super) fn refused(state: &State, machine: &str) -> Result<(), Refusal> {
         Ok(machine) if holds(machine) => Err(protected(machine)),
         _ => Ok(()),
     }
+}
+
+/// [`refused`] for a capture. Of a machine that is protected, a point is made of its past, and neither it nor its volumes are
+/// touched: refused only while it begins or ends to be protected.
+pub(super) fn not_captured(state: &State, machine: &str) -> Result<(), Refusal> {
+    match machine_at(state, machine) {
+        Ok(machine) if has_past(machine) => Ok(()),
+        _ => refused(state, machine),
+    }
+}
+
+fn has_past(machine: &proto::Placed) -> bool {
+    holds(machine)
+        && machine
+            .protected
+            .as_ref()
+            .is_some_and(|kept| kept.term > 0 && !kept.ending)
+}
+
+/// Which moment a point of `machine` is of, when it is made of its past.
+pub(super) fn moment(
+    machine: &proto::Placed,
+    at: Option<prost_types::Timestamp>,
+) -> Result<Option<model::Moment>, Refusal> {
+    if has_past(machine) {
+        return Ok(Some(model::Moment {
+            asked: at,
+            was: None,
+        }));
+    }
+    match at {
+        None => Ok(None),
+        Some(_) => Err(proto::NotProtected {
+            machine: machine.id.clone(),
+        }
+        .into()),
+    }
+}
+
+/// The chain of a point's disk made of the past of the machine that has `disk`: the frozen layers of that one, and one more,
+/// `written`, that its worker makes of what the machine wrote since it is protected. The volume itself stays as it is, and so
+/// does where the record says that it ends (rule 6). Its live layer has nothing: the worker froze it before that.
+pub(super) fn captured_chain(
+    state: &State,
+    machine: &proto::Placed,
+    disk: &str,
+    written: &str,
+) -> Result<Vec<proto::ChainLayer>, Refusal> {
+    let chain = volume(state, disk).map(|volume| volume.chain.as_slice());
+    let Some([frozen @ .., live]) = chain else {
+        return Err(malformed("a disk of a protected machine"));
+    };
+    if live.is() != Is::Live || has_segments(state, &disk_layer(&live.layer)) {
+        let mut refusal = protected(machine);
+        "a disk of the protected machine has writes of its own that are in no frozen layer: unprotect it, protect it again, and then ask for a point"
+            .clone_into(&mut refusal.reason);
+        return Err(refusal);
+    }
+    let mut chain = frozen.to_vec();
+    chain.push(super::chain_layer(written, Is::Frozen));
+    Ok(chain)
+}
+
+/// Its worker's word that a point of a machine's past cannot be made.
+pub(super) fn not_taken(state: &mut State, not: proto::reported::NotTaken) -> Applied {
+    let point = state.table::<Points>().get(&not.point);
+    let waits = point
+        .is_some_and(|point| point.moment.is_some() && !point.ready && point.failed.is_none());
+    if waits {
+        super::fail_point(state, &not.point, not.why);
+    }
+    noted()
+}
+
+/// Its worker's word from when on the machine's past is kept.
+pub(super) fn past_from(state: &mut State, past: &proto::reported::PastFrom) -> Applied {
+    let is_kept = |machine: &proto::Placed| has_past(machine);
+    if machine_at(state, &past.machine).is_ok_and(is_kept) {
+        change_machine(state, &past.machine, |machine| {
+            if let Some(kept) = &mut machine.protected {
+                kept.past_from = past.from;
+            }
+        })?;
+    }
+    noted()
 }
 
 /// Why `worker` cannot leave the cluster while it keeps a protected machine.
@@ -175,6 +263,7 @@ pub(super) fn said(state: &mut State, said: proto::reported::Kept) -> Applied {
                 kept.volumes.clear();
                 kept.token.clear();
                 kept.behind.clear();
+                kept.past_from = None;
             }
         })?;
         return noted();
@@ -298,6 +387,7 @@ pub(super) fn take_over(state: &mut State, over: &proto::TakeOver) -> Applied {
             kept.term = over.term;
             // What the worker before knew of them. This one says anew.
             kept.behind.clear();
+            kept.past_from = None;
         }
         Answer::of(&*machine)
     })?;

@@ -8,6 +8,8 @@ use virtax_machine::proto as model;
 use super::*;
 use crate::state::{LiveLeft, Protected};
 
+mod past;
+
 const NODES: [&str; 3] = ["worker-0", "worker-1", "worker-2"];
 
 #[derive(Default)]
@@ -174,6 +176,11 @@ impl Keepers {
                     })
                     .collect(),
             },
+            Ask::Moment { .. } if self.dir.join("moment").exists() => Answer::Moment {
+                at: At { term: 1, save: 4 },
+                taken: 4,
+                dir: self.dir.join("moment").display().to_string(),
+            },
             other => Answer::No {
                 why: format!("{other:?} is not for a worker to ask"),
             },
@@ -278,7 +285,7 @@ impl Side {
             },
             spare: 1,
             sockets: Sockets::default(),
-            maker: None,
+            maker: Some(Arc::new(FakeMaker)),
             network: None,
             nets: nets(),
         })

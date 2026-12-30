@@ -93,6 +93,12 @@ export interface Described {
   readonly tags?: readonly string[] | undefined;
 }
 
+/** Of a protected machine: as it was at a time, or so many seconds ago, rather than as it is. */
+export interface AsItWas {
+  readonly at?: Date | undefined;
+  readonly ago?: Seconds | undefined;
+}
+
 export interface Matching {
   name?: string;
   labels?: Readonly<Record<string, string>>;

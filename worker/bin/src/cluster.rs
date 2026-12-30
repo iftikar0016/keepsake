@@ -850,6 +850,7 @@ impl Local {
             | Change::Waiting { machine, .. }
             | Change::Protected { machine, .. }
             | Change::Unprotected { machine }
+            | Change::PastFrom { machine, .. }
             | Change::Reached { machine, .. } => machine,
             _ => return None,
         };

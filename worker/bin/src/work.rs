@@ -1260,6 +1260,9 @@ struct Shared<C, P: Processes> {
     /// How long a start and a move's getting ready wait for the speaker.
     announcing_at_most: Duration,
     untapped: Mutex<Option<virtax_network::TapName>>,
+    /// The points of protected machines' pasts that are being made here, or
+    /// were, until the cluster's state has them as taken or failed.
+    moments: Mutex<BTreeSet<PointId>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
@@ -3873,10 +3876,14 @@ fn phase(value: i32) -> anyhow::Result<Phase> {
 /// point kept without the assets its state was taken on could carry the
 /// machine on nowhere else.
 async fn seen_now(running: Option<&Running>) -> anyhow::Result<Option<SeenFile>> {
-    let Some(running) = running else {
-        return Ok(None);
-    };
-    let mut orders = running.orders.clone();
+    match running {
+        Some(running) => seen_by(running.orders.clone()).await,
+        None => Ok(None),
+    }
+}
+
+/// The same of the machine a vmm runs that takes `orders`.
+async fn seen_by(mut orders: Orders) -> anyhow::Result<Option<SeenFile>> {
     match orders.seen(vmm::SeenRequest {}).await {
         Ok(seen) => {
             let seen = seen.into_inner();
@@ -4237,6 +4244,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 announced: None,
                 early: Mutex::default(),
                 announcing_at_most: ANNOUNCING_AT_MOST,
+                moments: Mutex::default(),
                 untapped: Mutex::default(),
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
@@ -5945,6 +5953,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.unchain_what_the_state_dropped(&state);
         self.make_disks(&state);
         self.shared.follow_kept(&state);
+        self.shared.make_moments(&state);
         self.mind_standbys(&state);
         self.route();
         self.shared
@@ -6878,11 +6887,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Source::Empty { .. } => "empty",
             Source::Image { .. } => "image",
             Source::Url { .. } => "url",
+            Source::Written { .. } => "written",
         };
         let is_image = matches!(source, Source::Image { .. });
         let digest = match &source {
             Source::Image { digest, .. } => Some(digest.clone()),
-            Source::Empty { .. } | Source::Url { .. } => None,
+            Source::Empty { .. } | Source::Url { .. } | Source::Written { .. } => None,
         };
         tokio::spawn(async move {
             use tracing::Instrument;
@@ -15749,6 +15759,7 @@ mod guard;
 mod laying;
 mod left_over;
 mod module_calls;
+mod past;
 mod protect;
 mod redirect;
 pub mod runs;

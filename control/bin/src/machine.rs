@@ -4,14 +4,14 @@ use std::pin::Pin;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
-    CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, MoveMachine, NewDevice, NewNet,
+    CaptureMachine, CaptureMoment, CapturedDisk, CreateMachine, HibernateMachine, MoveMachine, NewDevice, NewNet,
     PauseMachine, Placed, PlugDevice, ProtectMachine, RemoveMachine, Removed, ResizeMachine,
     ResumeMachine, SetEgress, SetNames, StartMachine, StopMachine, UnplugDevice, UnprotectMachine,
     UpdateMachine, WakeMachine, Wanted, change::Change, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
-    BackRequest, CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
+    BackRequest, CaptureRequest, Chunk, capture_request, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
     HibernateRequest, ListAnswer, ListRequest, MoveRequest, MovingRequest, NamesRequest,
     NotArriving, NotHeard, NotSettled, PauseRequest, PlugRequest, ProtectRequest, RemoveAnswer,
     RemoveRequest, ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest,
@@ -467,6 +467,14 @@ pub(crate) async fn captured(
     request: CaptureRequest,
 ) -> Result<Point, Status> {
     machine_not_lost(&agrees.state(), &request.machine)?;
+    let at = request.when.map(|when| match when {
+        capture_request::When::At(at) => at,
+        capture_request::When::AgoMs(ago) => {
+            let ago = std::time::Duration::from_millis(ago);
+            let then = std::time::SystemTime::now().checked_sub(ago);
+            then.unwrap_or(std::time::UNIX_EPOCH).into()
+        }
+    });
     loop {
         let state = agrees.state();
         let disks = state
@@ -484,16 +492,21 @@ pub(crate) async fn captured(
             })
             .collect::<Result<Vec<_>, Status>>()?;
         drop(state);
-        match agrees
-            .propose(Change::CaptureMachine(CaptureMachine {
-                machine: request.machine.clone(),
-                point: new_id(Kind::Point)?,
-                made: Some(now()),
-                described: request.described.clone(),
-                disks,
-            }))
-            .await
-        {
+        let capture = CaptureMachine {
+            machine: request.machine.clone(),
+            point: new_id(Kind::Point)?,
+            made: Some(now()),
+            described: request.described.clone(),
+            disks,
+        };
+        let change = match at {
+            None => Change::CaptureMachine(capture),
+            at => Change::CaptureMoment(CaptureMoment {
+                capture: Some(capture),
+                at,
+            }),
+        };
+        match agrees.propose(change).await {
             Err(refused) if crossed(&refused) => {}
             answered => return answered,
         }

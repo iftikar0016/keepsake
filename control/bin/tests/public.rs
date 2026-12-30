@@ -882,6 +882,7 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
                 .capture(machine::CaptureRequest {
                     machine: app.clone(),
                     described: long(),
+    when: None,
                 })
                 .await,
             What::Name,
@@ -919,6 +920,7 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
             .capture(machine::CaptureRequest {
                 machine: app.clone(),
                 described: named("ok"),
+    when: None,
             })
             .await
             .unwrap()

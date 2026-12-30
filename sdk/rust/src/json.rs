@@ -299,6 +299,7 @@ impl Serialize for crate::Protected {
         out.field("term", &self.term)?;
         out.field("ending", &self.ending)?;
         out.field("behind", &self.behind)?;
+        out.maybe("pastFrom", self.past_from.map(Time))?;
         out.end()
     }
 }
@@ -493,6 +494,16 @@ impl Serialize for Point {
         out.maybe("doubtful", self.doubtful.as_ref())?;
         out.field("needs", &self.needs)?;
         out.maybe("pinned", self.pinned.as_ref())?;
+        out.maybe("moment", self.moment.as_ref())?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Moment {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.maybe("asked", self.asked.map(Time))?;
+        out.maybe("was", self.was.map(Time))?;
         out.end()
     }
 }

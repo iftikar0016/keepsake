@@ -742,6 +742,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Ok(Answer::State { machines }) = self.keeper(&Ask::State).await else {
             return;
         };
+        self.tell_past(&machines);
         self.forget_flows(&self.parts.cluster.state());
         let node = self.node();
         let stray = |state: &State| -> Vec<MachineId> {
@@ -1265,6 +1266,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .cloned()
                 .collect()
         });
+        self.freeze_written(id, &moving).await?;
         for volume in &moving {
             self.parts.link.order(Order::Hold(volume.clone()));
         }
@@ -1281,6 +1283,60 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .filter_map(|volume| Some((volume.clone(), ended(heard, volume)?)))
                 .collect()
         }))
+    }
+
+    /// Freezes what the machine wrote to these volumes, whose live layers have nothing from then on. So the disks of a point of its
+    /// past are layers over those the volumes have, and for no point a volume is touched while the machine is protected. The
+    /// pool has to have them, as it has to have all that another worker opens.
+    async fn freeze_written(&self, id: &MachineId, volumes: &[VolumeName]) -> anyhow::Result<()> {
+        if volumes.is_empty() {
+            return Ok(());
+        }
+        let heard = &self.parts.link.heard;
+        let lives: Vec<(VolumeName, LayerName)> = volumes
+            .iter()
+            .map(|volume| (volume.clone(), LayerName::from(fresh(&volume.0))))
+            .collect();
+        for (volume, live) in &lives {
+            heard.forget_unwritten(volume);
+            self.parts.link.order(Order::Freeze {
+                volume: volume.clone(),
+                live: live.clone(),
+                if_written: true,
+            });
+        }
+        self.until_heard(
+            HOLDING,
+            "its disks to be frozen",
+            |order| matches!(order, Order::Freeze { live, .. } if lives.iter().any(|(_, of)| of == live)),
+            |heard| {
+                lives.iter().all(|(volume, live)| {
+                    heard.frozen.get(volume) == Some(live) || heard.unwritten.contains_key(volume)
+                })
+            },
+        )
+        .await?;
+        let is_whole = |volume: &VolumeName| {
+            let state = self.parts.cluster.state();
+            let frozen = state.volumes.get(volume).map(|volume| volume.frozen.clone());
+            let live = heard.read(|heard| heard.frozen.get(volume).cloned());
+            frozen.is_some_and(|frozen| {
+                frozen
+                    .iter()
+                    .all(|layer| state.layers.get(layer).is_some_and(|layer| layer.is_whole()))
+            }) && live.is_none_or(|live| {
+                state.volumes.get(volume).and_then(|volume| volume.live.as_ref()) == Some(&live)
+            })
+        };
+        self.until_cluster(
+            HOLDING,
+            "what its disks have to be in the pool",
+            |_| false,
+            |_| volumes.iter().all(is_whole),
+        )
+        .await?;
+        tracing::info!(%id, disks = volumes.len(), "what the machine wrote before it was protected is frozen");
+        Ok(())
     }
 
     async fn unprotect(

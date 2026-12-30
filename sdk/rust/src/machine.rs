@@ -1208,6 +1208,8 @@ pub struct Protected {
     /// Those of the three that are away, or still get their copy, and have for some seconds. It is protected all the same, but
     /// if another one fails before they are back, it may have to wait.
     pub behind: Vec<NodeName>,
+    /// A point can be taken of it as it was at any moment since: [`Capture::at`](crate::Capture::at). None while it cannot.
+    pub past_from: Option<SystemTime>,
 }
 
 impl Protected {
@@ -1253,6 +1255,7 @@ impl Machine {
                 term: kept.term,
                 ending: kept.ending,
                 behind: kept.behind.into_iter().map(NodeName::from).collect(),
+                past_from: wire::time(kept.past_from.as_ref()),
             }),
         })
     }

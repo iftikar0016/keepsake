@@ -8,7 +8,7 @@ use std::time::Instant;
 use super::cluster::LayerName;
 use super::engine::Engine;
 use super::format::BLOCK;
-use super::layer::{Phase, Write, push};
+use super::layer::{Layer, Phase, Write, push};
 use super::{EngineError, SECTOR};
 
 pub struct Imported {
@@ -63,7 +63,73 @@ pub fn look_for_data_fails(from: Option<(u64, i32)>) {
 }
 
 impl Engine {
+    /// Makes the file at `path` a frozen layer that lies on no other: where it is zeros, the layer has nothing.
     pub fn import(&self, layer: &LayerName, path: &Path) -> Result<Imported, EngineError> {
+        self.import_by(layer, path, |file, size, fresh| {
+            let mut data = 0;
+            let mut buffer = vec![0; STEP];
+            let mut at = 0u64;
+            while at < size {
+                let found = next_data(file, at, size).map_err(|source| EngineError::Io {
+                    what: format!("looking for data in {} at {at}", path.display()),
+                    source,
+                })?;
+                at = found.max(at) / BLOCK as u64 * BLOCK as u64;
+                if at >= size {
+                    break;
+                }
+                let len = (size - at).min(STEP as u64) as usize;
+                read(file, path, at, &mut buffer[..len])?;
+                data += append(fresh, at, &buffer[..len], false)?;
+                at += len as u64;
+            }
+            Ok(data)
+        })
+    }
+
+    /// Makes what was written to a disk a frozen layer that lies on the disk's others: the sectors of the file at `path` that
+    /// `written` has a bit for, zeros among them too.
+    pub fn import_written(
+        &self,
+        layer: &LayerName,
+        path: &Path,
+        written: &[u64],
+    ) -> Result<Imported, EngineError> {
+        self.import_by(layer, path, |file, size, fresh| {
+            let is = |sector: u64| {
+                written
+                    .get((sector / 64) as usize)
+                    .is_some_and(|word| word >> (sector % 64) & 1 != 0)
+            };
+            let mut data = 0;
+            let mut buffer = vec![0; STEP];
+            let (mut first, sectors) = (0, size / SECTOR);
+            while first < sectors {
+                if !is(first) {
+                    // Most of a disk was not written: whole words of it are passed over.
+                    let nothing = first.is_multiple_of(64)
+                        && written.get((first / 64) as usize).is_none_or(|word| *word == 0);
+                    first += if nothing { 64 } else { 1 };
+                    continue;
+                }
+                let most = sectors.min(first + STEP as u64 / SECTOR);
+                let end = (first..most).find(|sector| !is(*sector)).unwrap_or(most);
+                let part = &mut buffer[..((end - first) * SECTOR) as usize];
+                read(file, path, first * SECTOR, part)?;
+                data += append(fresh, first * SECTOR, part, true)?;
+                first = end;
+            }
+            Ok(data)
+        })
+    }
+
+    /// `write` appends what the file has to the new layer: how many bytes that are not zeros.
+    fn import_by(
+        &self,
+        layer: &LayerName,
+        path: &Path,
+        write: impl FnOnce(&File, u64, &Layer) -> Result<u64, EngineError>,
+    ) -> Result<Imported, EngineError> {
         let started = Instant::now();
         let file = File::open(path).map_err(|source| EngineError::Io {
             what: format!("opening {}", path.display()),
@@ -86,58 +152,7 @@ impl Engine {
         // asked of the record as this engine's own until the import ends.
         let _importing = Importing::begin(&self.importing, layer);
         let fresh = self.fresh_layer(layer)?;
-        let mut buffer = vec![0; STEP];
-        let mut at = 0u64;
-        let mut data = 0u64;
-        while at < size {
-            let found = next_data(&file, at, size).map_err(|source| EngineError::Io {
-                what: format!("looking for data in {} at {at}", path.display()),
-                source,
-            })?;
-            at = found.max(at) / BLOCK as u64 * BLOCK as u64;
-            if at >= size {
-                break;
-            }
-            let len = (size - at).min(STEP as u64) as usize;
-            file.read_exact_at(&mut buffer[..len], at)
-                .map_err(|source| EngineError::Io {
-                    what: format!("reading {}", path.display()),
-                    source,
-                })?;
-            let mut writes = Vec::new();
-            let mut run: Option<usize> = None;
-            for (index, block) in buffer[..len].chunks(BLOCK).enumerate() {
-                let zero = block.iter().all(|byte| *byte == 0);
-                match (run, zero) {
-                    (None, false) => run = Some(index * BLOCK),
-                    (Some(start), true) => {
-                        writes.push((start, index * BLOCK));
-                        run = None;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(start) = run {
-                writes.push((start, len));
-            }
-            let batch: Vec<Write<'_>> = writes
-                .iter()
-                .map(|&(start, end)| Write::Data {
-                    sector: (at + start as u64) / SECTOR,
-                    data: &buffer[start..end],
-                })
-                .collect();
-            data += writes
-                .iter()
-                .map(|(start, end)| (end - start) as u64)
-                .sum::<u64>();
-            if !batch.is_empty() {
-                fresh
-                    .append(&batch)
-                    .map_err(|error| EngineError::Invalid(error.to_string()))?;
-            }
-            at += len as u64;
-        }
+        let data = write(&file, size, &fresh)?;
         let end = fresh.seal();
         // Recorded as a freeze records it: a copy of this build, so that a
         // copy never recorded safe is read from the pool whole.
@@ -161,6 +176,42 @@ impl Engine {
             data,
         })
     }
+}
+
+fn read(file: &File, path: &Path, at: u64, into: &mut [u8]) -> Result<(), EngineError> {
+    file.read_exact_at(into, at)
+        .map_err(|source| EngineError::Io {
+            what: format!("reading {}", path.display()),
+            source,
+        })
+}
+
+/// Appends `bytes`, which lie at `at`, to `layer`. Its blocks of zeros are left out, or said to be zeros with `zeros`. How many
+/// bytes that are not zeros.
+fn append(layer: &Layer, at: u64, bytes: &[u8], zeros: bool) -> Result<u64, EngineError> {
+    let is_zero = |block: &[u8]| block.iter().all(|byte| *byte == 0);
+    let blocks: Vec<&[u8]> = bytes.chunks(BLOCK).collect();
+    let (mut writes, mut data, mut from) = (Vec::new(), 0, at);
+    for run in blocks.chunk_by(|one, next| is_zero(one) == is_zero(next)) {
+        let length = run.iter().map(|block| block.len()).sum::<usize>();
+        let start = (from - at) as usize;
+        let sector = from / SECTOR;
+        if !is_zero(run[0]) {
+            data += length as u64;
+            let data = &bytes[start..start + length];
+            writes.push(Write::Data { sector, data });
+        } else if zeros {
+            let sectors = length as u64 / SECTOR;
+            writes.push(Write::Zero { sector, sectors });
+        }
+        from += length as u64;
+    }
+    if !writes.is_empty() {
+        layer
+            .append(&writes)
+            .map_err(|error| EngineError::Invalid(error.to_string()))?;
+    }
+    Ok(data)
 }
 
 /// A layer marked as imported here while it is.

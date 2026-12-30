@@ -169,6 +169,10 @@ pub enum Kept {
     /// A point a move took of a running machine, which carries it on
     /// elsewhere; never one to hibernate into or to capture.
     WhileMoving,
+    /// For callers, of a protected machine as it was at a time, in nanoseconds
+    /// since 1970, or as it is: made of what its keeper has (`work/past.rs`),
+    /// and never by holding it still.
+    Moment(Option<u64>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +301,10 @@ pub struct Protected {
     /// Those of its keepers that are away or still get their copy.
     #[serde(default)]
     pub behind: Vec<NodeName>,
+    /// From when on the machine can be had as it was, in nanoseconds since
+    /// 1970.
+    #[serde(default)]
+    pub past_from: Option<u64>,
 }
 
 /// A protected machine goes on on `to`, whose keeper claimed it in `term`.
@@ -461,6 +469,9 @@ pub enum Source {
     Empty { size: u64 },
     Image { image: Image, digest: ImageDigest },
     Url { url: String },
+    /// What a protected machine wrote over a disk, as its keeper has it: the
+    /// sectors at their places, and the map of which there are.
+    Written { data: PathBuf, map: PathBuf },
 }
 
 /// A URL said without its query, which may carry a secret.
@@ -468,6 +479,7 @@ impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty { size } => f.debug_struct("Empty").field("size", size).finish(),
+            Self::Written { data, .. } => f.debug_struct("Written").field("data", data).finish(),
             Self::Image { image, digest } => f
                 .debug_struct("Image")
                 .field("image", image)
@@ -640,6 +652,25 @@ pub enum Change {
         point: PointId,
         machine: MachineId,
         taken: Taken,
+    },
+    /// From the sixteenth rules: a point of a protected machine's past is
+    /// taken, as the machine was at `was`, in nanoseconds since 1970.
+    MomentTaken {
+        point: PointId,
+        machine: MachineId,
+        taken: Taken,
+        was: u64,
+    },
+    /// From the sixteenth rules: such a point can never be made.
+    NotTaken {
+        point: PointId,
+        why: String,
+    },
+    /// From the sixteenth rules: from when on a protected machine's past can
+    /// be had.
+    PastFrom {
+        machine: MachineId,
+        from: Option<u64>,
     },
     /// A point's state in the pool, with every place it is made of when the
     /// storage server knows them all.
@@ -1601,6 +1632,33 @@ impl State {
                 taken.of.get_or_insert_with(|| machine.clone());
                 self.taken(point, &taken)
             }
+            Change::MomentTaken { point, taken, .. } => {
+                let found = self
+                    .points
+                    .get_mut(point)
+                    .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?;
+                found.taken = Some(taken.clone());
+                self.know_memory(taken);
+                Ok(())
+            }
+            Change::NotTaken { point, .. } => {
+                let found = self
+                    .points
+                    .get_mut(point)
+                    .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?;
+                found.failed = true;
+                Ok(())
+            }
+            Change::PastFrom { machine, from } => {
+                if let Some(kept) = self
+                    .machines
+                    .get_mut(machine)
+                    .and_then(|machine| machine.protected.as_mut())
+                {
+                    kept.past_from = *from;
+                }
+                Ok(())
+            }
             Change::Kept { point, .. }
             | Change::Whole {
                 layer: AnyLayer::State(point),
@@ -2042,6 +2100,21 @@ impl State {
         self.memory.retain(|layer, _| named.contains(layer));
     }
 
+    fn know_memory(&mut self, taken: &Taken) {
+        for region in &taken.memory {
+            for layer in &region.layers {
+                self.memory
+                    .entry(layer.clone())
+                    .or_insert_with(|| MemoryLayer {
+                        size: region.size,
+                        segments: Vec::new(),
+                        whole: false,
+                        here: BTreeSet::new(),
+                    });
+            }
+        }
+    }
+
     fn taken(&mut self, id: &PointId, taken: &Taken) -> Result<(), Refused> {
         if !self.points.contains_key(id)
             && let Some((of, moving)) = self
@@ -2093,18 +2166,7 @@ impl State {
                 made.frozen.truncate(at + 1);
             }
         }
-        for region in &taken.memory {
-            for layer in &region.layers {
-                self.memory
-                    .entry(layer.clone())
-                    .or_insert_with(|| MemoryLayer {
-                        size: region.size,
-                        segments: Vec::new(),
-                        whole: false,
-                        here: BTreeSet::new(),
-                    });
-            }
-        }
+        self.know_memory(taken);
         if let Some(point) = self.points.get_mut(id) {
             point.taken = Some(taken.clone());
         }

@@ -24,6 +24,7 @@ virtax.cluster.Built
 virtax.cluster.CalledOff
 virtax.cluster.Capacity
 virtax.cluster.CaptureMachine
+virtax.cluster.CaptureMoment
 virtax.cluster.CapturedDisk
 virtax.cluster.Certificate
 virtax.cluster.Certificate.FromIssuer
@@ -175,7 +176,10 @@ virtax.cluster.Reported.Here
 virtax.cluster.Reported.Kept
 virtax.cluster.Reported.Local
 virtax.cluster.Reported.Lost
+virtax.cluster.Reported.MomentTaken
 virtax.cluster.Reported.Moved
+virtax.cluster.Reported.NotTaken
+virtax.cluster.Reported.PastFrom
 virtax.cluster.Reported.Reached
 virtax.cluster.Reported.Resolved
 virtax.cluster.Reported.RoomGiven
@@ -286,6 +290,7 @@ virtax.machine.ImageSays.EnvEntry
 virtax.machine.Inside
 virtax.machine.Labels
 virtax.machine.Labels.LabelsEntry
+virtax.machine.Moment
 virtax.machine.Most
 virtax.machine.MostGiven
 virtax.machine.Needs

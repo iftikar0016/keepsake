@@ -3575,6 +3575,53 @@ fn an_imported_file_is_a_base_layer() {
     );
 }
 
+/// What was written over a disk is a layer over the disk's own: sector by sector, zeros too, and nothing else of the file.
+#[test]
+fn what_was_written_is_a_layer_over_another() {
+    let place = Place::small();
+    let size = 24 * MIB;
+    let write = |name: &str, content: &[u8]| {
+        let path = place.dir.path().join(name);
+        std::fs::write(&path, content).expect("a file");
+        path
+    };
+    let mut content = pattern(7, size as usize);
+    let below = write("below", &content);
+    // What is not marked is in the file by mistake, and must not be seen.
+    let mut over = pattern(3 * MIB, size as usize);
+    let mut map = vec![0u64; (size / 512).div_ceil(64) as usize];
+    let runs = [
+        (0u64, 1u64),
+        (5, 3),
+        (62, 5),
+        (4099, 20),
+        (9000, 20_000),
+        (size / 512 - 1, 1),
+    ];
+    for (first, count) in runs {
+        let bytes = (first * 512) as usize..((first + count) * 512) as usize;
+        if first == 5 || first == 4099 {
+            over[bytes.clone()].fill(0);
+        }
+        content[bytes.clone()].copy_from_slice(&over[bytes]);
+        for sector in first..first + count {
+            map[(sector / 64) as usize] |= 1 << (sector % 64);
+        }
+    }
+    let over = write("over", &over);
+    let engine = place.worker("worker-0");
+    let (one, two) = (LayerName::from("one"), LayerName::from("two"));
+    engine.import(&one, &below).expect("import");
+    let imported = engine.import_written(&two, &over, &map).expect("import");
+    assert!(imported.data < 21_000 * 512, "{}", imported.data);
+    // One of a disk that was not written at all.
+    let none = LayerName::from("none");
+    engine.import_written(&none, &over, &[]).expect("import");
+    place.record.put("v", size, &["one", "two", "none"], Some("v-0"), None);
+    let disk = place.worker("worker-1").warm(&VolumeName::from("v"));
+    Model { bytes: content }.check(&disk.expect("warm"));
+}
+
 /// A file whose look for its next data fails part way (EIO, as a failing
 /// device answers) is not imported: the import fails with its words, and no
 /// layer of it is whole. A look that says no data is left (ENXIO) is the

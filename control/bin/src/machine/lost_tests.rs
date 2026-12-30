@@ -80,6 +80,7 @@ async fn a_lost_disk_is_not_copied_nor_its_machine_started_or_captured_and_nothi
             CaptureRequest {
                 machine: String::from("mch_1"),
                 described: None,
+    when: None,
             },
         )
         .await

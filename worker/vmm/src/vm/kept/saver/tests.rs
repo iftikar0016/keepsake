@@ -964,7 +964,10 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
                     closed: Duration::from_secs(1000),
                     ..Default::default()
                 },
-                half: 64 << 20,
+                sizes: virtax_keeper::machine::Sizes {
+                    half: 64 << 20,
+                    past: 0,
+                },
                 key: virtax_keeper::proof::Key::new(super::stand_in::KEY).expect("a key"),
             };
             let client = Client::new(&options.socket);

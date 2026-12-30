@@ -3479,6 +3479,17 @@ impl Maker for FakeMaker {
                     settled: true,
                 })
             }
+            // As large as it is: there is nothing else to see of it in this record.
+            Source::Written { data, map } => {
+                assert!(std::fs::metadata(map)?.len() > 0);
+                hooks.grant(layer)?;
+                hooks.whole(layer);
+                Ok(MadeDisk {
+                    size: std::fs::metadata(data)?.len(),
+                    says: None,
+                    settled: true,
+                })
+            }
             Source::Image { .. } | Source::Url { .. } => bail!("no such image"),
         }
     }

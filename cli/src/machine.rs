@@ -60,7 +60,7 @@ pub enum Machine {
     Move(Move),
     #[command(
         about = "Protect a machine: it is saved to three workers up to a hundred times a second, and goes on on another one when its own dies",
-        long_about = "Protect a machine: it is saved to three workers up to a hundred times a second, and goes on on another one when its own dies.\n\nA copy of it stands by on each of the other two workers, so that going on takes no longer for a large machine than for a small one. Each copy takes as much memory there as the machine has: protecting one is refused while no two other workers have that much room. While it is protected, a machine is not paused, hibernated, captured, moved, resized or given other disks and nets."
+        long_about = "Protect a machine: it is saved to three workers up to a hundred times a second, and goes on on another one when its own dies.\n\nA copy of it stands by on each of the other two workers, so that going on takes no longer for a large machine than for a small one. Each copy takes as much memory there as the machine has: protecting one is refused while no two other workers have that much room. While it is protected, a machine is not paused, hibernated, moved, resized or given other disks and nets."
     )]
     Protect(Lifecycled),
     #[command(about = "Protect a machine no more; it goes on running")]
@@ -381,6 +381,15 @@ pub fn machine_item(machine: &Placed) -> View {
                     .into(),
             ),
             (
+                "Can be captured as it was since",
+                machine
+                    .protected
+                    .as_ref()
+                    .and_then(|kept| moment(kept.past_from))
+                    .map(shown::when)
+                    .into(),
+            ),
+            (
                 "Moving to",
                 machine.moving.as_ref().map(ToString::to_string).into(),
             ),
@@ -449,6 +458,9 @@ pub fn point_item(point: &virtax::Point) -> View {
             ("ID", point.id.to_string().into()),
             ("Name", present(point.name.clone())),
             ("Machine", point.of.to_string().into()),
+            ("As it was at", moment(point.moment.and_then(|moment| moment.was))
+                    .map(shown::exactly)
+                    .into()),
             (
                 "Ready",
                 shown::yes(matches!(point.state, virtax::PointState::Ready)).into(),
@@ -948,13 +960,25 @@ impl Stop {
 pub struct Capture {
     #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
     pub machine: String,
+    #[arg(
+        long,
+        value_name = "WHEN",
+        value_parser = words::then,
+        help = "a protected machine as it was then: so long ago, such as 3s, 250ms or 5m, or at a time such as 2026-12-31T10:14:07.250Z. It runs on meanwhile"
+    )]
+    pub at: Option<words::Then>,
     #[command(flatten)]
     pub describe: Describe,
 }
 
 impl Capture {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let capture = cx.client().await?.machine(self.machine).capture();
+        let mut capture = cx.client().await?.machine(self.machine).capture();
+        capture = match self.at {
+            None => capture,
+            Some(words::Then::Ago(ago)) => capture.ago(ago),
+            Some(words::Then::At(at)) => capture.at(at),
+        };
         let point = described!(capture, &self.describe).await?;
         cx.out.answer(answer(&point), point_item(&point));
         Ok(0)

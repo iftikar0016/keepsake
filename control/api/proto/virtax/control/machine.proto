@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package virtax.control.machine;
 
+import "google/protobuf/timestamp.proto";
 import "virtax/cluster/cluster.proto";
 import "virtax/machine/machine.proto";
 import "virtax/machine/model.proto";
@@ -112,6 +113,12 @@ message NotBuilt {
 message CaptureRequest {
   string machine = 1;
   virtax.machine.Described described = 2;
+  // Of a protected machine only: as it was at a time, or so many milliseconds
+  // ago. The point is of the last time it was saved until then.
+  oneof when {
+    google.protobuf.Timestamp at = 3;
+    uint64 ago_ms = 4;
+  }
 }
 
 message ProtectRequest {

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use virtax_storage::config::{PoolSource, Target};
@@ -34,6 +34,12 @@ pub enum Source {
     },
     Url {
         url: String,
+    },
+    /// What was written over a disk since: a layer that lies on those the disk has. The sectors, each at its place in a
+    /// file as large as the disk, and the map with a bit for each there is, in words of 64, little-endian.
+    Written {
+        data: PathBuf,
+        map: PathBuf,
     },
 }
 
@@ -78,6 +84,7 @@ impl std::fmt::Debug for Source {
                 .field("size", size)
                 .field("architecture", architecture)
                 .finish(),
+            Self::Written { data, .. } => f.debug_struct("Written").field("data", data).finish(),
             Self::Url { url } => f
                 .debug_struct("Url")
                 .field("url", &crate::shown_url(url))
@@ -211,7 +218,10 @@ pub fn make(
     if !hooks.wanted() {
         return Err(MakeError::NotWanted { settled: true });
     }
-    let (says, size) = written_while_wanted(source, making, &path, hooks.as_ref())?;
+    let (says, size) = match source {
+        Source::Written { data, .. } => (None, length(data)?),
+        _ => written_while_wanted(source, making, &path, hooks.as_ref())?,
+    };
     if !hooks.wanted() {
         return Err(MakeError::NotWanted { settled: true });
     }
@@ -247,7 +257,11 @@ pub fn make(
         pieces: engine::PIECES,
     })?);
     let watching = ended_when_not_wanted(&engine, &hooks);
-    let imported = engine.import(layer, &path);
+    let imported = match source {
+        Source::Written { data, map } => read_map(map)
+            .and_then(|map| engine.import_written(layer, data, &map).map_err(Into::into)),
+        _ => engine.import(layer, &path).map_err(MakeError::from),
+    };
     let watched = watching.done();
     let settled = engine.stop() && watched;
     drop(engine);
@@ -256,8 +270,8 @@ pub fn make(
     }
     let imported = match imported {
         Ok(imported) => imported,
-        Err(error) if !settled => return Err(MakeError::Unsettled(Box::new(error.into()))),
-        Err(error) => return Err(error.into()),
+        Err(error) if !settled => return Err(MakeError::Unsettled(Box::new(error))),
+        Err(error) => return Err(error),
     };
     hooks.whole(layer);
     tracing::info!(%layer, size, data = imported.data, took = ?started.elapsed(), "a disk's layer was made");
@@ -268,6 +282,12 @@ pub fn make(
         data: imported.data,
         settled,
     })
+}
+
+fn read_map(path: &Path) -> Result<Vec<u64>, MakeError> {
+    let bytes = std::fs::read(path).map_err(MakeError::Scratch)?;
+    let words = bytes.as_chunks().0.iter();
+    Ok(words.map(|word| u64::from_le_bytes(*word)).collect())
 }
 
 /// Stops `engine` as soon as the layer is no longer wanted, until it is told
@@ -530,6 +550,8 @@ pub(crate) fn write(
             kept.file.set_len(size).map_err(MakeError::Scratch)?;
             Ok((None, size))
         }
+        // It is written already, and read where it is.
+        Source::Written { data, .. } => Ok((None, length(data)?)),
     }
 }
 
