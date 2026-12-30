@@ -1023,8 +1023,8 @@ impl Machine {
         let held = self.held.try_lock().ok()?;
         let about = self.known.now();
         let over = held.broken.is_some() || about.forgotten.is_some() || about.ended;
-        // Without a save nobody claims it, however long that server takes.
-        if over || held.newest.is_none() || about.to == me {
+        // Also while there is nothing to go on from here: another keeper that has something needs this one's promise.
+        if over || about.to == me {
             return None;
         }
         let since = held.waits(self.heard.load(Ordering::Acquire))?;
