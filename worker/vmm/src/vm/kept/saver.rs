@@ -136,10 +136,18 @@ impl Saver {
     pub fn start(subject: Subject, kept: &proto::Kept) -> anyhow::Result<Self> {
         // Rule 1 is about three keepers: the second highest of two would be the lowest.
         anyhow::ensure!(
-            kept.keepers.len() == 3,
+            kept.keepers.len() == 3 && matches!(kept.next.len(), 0 | 3),
             "a machine is kept by three keepers, not {}",
             kept.keepers.len()
         );
+        let keepers = |of: &[proto::Keeper]| -> Vec<wire::Keeper> {
+            of.iter()
+                .map(|keeper| wire::Keeper {
+                    name: keeper.name.clone(),
+                    at: keeper.at.clone(),
+                })
+                .collect()
+        };
         let from = kept
             .goes_on
             .as_ref()
@@ -166,14 +174,13 @@ impl Saver {
             token: kept.token.clone(),
             term: kept.term,
             on: kept.on.clone(),
-            keepers: kept
-                .keepers
-                .iter()
-                .map(|keeper| wire::Keeper {
-                    name: keeper.name.clone(),
-                    at: keeper.at.clone(),
-                })
-                .collect(),
+            keepers: wire::Set {
+                keepers: keepers(&kept.keepers),
+                next: keepers(&kept.next),
+                before: kept.before.clone(),
+                term: kept.term,
+                number: 0,
+            },
             memory: place.memory.runs(),
             disks: disks
                 .into_iter()
@@ -249,6 +256,17 @@ impl Saver {
 
     pub fn now(&self) -> proto::KeptNow {
         self.links.now()
+    }
+
+    /// Gives the machine another keeper: see `Links::replace`.
+    pub fn replace(&self, asked: proto::ReplaceRequest) -> anyhow::Result<()> {
+        let coming = asked.coming.context("no keeper is named that comes")?;
+        if asked.give_up {
+            return self.links.give_up_coming(&coming.name);
+        }
+        let (name, at) = (coming.name, coming.at);
+        self.links
+            .replace(&asked.leaving, wire::Keeper { name, at })
     }
 
     /// How many full copies were begun, for all keepers together.
@@ -340,6 +358,7 @@ impl Drop for Saver {
         for link in self.sending.drain(..) {
             let _ = link.join();
         }
+        self.links.join();
     }
 }
 

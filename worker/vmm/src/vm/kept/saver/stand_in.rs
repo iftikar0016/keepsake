@@ -344,6 +344,10 @@ impl StandIn {
                     drop(has);
                     self.answers(&mut stream, head.number)?;
                 }
+                Kind::Set => {
+                    let _: wire::Set = wire::said(&body)?;
+                    stream.write_all(&wire::frame(Kind::Set, head.number, &[]))?;
+                }
                 Kind::End => {
                     anyhow::ensure!(
                         has.whole && has.newest.save == head.number,

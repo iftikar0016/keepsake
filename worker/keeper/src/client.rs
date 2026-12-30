@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::machine::read;
-use crate::wire::{Answer, Ask, At, Begin, HEAD, Keeper, Kept, Kind, said, says};
+use crate::wire::{Answer, Ask, At, Begin, HEAD, Kept, Kind, Set, said, says};
 
 pub const SOCKET: &str = "/run/virtax/keeper.sock";
 /// No answer of a keeper is larger.
@@ -33,7 +33,7 @@ pub struct Claimed {
     /// Empty for a machine that begins to be kept.
     pub dir: PathBuf,
     pub token: String,
-    pub keepers: Vec<Keeper>,
+    pub keepers: Set,
 }
 
 /// A machine whose server fell silent, claimed for this one: `Answer::Gone`.
@@ -86,6 +86,16 @@ impl Client {
     pub fn forget(&self, machine: &str) -> Result<()> {
         let machine = machine.to_owned();
         match self.ask(&Ask::Drop { machine }, Duration::from_secs(30))? {
+            Answer::Dropped => Ok(()),
+            answer => bail!("the keeper answered with {answer:?}"),
+        }
+    }
+
+    /// Other keepers have the machine now: what this one kept of it goes. Nobody else is told, and the machine goes on being
+    /// protected.
+    pub fn leave(&self, machine: &str) -> Result<()> {
+        let machine = machine.to_owned();
+        match self.ask(&Ask::Leave { machine }, Duration::from_secs(30))? {
             Answer::Dropped => Ok(()),
             answer => bail!("the keeper answered with {answer:?}"),
         }

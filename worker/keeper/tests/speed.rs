@@ -44,7 +44,7 @@ fn a_save_of_300_kb() {
         token: "t".into(),
         term: 1,
         on: "a".into(),
-        keepers,
+        keepers: Set::of(&keepers),
         memory: image.memory_runs(),
         disks: image.disks(),
     };

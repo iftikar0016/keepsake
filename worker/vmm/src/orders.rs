@@ -2452,6 +2452,26 @@ impl vmm_server::Vmm for Orders {
         }
     }
 
+    async fn replace(
+        &self,
+        request: Request<proto::ReplaceRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        let asked = request.into_inner();
+        self.blocking(|shared| {
+            let holding = lock(&shared.holding);
+            let Holding::Busy(held) = &*holding else {
+                return Err(unoccupied());
+            };
+            let (false, Some(vm)) = (held.ending, &held.vm) else {
+                return Err(ending());
+            };
+            vm.replace_keeper(asked)
+                .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+            Ok(Response::new(busy(held)))
+        })
+        .await
+    }
+
     async fn unprotect(
         &self,
         _request: Request<proto::UnprotectRequest>,

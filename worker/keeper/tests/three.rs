@@ -14,10 +14,13 @@ use std::time::{Duration, Instant};
 
 use common::{Dice, Image, Server, call, free_port, receive, send};
 use virtax_keeper::client::Claimed;
+use virtax_keeper::rules;
 use virtax_keeper::wire::*;
 
 const PAGES: usize = 256;
 const SECTORS: usize = 2048;
+/// The last one keeps nothing at first.
+const NAMES: [&str; 4] = ["a", "b", "c", "d"];
 
 fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
@@ -79,11 +82,34 @@ struct Monitor {
     /// It takes no saves, and goes on speaking with its keepers.
     quiet: AtomicBool,
     streams: Mutex<Vec<TcpStream>>,
-    have: [AtomicU64; 3],
+    /// Where each server's keeper is, and what it said last: the save it has, and the word on who the keepers are, from 1 on.
+    all: Vec<Keeper>,
+    have: [AtomicU64; 4],
+    wrote: [AtomicU64; 4],
+    keepers: Mutex<Set>,
+    confirmed: AtomicU64,
+    /// It gets the last server's keeper in the place of this one's.
+    leaving: Mutex<Option<String>>,
+}
+
+/// How far a change of the keepers is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Before,
+    Copies,
+    Both,
+    Alone,
+    Through,
 }
 
 impl Monitor {
-    fn start(world: &Arc<World>, server: usize, name: &str, claimed: Claimed) -> Arc<Self> {
+    fn start(
+        world: &Arc<World>,
+        server: usize,
+        all: Vec<Keeper>,
+        claimed: Claimed,
+    ) -> Arc<Self> {
+        let name = NAMES[server];
         let begins = claimed.dir.as_os_str().is_empty();
         let image = if begins {
             Image::new(PAGES, SECTORS)
@@ -129,9 +155,15 @@ impl Monitor {
             frozen: AtomicBool::new(false),
             quiet: AtomicBool::new(false),
             streams: Mutex::default(),
+            all,
             have: Default::default(),
+            wrote: Default::default(),
+            keepers: Mutex::new(claimed.keepers.clone()),
+            // What it goes on from counts as confirmed by keepers that change once enough of them have it.
+            confirmed: AtomicU64::new(claimed.at.save),
+            leaving: Mutex::default(),
         });
-        for place in 0..3 {
+        for place in 0..4 {
             let (monitor, world, claimed, name) = (
                 monitor.clone(),
                 world.clone(),
@@ -140,7 +172,9 @@ impl Monitor {
             );
             spawn(move || {
                 while !monitor.over() {
-                    let _ = monitor.speak(&world, place, &claimed, &name);
+                    if monitor.speaks_to(place) {
+                        let _ = monitor.speak(&world, place, &claimed, &name);
+                    }
                     sleep(ms(30));
                 }
             });
@@ -194,13 +228,55 @@ impl Monitor {
     }
 
     fn confirmed(&self) -> u64 {
-        let mut have: Vec<u64> = self
-            .have
-            .iter()
-            .map(|have| have.load(Ordering::Acquire))
-            .collect();
-        have.sort_unstable();
-        have[1]
+        self.confirmed.load(Ordering::Acquire)
+    }
+
+    fn speaks_to(&self, place: usize) -> bool {
+        let keepers = self.keepers.lock().unwrap();
+        let comes = NAMES[place] == "d" && self.leaving.lock().unwrap().is_some();
+        comes || keepers.all().any(|keeper| keeper.name == NAMES[place])
+    }
+
+    fn step(&self) -> Step {
+        let keepers = self.keepers.lock().unwrap();
+        let word = |place: usize| self.wrote[place].load(Ordering::Acquire);
+        let wrote = |name: &str| word(place(name)) > keepers.number;
+        let new = keepers.keepers.iter().any(|keeper| keeper.name == "d");
+        match (new, keepers.next.is_empty(), self.leaving.lock().unwrap().is_some()) {
+            (true, ..) if rules::enough(&keepers, wrote) => Step::Through,
+            (true, ..) => Step::Alone,
+            (_, false, _) => Step::Both,
+            (.., true) => Step::Copies,
+            _ => Step::Before,
+        }
+    }
+
+    /// A keeper said something: confirms what it can, and has others count when it is time.
+    fn moves_on(&self, world: &World, term: u64) {
+        let mut keepers = self.keepers.lock().unwrap();
+        let have = |name: &str| self.have[place(name)].load(Ordering::Acquire);
+        loop {
+            let save = rules::confirmed(&keepers, have);
+            if save > self.confirmed.fetch_max(save, Ordering::AcqRel) {
+                world.confirm(At { term, save });
+            }
+            let wrote = |name: &str| {
+                self.wrote[place(name)].load(Ordering::Acquire) > keepers.number
+            };
+            let next = if !keepers.next.is_empty() {
+                let alone = rules::may_count_alone(&keepers, wrote, have, self.confirmed());
+                alone.then(|| keepers.changed())
+            } else {
+                let leaving = self.leaving.lock().unwrap().clone();
+                let ready = have("d") > 0 && have("d") >= self.confirmed();
+                leaving
+                    .filter(|_| ready)
+                    .and_then(|leaving| keepers.changing(&leaving, &self.all[3]))
+            };
+            let Some(next) = next else { break };
+            *keepers = next;
+        }
+        self.more.notify_all();
     }
 
     /// As if it was killed.
@@ -226,12 +302,13 @@ impl Monitor {
                 token: claimed.token.clone(),
                 term: claimed.term,
                 on: name.into(),
-                keepers: claimed.keepers.clone(),
+                keepers: self.keepers.lock().unwrap().clone(),
                 memory: now.image.memory_runs(),
                 disks: now.image.disks(),
             }
         };
-        let mut stream = call(&claimed.keepers[place].at, &says(Kind::Open, 0, &open))?;
+        let mut told = open.keepers.number;
+        let mut stream = call(&self.all[place].at, &says(Kind::Open, 0, &open))?;
         self.streams.lock().unwrap().push(stream.try_clone()?);
         let (head, body) = receive(&mut stream)?;
         if head.kind == Kind::Refused {
@@ -239,6 +316,12 @@ impl Monitor {
             return Ok(());
         }
         let opened: Opened = said(&body).unwrap();
+        self.wrote[place].fetch_max(told + 1, Ordering::AcqRel);
+        if let Some(newest) = opened.newest
+            && newest >= claimed.at
+        {
+            self.have[place].store(newest.save, Ordering::Release);
+        }
         let mut hears = stream.try_clone()?;
         let (of, world, term) = (self.clone(), world.clone(), claimed.term);
         spawn(move || {
@@ -249,14 +332,13 @@ impl Monitor {
                     Kind::Have => {
                         // One at a time, so that the test sees confirmations in their order.
                         let _one = of.streams.lock().unwrap();
-                        let before = of.confirmed();
                         of.have[place].store(head.number, Ordering::Release);
-                        if of.confirmed() > before {
-                            world.confirm(At {
-                                term,
-                                save: of.confirmed(),
-                            });
-                        }
+                        of.moves_on(&world, term);
+                    }
+                    Kind::Set => {
+                        let _one = of.streams.lock().unwrap();
+                        of.wrote[place].fetch_max(head.number + 1, Ordering::AcqRel);
+                        of.moves_on(&world, term);
                     }
                     _ => {}
                 }
@@ -271,6 +353,8 @@ impl Monitor {
                 (newest, None)
             }
             _ => {
+                // What it has does not count until the copy is whole.
+                self.have[place].store(0, Ordering::Release);
                 let (image, last) = (now.image.clone(), now.frames.back().cloned());
                 drop(now);
                 let Some((_, at, frame)) = last else {
@@ -281,7 +365,12 @@ impl Monitor {
                 (at, Some(at.save + 3))
             }
         };
-        while !self.over() {
+        while !self.over() && self.speaks_to(place) {
+            let keepers = self.keepers.lock().unwrap().clone();
+            if keepers.number > told {
+                told = keepers.number;
+                send(&mut stream, &says(Kind::Set, told, &keepers))?;
+            }
             let mut now = self.now.lock().unwrap();
             while now.at == sent && !self.over() {
                 now = self.more.wait_timeout(now, ms(100)).unwrap().0;
@@ -307,6 +396,10 @@ impl Monitor {
     }
 }
 
+fn place(name: &str) -> usize {
+    NAMES.iter().position(|it| *it == name).unwrap()
+}
+
 fn frame_of_whole(at: At) -> Vec<u8> {
     virtax_keeper::wire::frame(Kind::Whole, at.save, &[])
 }
@@ -321,11 +414,11 @@ struct Cluster {
 
 impl Cluster {
     fn new(root: &std::path::Path, options: &[&str]) -> Arc<Self> {
-        let servers = ["a", "b", "c"].map(|name| Server::new(root, name, free_port(), options));
+        let servers = NAMES.map(|name| Server::new(root, name, free_port(), options));
         Arc::new(Self {
             world: Arc::default(),
             servers: servers.map(Mutex::new).into(),
-            up: (0..3).map(|_| AtomicBool::new(true)).collect(),
+            up: (0..4).map(|_| AtomicBool::new(true)).collect(),
             monitors: Mutex::default(),
         })
     }
@@ -348,17 +441,21 @@ impl Cluster {
         };
         let claimed = self.client(0).claim("m", Some(begin), ms(5000)).unwrap();
         assert_eq!((claimed.term, claimed.at), (1, At::default()));
-        let first = Monitor::start(&self.world, 0, "a", claimed);
+        let first = Monitor::start(&self.world, 0, self.all(), claimed);
         self.monitors.lock().unwrap().push(first.clone());
         first
     }
 
-    fn keepers(&self) -> Vec<Keeper> {
-        let keepers = (0..3).map(|it| Keeper {
-            name: ["a", "b", "c"][it].into(),
+    fn all(&self) -> Vec<Keeper> {
+        let keepers = (0..4).map(|it| Keeper {
+            name: NAMES[it].into(),
             at: self.at(it),
         });
         keepers.collect()
+    }
+
+    fn keepers(&self) -> Vec<Keeper> {
+        self.all()[..3].to_vec()
     }
 
     fn client(&self, server: usize) -> virtax_keeper::client::Client {
@@ -381,7 +478,7 @@ impl Cluster {
         monitors.push(Monitor::start(
             &self.world,
             server,
-            ["a", "b", "c"][server],
+            self.all(),
             claimed,
         ));
         monitors.retain(|monitor| !monitor.over());
@@ -463,6 +560,7 @@ fn a_stranger(at: &str, dice: &mut Dice) {
             to: "x".into(),
             begin: true,
             silent: false,
+            knows: (0, 0),
         }),
         2 => ask(Ask::Forget {
             machine,
@@ -737,7 +835,7 @@ fn a_machine_that_no_keeper_has_yet_is_claimed_by_none() {
         token: "one".into(),
         term: claimed.term,
         on: "a".into(),
-        keepers: cluster.keepers(),
+        keepers: Set::of(&cluster.keepers()),
         memory: image.memory_runs(),
         disks: image.disks(),
     };
@@ -868,7 +966,7 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         token: token.into(),
         term,
         on: "a".into(),
-        keepers: cluster.keepers(),
+        keepers: Set::of(&cluster.keepers()),
         memory: Vec::new(),
         disks: Vec::new(),
     };
@@ -938,6 +1036,7 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         to: "a".into(),
         begin: false,
         silent: false,
+        knows: (0, 0),
     };
     assert_eq!(ask(&cluster.at(1), &promise).0, Kind::Answer);
     let of_the_claim = At {
@@ -1041,6 +1140,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
             to: "c".into(),
             begin: false,
             silent: false,
+            knows: (0, 0),
         };
         let (_, body) = ask(&cluster.at(1), &promise);
         match said::<Answer>(&body).unwrap() {
@@ -1064,7 +1164,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
             token: "one".into(),
             term,
             on: "a".into(),
-            keepers: cluster.keepers(),
+            keepers: Set::of(&cluster.keepers()),
             memory: image.memory_runs(),
             disks: image.disks(),
         };
@@ -1137,10 +1237,10 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
         token: "one".into(),
         term: 4,
         on: "b".into(),
-        keepers: vec![Keeper {
+        keepers: Set::of(&[Keeper {
             name: "a".into(),
             at: server.at.clone(),
-        }],
+        }]),
         memory: image.memory_runs(),
         disks: image.disks(),
     };
@@ -1166,6 +1266,7 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
             to: "c".into(),
             begin: false,
             silent: false,
+            knows: (0, 0),
         };
         let (kind, body) = ask(&server.at, &promise);
         (kind, said::<Answer>(&body).ok())
@@ -1204,4 +1305,173 @@ fn a_machine_that_was_given_up_comes_back_with_a_full_copy() {
     server.start();
     server.wait();
     assert_eq!(server.client().state().unwrap()[0].newest, Some(number(3)));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stops {
+    /// The monitor alone.
+    Monitor,
+    /// A keeper alone.
+    Keeper(usize),
+    /// The whole server that the machine runs on.
+    Server,
+}
+
+/// c is exchanged for d while the machine runs, and something is stopped at each step of it.
+fn exchanged(stops: Stops, at: Step, c_is_gone: bool, seed: u64) {
+    let what = format!("{stops:?} at {at:?}, c gone: {c_is_gone}");
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let options = [
+        ["--half-mb", "2"],
+        ["--closed-ms", "300"],
+        ["--taken-ms", "1500"],
+        ["--started-ms", "1000"],
+    ];
+    let cluster = Cluster::new(root.path(), &options.concat());
+    let listening = Arc::new(AtomicBool::new(true));
+    for server in 0..4 {
+        cluster.start(server);
+        let (of, listening) = (cluster.clone(), listening.clone());
+        spawn(move || {
+            while listening.load(Ordering::Acquire) {
+                let client = of.client(server);
+                if let Ok(mut watch) = client.watch() {
+                    while let Ok(_gone) = watch.hear() {
+                        of.run(server);
+                    }
+                }
+                sleep(ms(20));
+            }
+        });
+    }
+    let monitor = cluster.begin("one");
+    cluster.goes_on("the start");
+    let stop = |server: usize| {
+        cluster.up[server].store(false, Ordering::Release);
+        cluster.servers[server].lock().unwrap().kill();
+        cluster.kill_monitors(server);
+    };
+    if c_is_gone {
+        stop(2);
+        cluster.goes_on("c was killed");
+    }
+    let now = || {
+        let monitors = cluster.monitors.lock().unwrap();
+        monitors.iter().rfind(|monitor| !monitor.over()).cloned()
+    };
+    let exchanges = |monitor: &Monitor| {
+        let there = monitor.step() == Step::Before;
+        if there {
+            *monitor.leaving.lock().unwrap() = Some("c".into());
+        }
+    };
+    exchanges(&monitor);
+    let start = Instant::now();
+    while monitor.step() < at {
+        assert!(start.elapsed() < Duration::from_secs(15), "{what}: it never gets there");
+        std::hint::spin_loop();
+    }
+    let mut dice = Dice(seed * 2 + 1);
+    std::thread::sleep(Duration::from_micros(dice.below(3000) as u64));
+    let back = match stops {
+        Stops::Monitor => {
+            monitor.kill();
+            None
+        }
+        Stops::Keeper(server) => {
+            cluster.servers[server].lock().unwrap().kill();
+            Some(server)
+        }
+        Stops::Server => {
+            stop(0);
+            Some(0)
+        }
+    };
+    // With two of the old three gone and the third one alone it has to wait for one of them.
+    let waits = c_is_gone && at < Step::Through && matches!(stops, Stops::Keeper(0 | 1) | Stops::Server);
+    if !waits {
+        cluster.goes_on(&what);
+    }
+    if let Some(server) = back {
+        cluster.start(server);
+        cluster.up[server].store(true, Ordering::Release);
+    }
+    cluster.goes_on(&what);
+    // Whoever runs it now goes through with it. What it began before it counted is asked for again.
+    let start = Instant::now();
+    loop {
+        if let Some(monitor) = now() {
+            exchanges(&monitor);
+            if monitor.step() == Step::Through {
+                break;
+            }
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            cluster.logs();
+            panic!("{what}: c is never exchanged for d");
+        }
+        sleep(ms(5));
+    }
+    // c counts for nothing: it forgets the machine, which goes on, and then a's server is lost for good.
+    if !c_is_gone {
+        cluster.client(2).leave("m").unwrap();
+        assert!(cluster.client(2).state().unwrap().is_empty());
+    }
+    cluster.goes_on("c left");
+    // d gets its copy, if it was down.
+    let whole = |server: usize| {
+        let state = cluster.client(server).state().unwrap();
+        state.first().is_some_and(|kept| kept.whole && kept.connected)
+    };
+    let start = Instant::now();
+    while !(whole(1) && whole(3)) {
+        assert!(start.elapsed() < Duration::from_secs(15), "{what}: b and d never follow");
+        sleep(ms(5));
+    }
+    cluster.goes_on("b and d follow");
+    stop(0);
+    if now().is_some_and(|monitor| monitor.server == 0) {
+        panic!("{what}: it cannot run there");
+    }
+    cluster.goes_on("a was lost after c");
+    let on = cluster.running().unwrap();
+    assert!([1, 3].contains(&on), "{what}: it runs on {on}");
+    let monitors = cluster.monitors.lock().unwrap();
+    let run = monitors.iter().filter(|monitor| !monitor.over()).count();
+    assert_eq!(run, 1, "{what}");
+    listening.store(false, Ordering::Release);
+}
+
+#[test]
+fn a_keeper_is_exchanged_for_another_one_whatever_stops_at_each_step() {
+    let mut all = Vec::new();
+    for at in [Step::Copies, Step::Both, Step::Alone, Step::Through] {
+        for c_is_gone in [true, false] {
+            for stops in [
+                Stops::Monitor,
+                Stops::Keeper(0),
+                Stops::Keeper(1),
+                Stops::Keeper(2),
+                Stops::Keeper(3),
+                Stops::Server,
+            ] {
+                if !(c_is_gone && stops == Stops::Keeper(2)) {
+                    all.push((stops, at, c_is_gone));
+                }
+            }
+        }
+    }
+    let count = all.len();
+    let next = &AtomicUsize::new(0);
+    let all = &all;
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(move || {
+                while let Some((stops, at, gone)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    exchanged(*stops, *at, *gone, next.load(Ordering::Relaxed) as u64);
+                }
+            });
+        }
+    });
+    println!("{count} exchanges");
 }

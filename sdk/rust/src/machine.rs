@@ -1208,6 +1208,10 @@ pub struct Protected {
     /// Those of the three that are away, or still get their copy, and have for some seconds. It is protected all the same, but
     /// if another one fails before they are back, it may have to wait.
     pub behind: Vec<NodeName>,
+    /// The one of the three that is gone, or is to go: another worker takes its place. Until then it counts.
+    pub leaving: Option<NodeName>,
+    /// The worker that gets a copy to take that place. None while there is none that can.
+    pub coming: Option<NodeName>,
 }
 
 impl Protected {
@@ -1253,6 +1257,8 @@ impl Machine {
                 term: kept.term,
                 ending: kept.ending,
                 behind: kept.behind.into_iter().map(NodeName::from).collect(),
+                leaving: kept.leaving.and_then(wire::some).map(NodeName::from),
+                coming: kept.coming.and_then(wire::some).map(NodeName::from),
             }),
         })
     }

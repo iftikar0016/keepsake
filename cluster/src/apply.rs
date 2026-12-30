@@ -624,11 +624,12 @@ type Pass = fn(&mut State);
 
 /// What follows every change that is applied, in order, each pass by its
 /// name.
-const SETTLE: [(&str, Pass); 11] = [
+const SETTLE: [(&str, Pass); 12] = [
     ("hosts", |state| public::settle_hosts(state)),
     ("copies", |state| settle_copies(state)),
     ("unplaced", |state| settle_unplaced(state)),
     ("keepers", |state| protect::choose_keepers(state)),
+    ("other keepers", |state| protect::heal::choose_others(state)),
     ("points", |state| fail_points(state)),
     ("unstartable", |state| stop_unstartable(state)),
     ("stranded", |state| tell_stranded(state)),
@@ -6835,6 +6836,7 @@ mod room;
 pub use room::PIECE as POOL_PIECE;
 pub use room::no_piece;
 mod protect;
+pub(crate) use protect::heal::{all as all_keepers, lacks_another};
 pub(crate) use protect::lacks_keepers;
 #[cfg(test)]
 mod room_tests;

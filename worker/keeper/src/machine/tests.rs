@@ -109,7 +109,7 @@ fn open(machine: &Machine) -> From {
         token: "t".into(),
         term: 1,
         on: "a".into(),
-        keepers: Vec::new(),
+        keepers: Set::default(),
         memory: shape().memory,
         disks: Vec::new(),
     };
@@ -200,7 +200,7 @@ fn a_copy_of_the_same_save_takes_the_place_of_damaged_files() {
 
     let machine = a_machine(dir.path(), &never);
     assert!(machine.is_damaged());
-    machine.promise(2, "b", For::Itself).ok().unwrap();
+    machine.promise(2, "b", (0, 0), For::Itself).ok().unwrap();
     let mut intake = Intake::new(&machine, From::Claim, 2, shape());
     copy(&mut intake, 1).unwrap();
     machine.hand_out(2).unwrap();
@@ -266,7 +266,7 @@ fn an_open_save_is_nothing_to_go_on_from() {
 
     // It is in the journal.
     let machine = a_machine(dir.path(), &never);
-    let given = machine.promise(2, "b", For::Itself).ok().unwrap();
+    let given = machine.promise(2, "b", (0, 0), For::Itself).ok().unwrap();
     assert_eq!((given.newest, machine.newest()), (None, Some(at(2))));
     drop(machine);
 
@@ -279,6 +279,6 @@ fn an_open_save_is_nothing_to_go_on_from() {
     take(&mut intake, &a_save(2)).unwrap();
     drop(intake);
     assert_eq!(says(&machine), (Some(at(2)), true));
-    let given = machine.promise(2, "b", For::Itself).ok().unwrap();
+    let given = machine.promise(2, "b", (0, 0), For::Itself).ok().unwrap();
     assert_eq!(given.newest, Some(at(2)));
 }

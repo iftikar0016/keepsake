@@ -594,7 +594,7 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
     let about = About {
         machine: "m".into(),
         token: "token".into(),
-        keepers: Vec::new(),
+        keepers: crate::wire::Set::default(),
         term: 1,
         to: "a".into(),
         ended: false,
@@ -604,6 +604,7 @@ fn trial(seed: u64, cuts: usize, broken: Break) -> Result<(), String> {
         laid: None,
         forgotten: None,
         lost: false,
+        out: false,
         left: Vec::new(),
         past: Vec::new(),
     };

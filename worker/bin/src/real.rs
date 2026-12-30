@@ -3565,6 +3565,8 @@ fn protected_of(kept: &cluster::Protected) -> crate::state::Protected {
             .iter()
             .map(|keeper| NodeName::from(keeper.as_str()))
             .collect(),
+        leaving: kept.leaving.as_deref().map(NodeName::from),
+        coming: kept.coming.as_deref().map(NodeName::from),
     }
 }
 

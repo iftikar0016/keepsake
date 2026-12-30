@@ -246,7 +246,7 @@ pub fn given_to_walked(state: &State, worker: &str) -> u64 {
         machine
             .protected
             .as_ref()
-            .is_some_and(|kept| kept.keepers.contains(&named))
+            .is_some_and(|kept| super::protect::heal::keeps(kept, &named))
             && machine.on.as_ref() != Some(&named)
             && machine.moving.as_ref() != Some(&named)
     });
@@ -1107,6 +1107,13 @@ pub fn pick(
             .into(),
         }
     })
+}
+
+/// Whether machines may be put on `worker`: it is there, and neither drained nor dead.
+pub fn may_be_put_on(state: &State, worker: &str) -> bool {
+    let members = state.table::<Members>();
+    let mut taking = members.by_in_order::<MemberTakingMachines>(true..=true);
+    taking.any(|member| member_name(member) == Some(worker))
 }
 
 /// The first `count` workers but `not` that can take a machine of `need`, those

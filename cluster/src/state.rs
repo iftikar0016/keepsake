@@ -169,7 +169,7 @@ pub use listed::{Beside, Listed, Listing};
 pub use machines::{
     MachineAddress, MachineDisk, MachineEnvFrom, MachineFrom, MachineHibernatedToStop,
     MachineIndexes, MachineMoving, MachineNetwork, MachineOn, MachineSecret, MachineStartingFrom,
-    MachineStranded, MachineUnsettled, MachineWithoutKeepers, Machines, waits_for_room,
+    MachineStranded, MachineUnsettled, MachineLacksKeeper, MachineWithoutKeepers, Machines, waits_for_room,
 };
 pub use maps::{
     AskOn, AskedOn, ByHidden, BySegment, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,

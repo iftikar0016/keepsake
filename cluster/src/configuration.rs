@@ -514,6 +514,10 @@ pub struct Common {
     /// in one place, less has a protected machine go on sooner when the
     /// leader's server dies.
     pub elect_after: Option<Span>,
+    /// How long a keeper of a protected machine is away before another worker
+    /// takes its place, in seconds. Five minutes when not given: long enough
+    /// for a server that only starts again.
+    pub replace_keeper_after: Option<Span>,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
     /// How long every node must have been able to apply newer rules, without

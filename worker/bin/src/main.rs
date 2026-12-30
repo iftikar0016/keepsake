@@ -1237,6 +1237,7 @@ async fn serve<C: cluster::Cluster>(
         }
     };
     let move_still = seconds(nodes.common().move_still, "move_still")?;
+    let replaced_after = seconds(nodes.common().replace_keeper_after, "replace_keeper_after")?;
     let move_still_at_most = seconds(nodes.common().move_still_at_most, "move_still_at_most")?;
     if let (Some(still), Some(at_most)) = (move_still, move_still_at_most) {
         anyhow::ensure!(
@@ -1285,6 +1286,7 @@ async fn serve<C: cluster::Cluster>(
     .with_vmm_telemetry(vmm_telemetry)
     .with_showing(showing)
     .with_keeper(flags.keeper.clone())
+    .with_replaced_after(replaced_after)
     .with_node_key(nodes.common().node_key.clone());
     let worker = match speaks {
         Some(said) => {

@@ -95,6 +95,7 @@ fn kept(term: u64) -> Reported {
                 sequence: 12,
             }),
         }],
+        ..Default::default()
     })
 }
 
@@ -787,3 +788,6 @@ fn a_worker_that_keeps_a_protected_machine_does_not_leave_dead_or_alive() {
     done(&mut state, protect());
     assert!(!keeping(&state).keepers.contains(&left));
 }
+
+#[path = "protect/heal_tests.rs"]
+mod heal;

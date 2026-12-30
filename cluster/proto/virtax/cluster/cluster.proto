@@ -313,6 +313,12 @@ message Protected {
   // Those of its keepers that are away, or still get their copy of it, and
   // have for some seconds: should another one fail, it may have to wait.
   repeated string behind = 6;
+  // One of its keepers that is gone, or is to go: another worker keeps it
+  // in its place as soon as that one has a copy. Until then this one counts.
+  optional string leaving = 7;
+  // The worker that gets the copy. None while there is none with room for
+  // the machine that is not one of its keepers already.
+  optional string coming = 8;
 }
 
 message KeptVolume {
@@ -703,6 +709,13 @@ message Reported {
     repeated KeptVolume volumes = 3;
     string token = 4;
     repeated string behind = 5;
+    // Who its keepers are now, if they are others than the record has.
+    repeated string keepers = 6;
+    // The keeper that was away for too long: another one is to take its
+    // place.
+    optional string replace = 7;
+    // The one that was to become a keeper, and does not: it is away too.
+    optional string given_up = 8;
   }
   oneof reported {
     Transition transition = 1;

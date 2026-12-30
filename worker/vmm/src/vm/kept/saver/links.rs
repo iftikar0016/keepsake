@@ -7,11 +7,13 @@ use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use virtax_keeper::proof::Key;
-use virtax_keeper::wire::{self, At, HEAD, Head, Kind, PAGE, Piece, SECTOR};
+use virtax_keeper::rules;
+use virtax_keeper::wire::{self, At, HEAD, Head, Keeper, Kind, PAGE, Piece, SECTOR, Set};
 
 use super::Vital;
 use super::pages::{Memory, SLICE};
@@ -35,6 +37,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 const THIRD: Duration = Duration::from_millis(300);
 /// For an answer, and for what was sent to be taken.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// For so long a keeper that comes has to follow the machine as well as others before its word may count.
+const FOLLOWS: Duration = Duration::from_secs(1);
 /// How many of the last saves the figures are about.
 const LAST: usize = 1000;
 
@@ -55,6 +59,12 @@ enum Stage {
 }
 
 struct Link {
+    keeper: Keeper,
+    /// It is no keeper any more, or was to become one and is not: nothing more is said to it.
+    left: bool,
+    /// The newest word on who the keepers are that it was sent, and that it wrote down, each by its date.
+    told: (u64, u64),
+    wrote: (u64, u64),
     stage: Stage,
     /// The newest save the keeper said it has on its disk.
     have: Option<u64>,
@@ -64,6 +74,37 @@ struct Link {
     stream: Option<TcpStream>,
     /// It wrote down that the machine ended.
     ended: bool,
+}
+
+impl Link {
+    fn new(keeper: Keeper) -> Self {
+        Self {
+            keeper,
+            left: false,
+            told: (0, 0),
+            wrote: (0, 0),
+            stage: Stage::Down,
+            have: None,
+            next: 0,
+            stream: None,
+            ended: false,
+        }
+    }
+
+    fn leaves(&mut self) {
+        self.left = true;
+        if let Some(stream) = &self.stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// A keeper that gets its copy, to take the place of another one.
+struct Coming {
+    keeper: Keeper,
+    leaving: String,
+    /// Since when it follows the machine.
+    follows: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +131,14 @@ struct Talk {
     recent: VecDeque<Frame>,
     held: usize,
     taken: At,
-    /// The second highest `have` of the three, at its highest.
+    /// The newest save that enough keepers have, at its highest.
     confirmed: u64,
+    /// The machine's keepers, whose word counts.
+    keepers: Set,
+    /// Those that count for good: enough of them wrote down that they do.
+    settled: Vec<String>,
+    coming: Option<Coming>,
+    /// One for each keeper, and for others that were or are to be one. Each stays at its place.
     links: Vec<Link>,
     over: Over,
     /// The first save that is not open, of a machine that begins to be protected. None: every save up to now is open.
@@ -111,15 +158,77 @@ struct Talk {
 }
 
 impl Talk {
+    fn link(&self, name: &str) -> Option<&Link> {
+        let mut links = self.links.iter().filter(|link| !link.left);
+        links.find(|link| link.keeper.name == name)
+    }
+
+    /// The save that this keeper has.
+    fn have(&self, name: &str) -> u64 {
+        self.link(name).and_then(|link| link.have).unwrap_or(0)
+    }
+
     /// Rule 1: a save is confirmed once two of the three keepers have it.
     fn two_have(&self) -> u64 {
-        let mut have: Vec<u64> = self
-            .links
-            .iter()
-            .map(|link| link.have.unwrap_or(0))
-            .collect();
-        have.sort_unstable_by(|a, b| b.cmp(a));
-        have.get(1).copied().unwrap_or(0)
+        rules::confirmed(&self.keepers, |name| self.have(name))
+    }
+
+    /// Takes the next step to other keepers, if it is time for one, and says whether it did. From then on others count.
+    fn changes(&mut self, is_protected: impl Fn(&Self) -> bool) -> bool {
+        if self.forgetting || self.over != Over::Not {
+            return false;
+        }
+        let date = self.keepers.date();
+        let wrote = |name: &str| self.link(name).is_some_and(|link| link.wrote >= date);
+        if !self.keepers.next.is_empty() {
+            let have = |name: &str| self.have(name);
+            if !rules::may_count_alone(&self.keepers, wrote, have, self.confirmed) {
+                return false;
+            }
+            self.keepers = self.keepers.changed();
+            tracing::info!(keepers = ?names(&self.keepers.keepers), "the machine has other keepers from now on");
+            for link in &mut self.links {
+                if !self.keepers.stays(&link.keeper.name) {
+                    link.leaves();
+                }
+            }
+            return true;
+        }
+        if rules::enough(&self.keepers, wrote) && self.coming.is_none() {
+            self.settled = names(&self.keepers.keepers);
+        }
+        let follows = self.coming.as_ref().is_some_and(|coming| {
+            let link = self.link(&coming.keeper.name);
+            link.is_some_and(|link| link.stage == Stage::Whole && self.behind(link) <= HEAVY)
+        });
+        let Some(coming) = &mut self.coming else {
+            return false;
+        };
+        if !follows {
+            coming.follows = None;
+            return false;
+        }
+        let since = *coming.follows.get_or_insert_with(Instant::now);
+        if since.elapsed() < FOLLOWS || !is_protected(self) {
+            return false;
+        }
+        let Some(coming) = self.coming.take() else {
+            return false;
+        };
+        let changing = self.keepers.changing(&coming.leaving, &coming.keeper);
+        let changes = changing.is_some();
+        if let Some(changing) = changing {
+            self.keepers = changing;
+        }
+        changes
+    }
+
+    fn gives_up_coming(&mut self) {
+        if let Some(coming) = self.coming.take() {
+            let mut links = self.links.iter_mut();
+            let link = links.find(|link| !link.left && link.keeper.name == coming.keeper.name);
+            link.into_iter().for_each(Link::leaves);
+        }
     }
 
     fn behind(&self, link: &Link) -> usize {
@@ -140,11 +249,12 @@ impl Talk {
         let copies = |link: &Link| matches!(link.stage, Stage::Copying | Stage::Closing(_));
         self.taken.save.saturating_sub(self.confirmed) < 2
             || self.links.iter().any(closes)
-            || self.links.iter().any(copies)
+            || self.links.iter().filter(|link| !link.left).any(copies)
                 && last.elapsed() >= Duration::from_millis(50)
                 && self
                     .links
                     .iter()
+                    .filter(|link| !link.left)
                     .all(|link| link.stage == Stage::Down || self.behind(link) < BEHIND)
     }
 }
@@ -162,6 +272,10 @@ fn shares(all: &VecDeque<u32>) -> (u32, u32) {
     all.sort_unstable();
     let at = |share: usize| all.get(all.len() * share / 100).copied().unwrap_or(0);
     (at(50), at(99))
+}
+
+fn names(keepers: &[Keeper]) -> Vec<String> {
+    keepers.iter().map(|keeper| keeper.name.clone()).collect()
 }
 
 fn micros(time: Duration) -> u32 {
@@ -189,8 +303,10 @@ pub struct Links {
     begun: AtomicU64,
     /// The save the machine goes on from.
     from: u64,
-    /// What each connection begins with. Its `keepers` are the three.
+    /// What each connection begins with, but for its keepers: they are the ones of that time.
     open: wire::Open,
+    /// The threads of those that came later.
+    later: Mutex<Vec<JoinHandle<()>>>,
     /// What this vmm and its keepers prove to each other to have.
     key: Key,
     place: Mutex<Arc<Place>>,
@@ -198,23 +314,17 @@ pub struct Links {
 
 impl Links {
     pub fn new(open: wire::Open, key: Key, from: At, place: Place) -> Arc<Self> {
-        let links = open
-            .keepers
-            .iter()
-            .map(|_| Link {
-                stage: Stage::Down,
-                have: None,
-                next: 0,
-                stream: None,
-                ended: false,
-            })
-            .collect();
+        let links = open.keepers.all().cloned().map(Link::new).collect();
         Arc::new(Self {
             talk: Mutex::new(Talk {
                 recent: VecDeque::new(),
                 held: 0,
                 taken: from,
+                // It counts as confirmed by keepers that change only once enough of all of them have it.
                 confirmed: from.save,
+                keepers: open.keepers.clone(),
+                settled: Vec::new(),
+                coming: None,
                 links,
                 over: Over::Not,
                 closing: None,
@@ -233,23 +343,83 @@ impl Links {
             begun: AtomicU64::new(from.save),
             from: from.save,
             open,
+            later: Mutex::default(),
             key,
             place: Mutex::new(Arc::new(place)),
         })
     }
 
-    pub fn start(self: &Arc<Self>) -> std::io::Result<Vec<std::thread::JoinHandle<()>>> {
-        (0..self.open.keepers.len())
-            .map(|index| {
-                let links = self.clone();
-                std::thread::Builder::new()
-                    .name(format!("virtax-keeper-{index}"))
-                    .spawn(move || {
-                        let _vital = Vital;
-                        links.keep_up(index);
-                    })
+    pub fn start(self: &Arc<Self>) -> std::io::Result<Vec<JoinHandle<()>>> {
+        let links = lock(&self.talk).links.len();
+        (0..links).map(|index| self.speaks(index)).collect()
+    }
+
+    fn speaks(self: &Arc<Self>, index: usize) -> std::io::Result<JoinHandle<()>> {
+        let links = self.clone();
+        std::thread::Builder::new()
+            .name(format!("virtax-keeper-{index}"))
+            .spawn(move || {
+                let _vital = Vital;
+                links.keep_up(index);
             })
-            .collect()
+    }
+
+    /// Waits for the threads of the keepers that came later. It is over.
+    pub fn join(&self) {
+        for link in std::mem::take(&mut *lock(&self.later)) {
+            let _ = link.join();
+        }
+    }
+
+    /// Has `coming` get a copy of the machine, and take the place of `leaving` once it follows. Nothing changes for the machine
+    /// until then, and it counts for nothing. `Ok` also if it is at that already.
+    pub fn replace(self: &Arc<Self>, leaving: &str, coming: Keeper) -> anyhow::Result<()> {
+        let mut talk = lock(&self.talk);
+        anyhow::ensure!(
+            talk.over == Over::Not && !talk.forgetting,
+            "the machine ends, or is about to be protected no more"
+        );
+        let same = |of: &Coming| of.keeper == coming && of.leaving == leaving;
+        if talk.coming.as_ref().is_some_and(same) || talk.keepers.stays(&coming.name) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            leaving != self.open.on,
+            "the machine runs on {leaving}, whose keeper stays"
+        );
+        anyhow::ensure!(
+            talk.keepers.changing(leaving, &coming).is_some(),
+            "{leaving} is none of its keepers, or they change already"
+        );
+        talk.gives_up_coming();
+        tracing::info!(%leaving, coming = %coming.name, "the machine gets another keeper");
+        talk.links.push(Link::new(coming.clone()));
+        talk.coming = Some(Coming {
+            keeper: coming,
+            leaving: leaving.to_owned(),
+            follows: None,
+        });
+        let index = talk.links.len() - 1;
+        drop(talk);
+        let mut later = lock(&self.later);
+        later.retain(|link| !link.is_finished());
+        later.push(self.speaks(index)?);
+        Ok(())
+    }
+
+    /// The one that comes is to become no keeper after all. Too late once its word may count.
+    pub fn give_up_coming(&self, coming: &str) -> anyhow::Result<()> {
+        let mut talk = lock(&self.talk);
+        anyhow::ensure!(
+            talk.keepers.all().all(|keeper| keeper.name != coming),
+            "{coming} counts as one of its keepers already"
+        );
+        if talk.coming.as_ref().is_some_and(|it| it.keeper.name == coming) {
+            talk.gives_up_coming();
+        }
+        drop(talk);
+        self.wake();
+        Ok(())
     }
 
     fn place(&self) -> Arc<Place> {
@@ -396,15 +566,17 @@ impl Links {
         let mut talk = lock(&self.talk);
         let mut third = None;
         loop {
-            let ended = talk.links.iter().filter(|link| link.ended).count();
-            if ended >= 2 {
+            let ended = |name: &str| talk.link(name).is_some_and(|link| link.ended);
+            let enough = rules::enough(&talk.keepers, ended);
+            let all = talk.keepers.all().all(|keeper| ended(&keeper.name));
+            if enough {
                 third.get_or_insert_with(|| Instant::now() + THIRD);
             }
             let left = third
                 .unwrap_or(until)
                 .saturating_duration_since(Instant::now());
-            if ended == talk.links.len() || left.is_zero() {
-                return ended >= 2;
+            if all || left.is_zero() {
+                return enough;
             }
             talk = self.wait(&self.moved, talk, left);
         }
@@ -413,23 +585,24 @@ impl Links {
     /// Has the keepers forget the machine, and says whether two did. If not, they are kept up to date again.
     pub fn forget(self: &Arc<Self>, within: Duration) -> bool {
         // No save is taken after this one until it is known: a keeper with a newer one would not forget the machine.
-        let at = {
+        // Nor do its keepers change.
+        let (at, keepers) = {
             let _taking = lock(&self.taking);
             let mut talk = lock(&self.talk);
             talk.forgetting = true;
-            talk.taken
+            (talk.taken, talk.keepers.clone())
         };
         let until = Instant::now() + within;
         let (tell, told) = std::sync::mpsc::channel();
-        for index in 0..self.open.keepers.len() {
+        for keeper in keepers.all().cloned() {
             let (links, tell) = (self.clone(), tell.clone());
             // Not waited for: whichever two are first will do.
             std::thread::spawn(move || {
                 loop {
-                    match links.ask_to_forget(index, at) {
-                        Ok(()) => return tell.send(()),
+                    match links.ask_to_forget(&keeper, at) {
+                        Ok(()) => return tell.send(keeper.name),
                         Err(error) if Instant::now() + PAUSE >= until => {
-                            tracing::warn!(keeper = %links.open.keepers[index].name, "a keeper does not forget the machine: {error:#}");
+                            tracing::warn!(keeper = %keeper.name, "a keeper does not forget the machine: {error:#}");
                             return Ok(());
                         }
                         Err(_) => std::thread::sleep(PAUSE),
@@ -439,7 +612,16 @@ impl Links {
         }
         drop(tell);
         let left = || until.saturating_duration_since(Instant::now());
-        let two = (0..2).all(|_| told.recv_timeout(left()).is_ok());
+        let mut forgot = Vec::new();
+        let enough = |forgot: &[String]| {
+            rules::enough(&keepers, |name| forgot.iter().any(|forgot| forgot == name))
+        };
+        while !enough(&forgot)
+            && let Ok(keeper) = told.recv_timeout(left())
+        {
+            forgot.push(keeper);
+        }
+        let two = enough(&forgot);
         if two {
             self.cut();
         } else {
@@ -449,8 +631,8 @@ impl Links {
         two
     }
 
-    fn ask_to_forget(&self, index: usize, at: At) -> anyhow::Result<()> {
-        let mut stream = self.connects(index)?;
+    fn ask_to_forget(&self, keeper: &Keeper, at: At) -> anyhow::Result<()> {
+        let mut stream = Self::connects(keeper)?;
         let ask = wire::Ask::Forget {
             machine: self.open.machine.clone(),
             token: self.open.token.clone(),
@@ -460,7 +642,7 @@ impl Links {
             .call(&mut stream, &wire::says(Kind::Ask, 0, &ask))?;
         let (head, body) = hear(&mut stream).context("no answer")?;
         if head.kind == Kind::Refused {
-            self.refused(index, &body);
+            refused(&keeper.name, &body);
         }
         anyhow::ensure!(head.kind == Kind::Answer, "it answered {:?}", head.kind);
         match wire::said(&body)? {
@@ -548,31 +730,28 @@ impl Links {
         let talk = lock(&self.talk);
         let (still_p50_us, still_p99_us) = shares(&talk.still);
         let (safe_p50_us, safe_p99_us) = shares(&talk.safe);
+        let those = |is: &dyn Fn(&Link) -> bool| -> Vec<String> {
+            let links = talk.links.iter().filter(|link| !link.left && is(link));
+            links.map(|link| link.keeper.name.clone()).collect()
+        };
+        let mut next = talk.keepers.next.iter();
+        let coming = next
+            .find(|new| talk.keepers.keepers.iter().all(|it| it.name != new.name))
+            .or(talk.coming.as_ref().map(|coming| &coming.keeper));
         crate::proto::KeptNow {
             term: self.open.term,
             taken: talk.taken.save,
             confirmed: self.protected(&talk),
-            whole: self
-                .open
-                .keepers
-                .iter()
-                .zip(&talk.links)
-                .filter(|(_, link)| link.have.is_some_and(|have| have >= talk.confirmed))
-                .map(|(keeper, _)| keeper.name.clone())
-                .collect(),
+            whole: those(&|link| link.have.is_some_and(|have| have >= talk.confirmed)),
             still_p50_us,
             still_p99_us,
             safe_p50_us,
             safe_p99_us,
             bytes: talk.bytes,
-            follow: self
-                .open
-                .keepers
-                .iter()
-                .zip(&talk.links)
-                .filter(|(_, link)| link.stage == Stage::Whole)
-                .map(|(keeper, _)| keeper.name.clone())
-                .collect(),
+            follow: those(&|link| link.stage == Stage::Whole),
+            keepers: talk.settled.clone(),
+            coming: coming.map(|keeper| keeper.name.clone()),
+            copying: those(&|link| matches!(link.stage, Stage::Copying | Stage::Closing(_))),
         }
     }
 
@@ -585,13 +764,36 @@ impl Links {
     fn has(&self, index: usize, save: u64) {
         let mut talk = lock(&self.talk);
         talk.links[index].have = Some(save);
-        let confirmed = talk.two_have();
-        if confirmed <= talk.confirmed {
+        self.moves_on(talk);
+    }
+
+    /// A keeper has more, or wrote down who the keepers are: confirms what enough of them have now, and has others count when it
+    /// is time for that.
+    fn moves_on(&self, mut talk: MutexGuard<'_, Talk>) {
+        let before = talk.confirmed;
+        // Until then its saves wait for a full copy.
+        let is_protected = |talk: &Talk| self.protected(talk) != 0;
+        let mut protected = None;
+        let mut changed = false;
+        loop {
+            let confirmed = talk.two_have();
+            if confirmed > talk.confirmed {
+                protected.get_or_insert_with(|| is_protected(&talk));
+                talk.confirmed = confirmed;
+            }
+            if !talk.changes(is_protected) {
+                break;
+            }
+            changed = true;
+        }
+        if changed {
+            self.news.notify_all();
+        }
+        let confirmed = talk.confirmed;
+        if confirmed == before {
             return;
         }
-        // Until then its saves wait for a full copy.
-        let protected = self.protected(&talk) != 0;
-        talk.confirmed = confirmed;
+        let protected = protected == Some(true);
         while let Some(waits) = talk.waiting.pop_front_if(|waits| waits.save <= confirmed) {
             let took = waits.began.elapsed();
             if protected {
@@ -627,7 +829,7 @@ impl Links {
 
     /// Keeps one keeper up to date for as long as the machine lives.
     fn keep_up(&self, index: usize) {
-        let keeper = &self.open.keepers[index];
+        let keeper = lock(&self.talk).links[index].keeper.clone();
         let mut said = String::new();
         loop {
             {
@@ -636,7 +838,7 @@ impl Links {
                     talk = self.wait(&self.news, talk, PAUSE);
                 }
             }
-            let ended = match self.connection(index) {
+            let ended = match self.connection(index, &keeper) {
                 Ok(()) => return,
                 Err(error) => format!("{error:#}"),
             };
@@ -644,7 +846,7 @@ impl Links {
                 let mut talk = lock(&self.talk);
                 talk.links[index].stage = Stage::Down;
                 talk.links[index].stream = None;
-                if talk.over == Over::Gone {
+                if talk.over == Over::Gone || talk.links[index].left {
                     return;
                 }
             }
@@ -658,8 +860,7 @@ impl Links {
         }
     }
 
-    fn connects(&self, index: usize) -> anyhow::Result<TcpStream> {
-        let keeper = &self.open.keepers[index];
+    fn connects(keeper: &Keeper) -> anyhow::Result<TcpStream> {
         let at = keeper
             .at
             .to_socket_addrs()
@@ -676,30 +877,36 @@ impl Links {
     }
 
     /// One connection, until it ends. `Ok` when nothing is left to say to the keeper.
-    fn connection(&self, index: usize) -> anyhow::Result<()> {
-        let mut stream = self.connects(index)?;
-        {
+    fn connection(&self, index: usize, keeper: &Keeper) -> anyhow::Result<()> {
+        let mut stream = Self::connects(keeper)?;
+        let open = {
             let mut talk = lock(&self.talk);
-            if talk.over == Over::Gone {
+            if talk.over == Over::Gone || talk.links[index].left {
                 return Ok(());
             }
             talk.links[index].stream = Some(stream.try_clone()?);
-        }
+            talk.links[index].told = talk.keepers.date();
+            wire::Open {
+                keepers: talk.keepers.clone(),
+                ..self.open.clone()
+            }
+        };
         self.key
-            .call(&mut stream, &wire::says(Kind::Open, 0, &self.open))?;
+            .call(&mut stream, &wire::says(Kind::Open, 0, &open))?;
         let (head, body) = hear(&mut stream).context("no answer")?;
         let newest = match head.kind {
             Kind::Opened => wire::said::<wire::Opened>(&body)?.newest,
-            Kind::Refused => self.refused(index, &body),
+            Kind::Refused => refused(&keeper.name, &body),
             other => anyhow::bail!("it answered {other:?}"),
         };
+        lock(&self.talk).links[index].wrote = open.keepers.date();
         stream.set_read_timeout(None)?;
         let copy = self.goes_on(index, newest);
         let mut heard = stream.try_clone()?;
         let lost = &AtomicBool::new(false);
         std::thread::scope(|scope| {
             let hearing = scope.spawn(move || {
-                let ended = self.hear(index, &mut heard);
+                let ended = self.hear(index, &keeper.name, &mut heard);
                 lost.store(true, Ordering::Release);
                 let _ = heard.shutdown(Shutdown::Both);
                 self.news.notify_all();
@@ -716,15 +923,6 @@ impl Links {
         })
     }
 
-    /// Rule 5: another vmm runs the machine now, or will.
-    fn refused(&self, index: usize, body: &[u8]) -> ! {
-        let why = wire::said::<wire::Refused>(body).map_or_else(
-            |error| error.to_string(),
-            |it| format!("term {} is {}'s: {}", it.term, it.to, it.why),
-        );
-        superseded(&self.open.keepers[index].name, &why)
-    }
-
     /// Where the keeper goes on: with the save right after its newest, if that is at hand, or else with a full copy.
     fn goes_on(&self, index: usize, newest: Option<At>) -> Option<Copying> {
         let mut talk = lock(&self.talk);
@@ -734,7 +932,7 @@ impl Links {
         {
             // Rule 3: this term was for one vmm, and another one was started for it.
             superseded(
-                &self.open.keepers[index].name,
+                &talk.links[index].keeper.name,
                 &format!("a save {newest:?} that it never took is in its own term"),
             );
         }
@@ -762,16 +960,23 @@ impl Links {
         link.next = u64::MAX;
         link.stage = Stage::Copying;
         talk.copies += 1;
+        self.moves_on(talk);
         Some(Copying::default())
     }
 
     /// Hears a keeper until its connection ends.
-    fn hear(&self, index: usize, stream: &mut TcpStream) -> anyhow::Result<()> {
+    fn hear(&self, index: usize, keeper: &str, stream: &mut TcpStream) -> anyhow::Result<()> {
         loop {
             let (head, body) = hear(stream)?;
             match head.kind {
                 Kind::Have => self.has(index, head.number),
-                Kind::Refused => self.refused(index, &body),
+                Kind::Refused => refused(keeper, &body),
+                Kind::Set => {
+                    let mut talk = lock(&self.talk);
+                    let wrote = &mut talk.links[index].wrote;
+                    *wrote = (*wrote).max((self.open.term, head.number));
+                    self.moves_on(talk);
+                }
                 Kind::End => {
                     lock(&self.talk).links[index].ended = true;
                     self.moved.notify_all();
@@ -793,6 +998,7 @@ impl Links {
         let mut told: Option<Instant> = None;
         enum Next {
             Save(u64, Arc<Vec<u8>>),
+            Keepers(Set),
             Copy,
             Beat(u64),
             End(u64),
@@ -803,11 +1009,17 @@ impl Links {
             let next = {
                 let mut talk = lock(&self.talk);
                 loop {
-                    if talk.over == Over::Gone {
+                    if talk.over == Over::Gone || talk.links[index].left {
                         return Ok(());
                     }
                     anyhow::ensure!(!lost.load(Ordering::Acquire), "the connection ended");
                     let link = &talk.links[index];
+                    let counts = talk.keepers.all().any(|keeper| *keeper == link.keeper);
+                    if counts && link.told < talk.keepers.date() {
+                        let keepers = talk.keepers.clone();
+                        talk.links[index].told = keepers.date();
+                        break Next::Keepers(keepers);
+                    }
                     if link.next <= talk.taken.save {
                         let first = talk.recent.front().map_or(u64::MAX, |frame| frame.number);
                         let frame = link
@@ -859,6 +1071,9 @@ impl Links {
                         drop(talk);
                         stream.write_all(&wire::frame(Kind::Whole, save, &[]))?;
                     }
+                }
+                Next::Keepers(keepers) => {
+                    stream.write_all(&wire::says(Kind::Set, keepers.number, &keepers))?;
                 }
                 Next::Copy => {
                     if let Some(copy) = &mut copy {
@@ -1026,6 +1241,15 @@ fn gives_up_after(stream: &TcpStream, time: Duration) -> std::io::Result<()> {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
+}
+
+/// Rule 5: another vmm runs the machine now, or will.
+fn refused(keeper: &str, body: &[u8]) -> ! {
+    let why = wire::said::<wire::Refused>(body).map_or_else(
+        |error| error.to_string(),
+        |it| format!("term {} is {}'s: {}", it.term, it.to, it.why),
+    );
+    superseded(keeper, &why)
 }
 
 /// Rule 5: this vmm ends here and now. Nothing more is let go or written down,

@@ -45,7 +45,7 @@ pub(super) fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u6
     let standing_by = machine
         .protected
         .iter()
-        .flat_map(|kept| kept.keepers.iter().cloned())
+        .flat_map(|kept| crate::apply::all_keepers(kept).cloned())
         .filter(|keeper| {
             Some(keeper) != machine.on.as_ref() && Some(keeper) != machine.moving.as_ref()
         });
@@ -151,6 +151,12 @@ crate::index!(
     }
 );
 crate::index!(
+    /// The protected machines with a keeper that is to leave, and nobody yet to take its place.
+    pub MachineLacksKeeper on Machines: () = |machine: &proto::Placed| {
+        crate::apply::lacks_another(machine).then_some(())
+    }
+);
+crate::index!(
     /// The stopped machines wanted running, by the point they carry on from.
     pub MachineStartingFrom on Machines: String = |machine: &proto::Placed| {
         (machine.phase() == Phase::Stopped && machine.wanted() == Phase::Running)
@@ -199,6 +205,7 @@ crate::indexes!(pub MachineIndexes for Machines {
     MachineHibernatedToStop,
     MachineStranded,
     MachineWithoutKeepers,
+    MachineLacksKeeper,
     MachineStartingFrom,
     MachineNetwork,
     MachineSecret,
