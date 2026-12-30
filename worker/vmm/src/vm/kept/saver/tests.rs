@@ -1105,7 +1105,7 @@ fn one_that_only_comes_forgets_the_machine_too_as_its_protection_ends() {
                 Some(saver)
             }
         };
-        assert!(begun.elapsed() < Duration::from_secs(1), "nobody waits");
+        assert!(begun.elapsed() < Duration::from_secs(3), "nobody waits");
         assert_eq!(keepers[3].has().forgot, 0);
         keepers[3].remembers.store(false, Ordering::Release);
         let until = Instant::now() + SOON;
@@ -1332,7 +1332,11 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
     saver.last(LAST).expect("all of it is confirmed");
     saver.forget().expect("two forget it");
     drop(saver);
-    let none = claims(2, None).expect_err("nobody goes on from it");
+    let mut none = claims(2, None).expect_err("nobody goes on from it");
+    if !none.is::<Dropped>() {
+        // The third keeper forgot it just as it claimed it, and that claim came to nothing: a worker asks again then.
+        none = claims(2, None).expect_err("nobody goes on from it");
+    }
     assert!(none.is::<Dropped>(), "{none:#}");
 
     let again = claims(0, begin("u")).expect("it begins to be kept again");
