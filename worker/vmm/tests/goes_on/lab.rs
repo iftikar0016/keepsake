@@ -90,6 +90,8 @@ struct Strike {
     servers: usize,
     /// The one the machine runs on, or is to, is among them.
     the_one: bool,
+    /// Only the monitor there dies, and the server with its keeper lives on.
+    alone: bool,
     dice: Dice,
 }
 
@@ -110,6 +112,8 @@ struct Round {
     two_claim: bool,
     /// Those two go on at the same time too, each with what it was given.
     two_go: bool,
+    /// The first answer to a claim is lost with who asked, and the same server claims the machine again.
+    asks_again: bool,
     /// Servers that are back get a monitor that stands by even while the machine runs nowhere.
     early: bool,
     /// Whoever stands by goes on. Otherwise a new monitor does.
@@ -156,6 +160,7 @@ impl Round {
                 servers: [1, 1, 2, 3][dice.below(4) as usize],
                 // What the next one waits for comes only if the machine has to go on.
                 the_one: dice.percent(if cut + 1 < cuts { 90 } else { 60 }),
+                alone: dice.percent(20),
                 dice: Dice(dice.next()),
             });
         }
@@ -185,6 +190,7 @@ impl Round {
             order: [first, second, 3 - first - second],
             two_claim: dice.percent(20),
             two_go: dice.percent(60),
+            asks_again: dice.percent(12),
             early: dice.percent(50),
             stands_by: dice.percent(75),
             off: each.map(|(off, _)| off),
@@ -198,8 +204,10 @@ impl Round {
 struct Held {
     up: bool,
     disk: Option<Disk>,
-    /// Nobody has waited for these, so their numbers are nobody else's.
+    /// The keeper first, then its monitors. Nobody has waited for these, so their numbers are nobody else's.
     programs: Vec<i32>,
+    /// Monitors that were killed while the server lives on.
+    killed: Vec<i32>,
 }
 
 struct Cut {
@@ -207,6 +215,7 @@ struct Cut {
     /// The servers that were up.
     of: usize,
     servers: Vec<usize>,
+    alone: bool,
 }
 
 /// Everything of some servers ends at one instant: first their disks stop, then every program is killed, and only then those
@@ -215,6 +224,20 @@ fn cut(servers: &[Arc<Mutex<Held>>], mut strike: Strike, one: usize, number: u64
     let mut all: Vec<_> = servers.iter().map(|server| lock(server)).collect();
     let mut up: Vec<usize> = (0..3).filter(|at| all[*at].up).collect();
     let of = up.len();
+    if strike.alone && up.contains(&one) {
+        let held = &mut *all[one];
+        for monitor in held.programs.drain(1..) {
+            // SAFETY: a plain system call, on a program of this test that nobody has waited for.
+            unsafe { libc::kill(monitor, libc::SIGKILL) };
+            held.killed.push(monitor);
+        }
+        return Cut {
+            number,
+            of,
+            servers: vec![one],
+            alone: true,
+        };
+    }
     let mut which = Vec::new();
     if strike.the_one
         && let Some(at) = up.iter().position(|at| *at == one)
@@ -245,6 +268,7 @@ fn cut(servers: &[Arc<Mutex<Held>>], mut strike: Strike, one: usize, number: u64
         number,
         of,
         servers: which,
+        alone: false,
     }
 }
 
@@ -301,6 +325,9 @@ struct Tally {
     /// Cuts of one, two and three servers at one instant.
     cuts: [u64; 3],
     all_there_are: u64,
+    /// Only the monitor of one server.
+    alone: u64,
+    asked_again: u64,
     /// Those that came while the machine was going on after another.
     during: BTreeMap<String, u64>,
     forgot: u64,
@@ -383,6 +410,7 @@ impl Lab {
                 up: true,
                 disk: Some(disk),
                 programs: Vec::new(),
+                killed: Vec::new(),
             })));
         }
         let mut keepers = Vec::new();
@@ -519,7 +547,10 @@ impl Lab {
                 "cut {}: servers {:?} of {} that were up, {at:?}",
                 cut.number, cut.servers, cut.of
             ));
-            if !cut.servers.is_empty() {
+            if cut.alone {
+                self.says("that was its monitor alone");
+                self.tally.alone += 1;
+            } else if !cut.servers.is_empty() {
                 self.tally.cuts[cut.servers.len() - 1] += 1;
                 self.tally.all_there_are += u64::from(cut.servers.len() == cut.of);
                 *self.tally.during.entry(format!("{at:?}")).or_default() += 1;
@@ -556,6 +587,7 @@ impl Lab {
                     up: true,
                     disk: Some(disk),
                     programs: vec![keeper.0.id() as i32],
+                    killed: Vec::new(),
                 };
                 drop(held);
                 self.keepers[on] = Some(keeper);
@@ -614,9 +646,10 @@ impl Lab {
             return;
         };
         let number = mine.monitor.program.0.id() as i32;
-        lock(&self.held[on])
-            .programs
-            .retain(|program| *program != number);
+        let mut held = lock(&self.held[on]);
+        held.programs.retain(|program| *program != number);
+        held.killed.retain(|program| *program != number);
+        drop(held);
         drop(mine);
         self.pauses[on] = Instant::now() + Duration::from_millis(5);
     }
@@ -626,6 +659,7 @@ impl Lab {
         if let Some(mine) = &mut self.monitors[on] {
             let ended = mine.monitor.program.0.try_wait();
             let ended = ended.map_err(|error| error.to_string())?;
+            let number = mine.monitor.program.0.id() as i32;
             let (term, stands_by) = (mine.term, matches!(mine.does, Does::StandsBy));
             if let Some(ended) = ended {
                 if !self.is_up(on) {
@@ -640,7 +674,8 @@ impl Lab {
                 let unclaimed = "nobody claimed the machine that was handed over";
                 let is_right = code == Some(REFUSED)
                     || term == self.handed && self.trial.logs().contains(unclaimed);
-                if !stands_by && !is_right {
+                let killed = lock(&self.held[on]).killed.contains(&number);
+                if !stands_by && !is_right && !killed {
                     let log = self.trial.logs();
                     let last = log.lines().rfind(|line| line.contains("ERROR"));
                     return Err(format!(
@@ -762,7 +797,10 @@ impl Lab {
                             claimed.term, claimed.at
                         ));
                     }
-                    if self.is_up(on) {
+                    if self.is_up(on) && std::mem::take(&mut self.round.asks_again) {
+                        self.tally.asked_again += 1;
+                        self.claims(on);
+                    } else if self.is_up(on) {
                         self.claimed.push((on, claimed));
                         self.reaches(Event::Claimed);
                     }
@@ -1016,6 +1054,30 @@ impl Lab {
         })
     }
 
+    /// Where everybody is, for who looks for a fault.
+    fn stands(&self) -> String {
+        let mut all = format!("claiming {}, ", self.claiming.len());
+        for on in 0..3 {
+            let up = if self.is_up(on) { "up" } else { "off" };
+            all += &format!("\n    server {on} {up}: ");
+            match &self.monitors[on] {
+                None => all += "no monitor",
+                Some(mine) => {
+                    let does = match mine.does {
+                        Does::StandsBy => "stands by",
+                        Does::Goes(_) => "goes on",
+                        Does::Runs => "runs",
+                        Does::IsOver { .. } => "is over",
+                    };
+                    let busy = lock(&mine.now);
+                    let now = busy.as_ref().map(|busy| (&busy.kept, &busy.standby));
+                    all += &format!("term {} {does}, {now:?}", mine.term);
+                }
+            }
+        }
+        all
+    }
+
     async fn until(&mut self, what: &str, is: impl Fn(&Self) -> bool) -> Outcome {
         let began = Instant::now();
         while !is(self) {
@@ -1100,6 +1162,7 @@ impl Lab {
             after: Duration::ZERO,
             servers: 1,
             the_one: true,
+            alone: false,
             dice: Dice(1),
         };
         self.cuts += 1;
@@ -1328,6 +1391,7 @@ impl Lab {
         let mut failed = came.err();
         if let Some(why) = &failed {
             self.says(format_args!("round {round}: {why}"));
+            self.says(self.stands());
             let to = std::env::var_os("VIRTAX_TRY_KEEP").map(PathBuf::from);
             match to.map(|to| self.keeps(&to).map(|()| to)) {
                 Some(Ok(to)) => println!("virtax-try: all there is to see is in {}", to.display()),
@@ -1374,8 +1438,10 @@ impl Lab {
         };
         let [one, two, three] = tally.cuts;
         println!(
-            "virtax-try: {} cuts in {seconds:.0} s: {one} of one server, {two} of two, {three} of all three; when: {:?}",
+            "virtax-try: {} cuts in {seconds:.0} s: {one} of one server, {two} of two, {three} of all three; {} times a monitor alone died, and {} times an answer to a claim was lost with who asked; when: {:?}",
             one + two + three,
+            tally.alone,
+            tally.asked_again,
             tally.during
         );
         println!(
@@ -1398,8 +1464,10 @@ impl Lab {
             took(90)
         );
         println!(
-            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three}],\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
+            "virtax-lab: {{\"seed\":{},\"rounds\":{round},\"cuts\":[{one},{two},{three}],\"monitors\":{},\"asked_again\":{},\"seconds\":{seconds:.0},\"takeovers\":{},\"stood_by\":{},\"taken_away\":{},\"handed_over\":{},\"two_went\":{},\"compared\":{},\"forgot\":{},\"answers\":{asked},\"pages\":{pages},\"longest_ms\":{},\"failed\":{}}}",
             self.seed,
+            tally.alone,
+            tally.asked_again,
             tally.takeovers,
             tally.stood_by,
             tally.taken_away,

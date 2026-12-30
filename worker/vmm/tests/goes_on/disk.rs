@@ -90,56 +90,71 @@ impl Drop for Image {
 struct Platter {
     now: Image,
     flushed: Image,
-    /// Every write since the last flush that did not ask to be flushed by itself, in order.
-    since: Vec<(usize, u64, Vec<u8>)>,
-    /// How many writes there were, and which was the last to flush each sector by itself.
-    writes: u64,
-    through: Vec<u64>,
+    /// Of each block, the sectors in which the two may differ, one bit each, and the blocks that have any.
+    differ: Vec<u8>,
+    blocks: Vec<usize>,
     flushes: u64,
     /// The power is off: nothing is answered.
     stopped: bool,
 }
 
 impl Platter {
-    fn writes(&mut self, at: usize, data: Vec<u8>, through: bool) {
-        self.writes += 1;
+    /// `through`: it is flushed by itself.
+    fn writes(&mut self, at: usize, data: &[u8], through: bool) {
         let all = at..at + data.len();
-        self.now[all.clone()].copy_from_slice(&data);
+        self.now[all.clone()].copy_from_slice(data);
         if through {
-            self.flushed[all.clone()].copy_from_slice(&data);
-            self.through[all.start / SECTOR..all.end.div_ceil(SECTOR)].fill(self.writes);
-        } else {
-            self.since.push((at, self.writes, data));
+            self.flushed[all.clone()].copy_from_slice(data);
+        }
+        for sector in all.start / SECTOR..all.end.div_ceil(SECTOR) {
+            let (block, bit) = (sector / 8, 1 << (sector % 8));
+            if through {
+                self.differ[block] &= !bit;
+                continue;
+            }
+            if self.differ[block] == 0 {
+                self.blocks.push(block);
+            }
+            self.differ[block] |= bit;
         }
     }
 
     fn flushes(&mut self) {
         self.flushes += 1;
-        for (at, _, data) in self.since.drain(..) {
-            let all = at..at + data.len();
-            self.flushed[all.clone()].copy_from_slice(&self.now[all]);
-        }
+        self.lasts(|_, _| true);
     }
 
-    /// What was not flushed is gone. With `survives` a random part of it is not: whole writes, or some sectors of one.
-    fn forgets(&mut self, survives: Option<&mut Dice>) {
-        let since = std::mem::take(&mut self.since);
-        if let Some(dice) = survives {
-            for (at, number, data) in &since {
-                let how = dice.below(4);
-                for (sector, bytes) in data.chunks(SECTOR).enumerate() {
-                    let at = at + sector * SECTOR;
-                    let stays = how == 0 || how == 1 && dice.below(2) == 0;
-                    if stays && self.through[at / SECTOR] < *number {
-                        self.flushed[at..at + bytes.len()].copy_from_slice(bytes);
-                    }
+    /// Of what was not flushed, only these sectors stay, by their block and their place in it.
+    fn lasts(&mut self, mut stays: impl FnMut(usize, usize) -> bool) {
+        for block in self.blocks.drain(..) {
+            let differ = std::mem::take(&mut self.differ[block]);
+            for sector in (0..8).filter(|sector| differ >> sector & 1 != 0) {
+                let at = block * BLOCK + sector * SECTOR;
+                let all = at..at + SECTOR;
+                if stays(block, sector) {
+                    self.flushed[all.clone()].copy_from_slice(&self.now[all]);
+                } else {
+                    self.now[all.clone()].copy_from_slice(&self.flushed[all]);
                 }
             }
         }
-        for (at, _, data) in since {
-            let all = at..at + data.len();
-            self.now[all.clone()].copy_from_slice(&self.flushed[all]);
-        }
+    }
+
+    /// What was not flushed is gone. With `survives` a random part of it is not: now a row of many blocks, now single sectors.
+    fn forgets(&mut self, survives: Option<&mut Dice>) {
+        let Some(dice) = survives else {
+            return self.lasts(|_, _| false);
+        };
+        self.blocks.sort_unstable();
+        let (mut how, mut until) = (0, 0);
+        self.lasts(|block, _| {
+            if block >= until {
+                how = dice.below(4);
+                let most = 1 << dice.below(12);
+                until = block + 1 + dice.below(most) as usize;
+            }
+            how == 0 || how == 1 && dice.below(2) == 0
+        });
     }
 }
 
@@ -220,9 +235,8 @@ impl Disk {
         let platter = Platter {
             now: Image::new(),
             flushed: Image::new(),
-            since: Vec::new(),
-            writes: 0,
-            through: vec![0; SIZE / SECTOR],
+            differ: vec![0; SIZE / BLOCK],
+            blocks: Vec::new(),
             flushes: 0,
             stopped: true,
         };
@@ -429,6 +443,8 @@ impl Disk {
             }
             std::thread::sleep(Duration::from_micros(200));
         }
+        // A large write comes in pieces, as to most disks, and a cut may leave the first of them.
+        std::fs::write(about.join("queue/max_sectors_kb"), "128")?;
         Ok(format!("/dev/nbd{}", self.device).into())
     }
 
@@ -555,7 +571,7 @@ fn serve(platter: &Mutex<Platter>, mut stream: UnixStream) -> io::Result<()> {
         if platter.stopped {
             // It was on its way as the power went: some of it may have got there, whatever it asked for.
             if what & 0xffff == 1 {
-                platter.writes(at, data, false);
+                platter.writes(at, &data, false);
             }
             continue;
         }
@@ -565,7 +581,7 @@ fn serve(platter: &Mutex<Platter>, mut stream: UnixStream) -> io::Result<()> {
                 stream.write_all(&platter.now[at..at + length])?;
                 continue;
             }
-            1 => platter.writes(at, data, what & FUA != 0),
+            1 => platter.writes(at, &data, what & FUA != 0),
             3 => platter.flushes(),
             _ => answer[4..8].copy_from_slice(&22u32.to_be_bytes()),
         }
