@@ -981,6 +981,59 @@ fn one_that_only_listens_does_not_follow_and_never_becomes_a_keeper() {
     nothing_wrong(&outside);
 }
 
+/// It has a part of the machine that counts for nothing. Left with that, it would refuse the machine when it is protected again.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn one_that_only_comes_forgets_the_machine_too_as_its_protection_ends() {
+    for stops in [false, true] {
+        let directory = tempfile::tempdir().expect("a directory");
+        let outside = outside_with(4, directory.path(), &Arc::default());
+        let keepers = &outside.keepers;
+        let (mut running, subject) = Running::new(None, None, &outside, 73);
+        running.goes();
+        let saver = Saver::start(subject, &kept(1, None, &keepers[..3])).expect("it starts");
+        saver.protected(SOON).expect("protected");
+        keepers[3].mute.store(true, Ordering::Release);
+        let asked = proto::ReplaceRequest {
+            leaving: "k2".into(),
+            coming: Some(proto::Keeper {
+                name: "k3".into(),
+                at: keepers[3].at.clone(),
+            }),
+            give_up: false,
+        };
+        saver.replace(asked).expect("it begins");
+        assert!(keepers[3].waits_for(1, SOON), "it got a copy");
+        assert_eq!(saver.now().coming.as_deref(), Some("k3"));
+        running.stops();
+        // It does so only after a while, and nobody waits for that.
+        keepers[3].remembers.store(true, Ordering::Release);
+        let begun = Instant::now();
+        let _saver = match stops {
+            true => {
+                saver.end().expect("two write down that it ended");
+                None
+            }
+            false => {
+                saver.last(LAST).expect("all of it is confirmed");
+                saver.forget().expect("two forget it");
+                Some(saver)
+            }
+        };
+        assert!(begun.elapsed() < Duration::from_secs(1), "nobody waits");
+        assert_eq!(keepers[3].has().forgot, 0);
+        keepers[3].remembers.store(false, Ordering::Release);
+        let until = Instant::now() + SOON;
+        while keepers[3].has().forgot == 0 {
+            assert!(Instant::now() < until, "stopped: {stops}: it has it still");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!keepers[3].has().whole, "it does not begin with it again");
+        nothing_wrong(&outside);
+    }
+}
+
 /// The end of being kept, as `Vm::unprotect` does it. While two keepers don't forget the machine it goes on protected, and
 /// one that did gets all of it again.
 #[test]

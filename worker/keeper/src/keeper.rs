@@ -758,6 +758,25 @@ impl Keeper {
         Ok(())
     }
 
+    /// The protection it is kept here for is over, and all of the machine is in its volumes: it is forgotten, if it is that one.
+    /// What is kept of the machine as it is protected now has another token, and stays.
+    fn clear(&self, name: &str, known_as: &str) -> Result<()> {
+        let Some(machine) = self.machine(name) else {
+            return Ok(());
+        };
+        let token = machine.known.now().token;
+        ensure!(
+            crate::wire::known_as(&token) == known_as,
+            "it is kept here for another protection by now"
+        );
+        // Under this token only, whatever begins meanwhile.
+        self.forget(name, &token, FOR_GOOD, Vec::new())
+            .map_err(|error| match error {
+                NotPromised::Promised(refused) => anyhow!(refused.why),
+                NotPromised::No(why) => anyhow!(why),
+            })
+    }
+
     /// What stays of a machine that is kept no more is the word that it is so.
     fn read_anew(&self, name: &str) -> Result<()> {
         let place = Arc::new(Dir::new(self.dir(name)?)?);
@@ -912,6 +931,10 @@ impl Keeper {
             }
             Ask::Leave { machine } => {
                 self.leave(&machine)?;
+                Answer::Dropped
+            }
+            Ask::Clear { machine, known_as } => {
+                self.clear(&machine, &known_as)?;
                 Answer::Dropped
             }
             Ask::State => {

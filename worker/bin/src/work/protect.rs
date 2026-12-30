@@ -764,7 +764,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// Has this worker's keeper forget each machine it still has that the cluster does not have it keep: one removed while
-    /// this worker was away, say.
+    /// this worker was away, say. And one it has from an earlier protection only.
     async fn sweep_keeper(&self) {
         let Ok(Answer::State { machines }) = self.keeper(&Ask::State).await else {
             return;
@@ -772,20 +772,32 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self.tell_past(&machines);
         self.forget_flows(&self.parts.cluster.state());
         let node = self.node();
-        let stray = |state: &State| -> Vec<MachineId> {
-            machines
-                .iter()
-                .map(|kept| MachineId::from(kept.machine.as_str()))
-                .filter(|id| {
-                    !self.is_kept_here(id)
-                        && !state.machines.get(id).is_some_and(|machine| {
-                            machine
-                                .protected
-                                .as_ref()
-                                .is_some_and(|kept| kept.keeps(&node))
-                        })
-                })
-                .collect()
+        let stray = |state: &State| -> Vec<(MachineId, Ask)> {
+            let mut stray = Vec::new();
+            for has in &machines {
+                let id = MachineId::from(has.machine.as_str());
+                if self.is_kept_here(&id) {
+                    continue;
+                }
+                let machine = has.machine.clone();
+                let ask = match state.machines.get(&id).and_then(|it| it.protected.as_ref()) {
+                    // It has the machine from a protection that is over, and refuses it as it is protected now. What it has
+                    // under the token of the record is never touched, and neither is anything while the record has none.
+                    Some(kept) if kept.keeps(&node) => {
+                        let known_as = has.known_as.clone();
+                        let is_known = !kept.token.is_empty() && !known_as.is_empty();
+                        if !is_known || known_as == virtax_keeper::wire::known_as(&kept.token) {
+                            continue;
+                        }
+                        Ask::Clear { machine, known_as }
+                    }
+                    // While others keep it, it goes on being protected: only this one forgets it, and tells nobody.
+                    Some(kept) if !kept.keepers.is_empty() => Ask::Leave { machine },
+                    _ => Ask::Drop { machine },
+                };
+                stray.push((id, ask));
+            }
+            stray
         };
         // Judged by everything the cluster agreed before the keeper was asked, never by a view behind that: a machine is
         // given its keepers first, and kept only then.
@@ -793,15 +805,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         {
             return;
         }
-        let state = self.parts.cluster.state();
-        for id in stray(&state) {
-            let machine = id.0.clone();
-            // While others keep it, it goes on being protected: only this one forgets it, and tells nobody.
-            let kept = state.machines.get(&id).and_then(|it| it.protected.as_ref());
-            let ask = match kept.is_some_and(|kept| !kept.keepers.is_empty()) {
-                true => Ask::Leave { machine },
-                false => Ask::Drop { machine },
-            };
+        for (id, ask) in stray(&self.parts.cluster.state()) {
             match self.keeper(&ask).await {
                 Ok(Answer::Dropped) => {
                     tracing::info!(%id, "a machine that is kept here no more is forgotten by this worker's keeper")

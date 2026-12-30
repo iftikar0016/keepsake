@@ -107,6 +107,16 @@ impl Client {
         }
     }
 
+    /// What is kept here of the machine under the token that [`Kept::known_as`] stands for is from a protection that is over: it
+    /// goes. An error, and nothing goes, if it is kept under another one by now.
+    pub fn clear(&self, machine: &str, known_as: &str) -> Result<()> {
+        let (machine, known_as) = (machine.to_owned(), known_as.to_owned());
+        match self.ask(&Ask::Clear { machine, known_as }, Duration::from_secs(30))? {
+            Answer::Dropped => Ok(()),
+            answer => bail!("the keeper answered with {answer:?}"),
+        }
+    }
+
     pub fn state(&self) -> Result<Vec<Kept>> {
         match self.ask(&Ask::State, Duration::from_secs(10))? {
             Answer::State { machines } => Ok(machines),

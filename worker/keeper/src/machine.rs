@@ -1197,6 +1197,7 @@ impl Machine {
             past_since: past.map(|(since, _)| since),
             past_bytes: past.map_or(0, |(_, bytes)| bytes),
             full: false,
+            known_as: crate::wire::known_as(&about.token),
         }
     }
 }

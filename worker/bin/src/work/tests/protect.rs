@@ -24,6 +24,8 @@ struct Kept3 {
     alone: bool,
     /// Why every claim is refused, while it is.
     no: Option<String>,
+    /// The keepers that have m from another protection than the others, by its token.
+    before: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -141,6 +143,15 @@ impl Keepers {
                 };
                 self.claimed(saves, at)
             }
+            Ask::Clear { machine, known_as } => {
+                let token = has.before.get(node).cloned().unwrap_or_else(|| {
+                    let saves = &has.machines[&machine];
+                    saves.begun.as_ref().unwrap().token.clone()
+                });
+                assert_eq!(known_as, virtax_keeper::wire::known_as(&token));
+                assert!(has.before.remove(node).is_some(), "it counts");
+                Answer::Dropped
+            }
             // The other two have it still.
             Ask::Leave { .. } => Answer::Dropped,
             Ask::Drop { machine } => {
@@ -176,6 +187,12 @@ impl Keepers {
                         journal_bytes: 0,
                         flush_p50_us: 0,
                         flush_p99_us: 0,
+                        known_as: has
+                            .before
+                            .get(node)
+                            .or(saves.begun.as_ref().map(|begun| &begun.token))
+                            .map(|token| virtax_keeper::wire::known_as(token))
+                            .unwrap_or_default(),
                         ..Default::default()
                     })
                     .collect(),
@@ -1045,6 +1062,52 @@ async fn a_keeper_forgets_a_machine_the_cluster_does_not_have_it_keep_and_no_oth
         })
         .await;
     assert!(three.keepers.has("m"));
+    three.end().await;
+}
+
+/// What a keeper has from an earlier protection it holds against the machine as it is protected now: that goes. What it has of
+/// this one stays, also while the record does not say which one that is.
+#[tokio::test]
+async fn a_keeper_forgets_what_it_has_of_a_machine_from_an_earlier_protection_only() {
+    let mut three = Three::protected().await;
+    let cleared = |three: &Three| {
+        let has = three.keepers.has.lock().unwrap();
+        let goes = |ask: &&(String, Ask)| {
+            let ask = &ask.1;
+            matches!(
+                ask,
+                Ask::Clear { .. } | Ask::Drop { .. } | Ask::Leave { .. }
+            )
+        };
+        has.asked.iter().filter(goes).cloned().collect::<Vec<_>>()
+    };
+    let sweeps = || tokio::time::sleep(Duration::from_secs(3));
+    sweeps().await;
+    assert_eq!(cleared(&three), [], "all have it as it is protected now");
+
+    // The worker that would say the token again is away.
+    three.sides[0].stop().await;
+    let token = three.m().protected.unwrap().token;
+    assert!(!token.is_empty());
+    let says =
+        |token: &str| three.change(|m| m.protected.as_mut().unwrap().token = token.to_owned());
+    says("");
+    let earlier = (String::from("worker-2"), String::from("earlier"));
+    three.keepers.has.lock().unwrap().before.extend([earlier]);
+    sweeps().await;
+    assert_eq!(cleared(&three), [], "the record does not say which it is");
+    says(&token);
+    three
+        .until("what it had is forgotten", |three| {
+            three.keepers.has.lock().unwrap().before.is_empty()
+        })
+        .await;
+    sweeps().await;
+    let known_as = virtax_keeper::wire::known_as("earlier");
+    let machine = String::from("m");
+    let asked = Ask::Clear { machine, known_as };
+    assert_eq!(cleared(&three), [(String::from("worker-2"), asked)]);
+    three.sides[0].start().await;
     three.end().await;
 }
 

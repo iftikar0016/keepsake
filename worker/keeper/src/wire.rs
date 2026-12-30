@@ -6,6 +6,7 @@
 //! that was cut off by a power cut is told from a whole one.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const HEAD: usize = 32;
 pub const PAGE: usize = 4096;
@@ -334,6 +335,9 @@ pub enum Ask {
     /// From the worker: other keepers have the machine now, which goes on being protected. What is kept of it here goes, and
     /// nobody else is told.
     Leave { machine: String },
+    /// From the worker: what is kept of the machine here is from a protection that is over, and goes. But only if it is still
+    /// the one that `State` said, which has a digest of its token as `known_as`. Nobody else is told.
+    Clear { machine: String, known_as: String },
     /// From a monitor on this server that stands by for the machine: where the machine's memory is kept, and then every save,
     /// as `Save` frames, for as long as the connection lasts and the row of them does not break.
     Follow { machine: String },
@@ -419,6 +423,17 @@ pub enum Answer {
     },
 }
 
+/// Tells one protection of a machine from another without saying its token, which who has it could speak to a keeper with.
+#[must_use]
+pub fn known_as(token: &str) -> String {
+    use std::fmt::Write;
+    let digest = Sha256::digest(format!("a machine is kept as {token}"));
+    digest.iter().fold(String::new(), |mut all, byte| {
+        let _ = write!(all, "{byte:02x}");
+        all
+    })
+}
+
 /// What a keeper has of one machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
@@ -450,6 +465,9 @@ pub struct Kept {
     /// The keeper's disk is nearly full: it takes in no more, and has what it has.
     #[serde(default)]
     pub full: bool,
+    /// Which protection of the machine this is: [`known_as`]. Empty from a keeper of a build before this.
+    #[serde(default)]
+    pub known_as: String,
 }
 
 /// One changed page: its number, and which of its 64 chunks follow.

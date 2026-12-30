@@ -576,8 +576,9 @@ impl Links {
     }
 
     /// Tells every keeper that `save` was the last, and waits until two have that written down.
-    pub fn end(&self, save: u64, within: Duration) -> bool {
+    pub fn end(self: &Arc<Self>, save: u64, within: Duration) -> bool {
         lock(&self.talk).over = Over::Ended(save);
+        self.tells_coming(within);
         self.wake();
         let until = Instant::now() + within;
         let mut talk = lock(&self.talk);
@@ -616,7 +617,7 @@ impl Links {
             // Not waited for: whichever two are first will do.
             std::thread::spawn(move || {
                 loop {
-                    match links.ask_to_forget(&keeper, at) {
+                    match links.ask_to_forget(&keeper, at, true) {
                         Ok(()) => return tell.send(keeper.name),
                         Err(error) if Instant::now() + PAUSE >= until => {
                             tracing::warn!(keeper = %keeper.name, "a keeper does not forget the machine: {error:#}");
@@ -640,6 +641,7 @@ impl Links {
         }
         let two = enough(&forgot);
         if two {
+            self.tells_coming(within);
             self.cut();
         } else {
             lock(&self.talk).forgetting = false;
@@ -648,7 +650,33 @@ impl Links {
         two
     }
 
-    fn ask_to_forget(&self, keeper: &Keeper, at: At) -> anyhow::Result<()> {
+    /// It is over, and the one that was to become a keeper has some of the machine too. Left with that, it would refuse the
+    /// machine when it is protected again. It counts for nothing: nobody waits for it, and what it answers changes nothing.
+    fn tells_coming(self: &Arc<Self>, within: Duration) {
+        let (keeper, at) = {
+            let mut talk = lock(&self.talk);
+            let Some(coming) = talk.coming.as_ref().map(|coming| coming.keeper.clone()) else {
+                return;
+            };
+            // Nothing is sent to it from here on: it would begin to keep the machine again.
+            talk.gives_up_coming();
+            (coming, talk.taken)
+        };
+        self.wake();
+        let (links, until) = (self.clone(), Instant::now() + within);
+        std::thread::spawn(move || {
+            while let Err(error) = links.ask_to_forget(&keeper, at, false) {
+                if Instant::now() + PAUSE >= until {
+                    tracing::warn!(keeper = %keeper.name, "the worker that was to keep the machine too does not forget it: {error:#}");
+                    return;
+                }
+                std::thread::sleep(PAUSE);
+            }
+        });
+    }
+
+    /// `counts`: it is one of the machine's keepers, whose refusal ends this vmm.
+    fn ask_to_forget(&self, keeper: &Keeper, at: At, counts: bool) -> anyhow::Result<()> {
         let mut stream = Self::connects(keeper)?;
         let ask = wire::Ask::Forget {
             machine: self.open.machine.clone(),
@@ -658,7 +686,7 @@ impl Links {
         self.key
             .call(&mut stream, &wire::says(Kind::Ask, 0, &ask))?;
         let (head, body) = hear(&mut stream).context("no answer")?;
-        if head.kind == Kind::Refused {
+        if head.kind == Kind::Refused && counts {
             refused(&keeper.name, &body);
         }
         anyhow::ensure!(head.kind == Kind::Answer, "it answered {:?}", head.kind);

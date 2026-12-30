@@ -1167,6 +1167,44 @@ fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
     cluster.goes_on("there is room again");
 }
 
+/// Two forgot the machine, and the third was not told, as one that was only about to become a keeper: it refuses the machine as
+/// it is protected next, until what it has is cleared. What it has of that next protection cannot be.
+#[test]
+fn what_a_keeper_has_of_an_earlier_protection_is_cleared_and_nothing_else() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let cluster = Cluster::new(root.path(), &["--half-mb", "2"]);
+    (0..3).for_each(|server| cluster.start(server));
+    cluster.world.begins_anew();
+    let monitor = cluster.begin("one");
+    let third = cluster.client(2);
+    let has = |token: &str| {
+        let state = third.state().unwrap();
+        let known_as = virtax_keeper::wire::known_as(token);
+        state.iter().any(|it| it.whole && it.known_as == known_as)
+    };
+    let until = |what: &str, holds: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !holds() {
+            assert!(start.elapsed() < ms(10_000), "{what}");
+            sleep(ms(5));
+        }
+    };
+    until("the third has it whole", &|| has("one"));
+    let clear = |token: &str| third.clear("m", &virtax_keeper::wire::known_as(token));
+    assert!(clear("two").is_err(), "it has it under another token");
+    assert!(has("one"));
+    monitor.kill();
+    clear("one").unwrap();
+    assert!(third.state().unwrap().is_empty());
+    clear("one").unwrap();
+
+    cluster.world.begins_anew();
+    let _monitor = cluster.begin("two");
+    until("it takes it as it is protected now", &|| has("two"));
+    assert!(clear("one").is_err(), "a late word changes nothing");
+    assert!(has("two"));
+}
+
 /// The end of being kept, on three keepers of which some are away: nobody goes on from what is over, and nobody takes for over
 /// what goes on.
 #[test]
