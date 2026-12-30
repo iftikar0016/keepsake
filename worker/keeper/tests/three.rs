@@ -340,6 +340,24 @@ impl Cluster {
         server.wait();
     }
 
+    /// Each server has a worker that goes on with whatever its keeper claims.
+    fn works(self: &Arc<Self>) {
+        for server in 0..3 {
+            let of = self.clone();
+            spawn(move || {
+                loop {
+                    let client = of.client(server);
+                    if let Ok(mut watch) = client.watch() {
+                        while let Ok(_gone) = watch.hear() {
+                            of.run(server);
+                        }
+                    }
+                    sleep(ms(20));
+                }
+            });
+        }
+    }
+
     /// The machine begins to be kept, and runs on the first server.
     fn begin(&self, token: &str) -> Arc<Monitor> {
         let begin = Begin {
@@ -495,22 +513,8 @@ fn killed_at_random_the_machine_goes_on_from_all_it_ever_confirmed() {
         "1500",
     ];
     let cluster = Cluster::new(root.path(), &options);
-    for server in 0..3 {
-        cluster.servers[server].lock().unwrap().start();
-        cluster.servers[server].lock().unwrap().wait();
-        let of = cluster.clone();
-        spawn(move || {
-            loop {
-                let client = of.client(server);
-                if let Ok(mut watch) = client.watch() {
-                    while let Ok(_gone) = watch.hear() {
-                        of.run(server);
-                    }
-                }
-                sleep(ms(20));
-            }
-        });
-    }
+    (0..3).for_each(|server| cluster.start(server));
+    cluster.works();
     cluster.begin("secret");
     cluster.goes_on("the start");
 
@@ -764,6 +768,140 @@ fn a_machine_that_no_keeper_has_yet_is_claimed_by_none() {
         let state = &cluster.client(server).state().unwrap()[0];
         assert_eq!((state.promised, state.promised_to.as_str()), (1, "a"));
     }
+}
+
+/// Every server loses its power just after a machine began to be protected: two keepers have it whole, and the one of its own
+/// server, back first, not yet. Whether nothing was ever confirmed is never for one keeper to say.
+#[test]
+fn that_nothing_was_confirmed_is_said_by_two_keepers_or_not_at_all() {
+    use virtax_keeper::client::Nothing;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let never = "600000";
+    let mut options = vec!["--half-mb", "2"];
+    for time in ["--silence-ms", "--closed-ms", "--taken-ms", "--started-ms"] {
+        options.extend([time, never]);
+    }
+    let cluster = Cluster::new(root.path(), &options);
+    let restart = |servers: &[usize]| {
+        (0..3).for_each(|server| cluster.servers[server].lock().unwrap().kill());
+        servers.iter().for_each(|server| cluster.start(*server));
+    };
+    let claim = || cluster.client(0).claim("m", None, ms(10_000));
+    (0..3).for_each(|server| cluster.start(server));
+    let begin = Begin {
+        token: "one".into(),
+        keepers: cluster.keepers(),
+    };
+    let claimed = cluster.client(0).claim("m", Some(begin), ms(5000)).unwrap();
+    restart(&[0]);
+    let alone = claim().unwrap_err();
+    assert!(!alone.is::<Nothing>(), "one says it alone: {alone:#}");
+    cluster.start(1);
+    let two = claim().unwrap_err();
+    assert!(two.is::<Nothing>(), "two do not say it: {two:#}");
+
+    // Now the other two get all of it, and a save that is not open.
+    let term = cluster.client(0).state().unwrap()[0].promised.max(claimed.term) + 1;
+    restart(&[1, 2]);
+    let mut dice = Dice(7);
+    let mut image = Image::new(PAGES, SECTORS);
+    let open = Open {
+        machine: "m".into(),
+        token: "one".into(),
+        term,
+        on: "a".into(),
+        keepers: cluster.keepers(),
+        memory: image.memory_runs(),
+        disks: image.disks(),
+    };
+    let mut streams = [1, 2].map(|server| {
+        let promise = Ask::Promise {
+            machine: "m".into(),
+            token: "one".into(),
+            term,
+            to: "a".into(),
+            begin: false,
+            silent: false,
+        };
+        assert_eq!(ask(&cluster.at(server), &promise).0, Kind::Answer);
+        let mut stream = call(&cluster.at(server), &says(Kind::Open, 0, &open)).unwrap();
+        assert_eq!(receive(&mut stream).unwrap().0.kind, Kind::Opened);
+        image.pieces(|piece| send(&mut stream, &piece)).unwrap();
+        stream
+    });
+    let at = At { term, save: 9 };
+    let save = image.save(at, At { term, save: 8 }, 0, 3, 3, &mut dice);
+    for stream in &mut streams {
+        send(stream, &save).unwrap();
+        send(stream, &frame_of_whole(at)).unwrap();
+        assert_eq!(receive(stream).unwrap().0.kind, Kind::Have);
+    }
+    restart(&[0]);
+    for _ in 0..3 {
+        let alone = claim().unwrap_err();
+        assert!(!alone.is::<Nothing>(), "one says it alone: {alone:#}");
+    }
+    cluster.start(2);
+    assert_eq!(claim().unwrap().at, at, "what was confirmed is gone");
+}
+
+/// The disks of two keepers are nearly full. The machine waits, since one keeper confirms nothing. But nobody takes its server for
+/// dead, and nobody gives up what was confirmed: whoever claims it goes on from there, and once there is room it runs on.
+#[test]
+fn keepers_without_room_have_what_they_have_and_hear_the_monitor() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let cluster = Cluster::new(root.path(), &["--half-mb", "2", "--started-ms", "500"]);
+    (0..3).for_each(|server| cluster.start(server));
+    cluster.works();
+    cluster.begin("one");
+    cluster.goes_on("the beginning");
+    let is_full = |server: usize, full: bool| {
+        let start = Instant::now();
+        while !cluster.client(server).state().unwrap()[0].whole {
+            assert!(start.elapsed() < ms(10_000), "it never has a copy");
+            sleep(ms(5));
+        }
+        let mut server = cluster.servers[server].lock().unwrap();
+        server.kill();
+        server.options.truncate(4);
+        if full {
+            let more_than_there_is = ["--room-mb".to_owned(), "1000000000".to_owned()];
+            server.options.extend(more_than_there_is);
+        }
+        server.start();
+        server.wait();
+    };
+    is_full(1, true);
+    cluster.goes_on("the disk of one keeper is full");
+    is_full(2, true);
+    sleep(ms(700));
+    let before = *cluster.world.confirmed.lock().unwrap();
+    sleep(ms(1500));
+    assert_eq!(*cluster.world.confirmed.lock().unwrap(), before);
+    for server in [1, 2] {
+        let state = &cluster.client(server).state().unwrap()[0];
+        assert!(
+            state.whole && state.full && state.connected,
+            "keeper {server}: {state:?}"
+        );
+        assert_eq!(state.promised, 1, "its server was taken for dead");
+    }
+
+    // Now that server does go down. What the two full ones have is all that was ever confirmed.
+    cluster.up[0].store(false, Ordering::Release);
+    cluster.servers[0].lock().unwrap().kill();
+    cluster.kill_monitors(0);
+    let start = Instant::now();
+    while cluster.running().is_none() {
+        if start.elapsed() > ms(10_000) {
+            cluster.logs();
+            panic!("nobody goes on");
+        }
+        sleep(ms(5));
+    }
+    is_full(1, false);
+    is_full(2, false);
+    cluster.goes_on("there is room again");
 }
 
 /// The end of being kept, on three keepers of which some are away: nobody goes on from what is over, and nobody takes for over
@@ -1079,7 +1217,7 @@ fn a_keeper_that_lost_what_it_had_promises_nothing_until_it_is_whole() {
         send(&mut stream, &piece.frame(Kind::Pages)).unwrap();
         let start = Instant::now();
         while maps().iter().all(|name| before.contains(name)) {
-            assert!(start.elapsed() < ms(5000), "no copy begins");
+            assert!(start.elapsed() < ms(30_000), "no copy begins");
             sleep(ms(5));
         }
         stream

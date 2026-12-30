@@ -1,14 +1,37 @@
 //! Files as the store needs them, behind a small trait: a test's version loses at a power cut what was not flushed.
 
+use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const BLOCK: usize = 4096;
+
+/// Whether a write failed for want of room and nothing else. Then nothing that is there is lost, and it can be done later.
+#[must_use]
+pub fn is_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
+/// How many bytes may still be written to the file system that `path` is on.
+pub fn room(path: &Path) -> io::Result<u64> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: an all-zero statvfs is a valid value for the kernel to fill in.
+    let mut seen: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path ends with a zero, and `seen` outlives the call.
+    if unsafe { libc::statvfs(path.as_ptr(), &raw mut seen) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(seen.f_bavail.saturating_mul(seen.f_frsize))
+}
 
 pub trait File: Send + Sync {
     /// Fills `into`; what lies past the end reads as zeros.
