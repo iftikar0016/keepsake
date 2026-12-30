@@ -71,6 +71,24 @@ const SELDOM: [u8; 38] = [
     0xeb, 0xda,                         // jmp the start
 ];
 
+/// Fills one page after the other with new words, some hundred megabytes of them in a second.
+#[rustfmt::skip]
+const FILLS: [u8; 34] = [
+    0x89, 0xef,                         // mov edi, ebp
+    0xb9, 0x00, 0x04, 0x00, 0x00,       // mov ecx, 1024
+    0x40,                               // inc eax
+    0xf3, 0xab,                         // rep stosd
+    0xb9, 0x28, 0x00, 0x00, 0x00,       // mov ecx, 40
+    0xf3, 0x90,                         // pause
+    0x49,                               // dec ecx
+    0x75, 0xfb,                         // jnz the pause
+    0x81, 0xc5, 0x00, 0x10, 0x00, 0x00, // add ebp, 0x1000
+    0x39, 0xd5,                         // cmp ebp, edx
+    0x72, 0xe2,                         // jb the start
+    0x89, 0xf5,                         // mov ebp, esi
+    0xeb, 0xde,                         // jmp the start
+];
+
 struct Machine {
     vm: Arc<VmFd>,
     guest: GuestMemoryMmap,
@@ -384,7 +402,17 @@ impl Running {
         outside: &Arc<Outside>,
         seed: u64,
     ) -> (Self, Subject) {
-        let machine = machine(&PROGRAM, from);
+        Self::with(&PROGRAM, from, before, outside, seed)
+    }
+
+    fn with(
+        program: &[u8],
+        from: Option<&std::fs::File>,
+        before: Option<&Self>,
+        outside: &Arc<Outside>,
+        seed: u64,
+    ) -> (Self, Subject) {
+        let machine = machine(program, from);
         let (devices, bell) = match before {
             Some(before) => (before.devices.clone(), before.bell.clone()),
             None => {
@@ -675,6 +703,76 @@ fn the_keepers_have_what_the_machine_has_whatever_happens_to_them() {
     // Each packet at most once, and in order.
     let heard = lock(&outside.heard);
     assert!(heard.len() > 100 && heard.is_sorted_by(|a, b| a < b));
+}
+
+/// While it is busy a machine is saved as seldom as its pace says. What it said before it had nothing more to do does not wait
+/// for that.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_machine_that_rests_is_saved_at_once() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside(directory.path(), &Arc::default());
+    let (mut running, subject) = Running::new(None, None, &outside, 1);
+    let mut kept = kept(1, None, &outside.keepers);
+    kept.pace = Some(proto::Pace {
+        least_us: 500,
+        most_us: 200_000,
+        still: 1,
+    });
+    running.goes();
+    let saver = Saver::start(subject, &kept).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    let mut waited = Vec::new();
+    for _ in 0..5 {
+        running.goes();
+        std::thread::sleep(Duration::from_millis(700));
+        let busy = saver.now().taken;
+        std::thread::sleep(Duration::from_millis(700));
+        let (now, taken) = (Instant::now(), saver.now().taken);
+        // Four, but for the moments in which this computer had no time for its processors. Hundreds if it did not count.
+        let saves = taken - busy;
+        assert!(saves < 100, "{saves} saves while it was busy");
+        let _ = running.machine.processors.pause();
+        while saver.now().taken == taken {
+            assert!(now.elapsed() < SOON);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        waited.push(now.elapsed());
+    }
+    println!("saved {waited:?} after it came to rest");
+    // Otherwise it would be a tenth of a second, for half of them.
+    waited.sort_unstable();
+    assert!(waited[2] < Duration::from_millis(10), "{waited:?}");
+    running.stops();
+    nothing_wrong(&outside);
+}
+
+/// A machine that changes more than its keepers take in is slowed down: its saves do not grow and grow, with whoever hears
+/// from it waiting behind them.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_machine_that_changes_too_much_is_slowed_down() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside(directory.path(), &Arc::default());
+    let (mut running, subject) = Running::with(&FILLS, None, None, &outside, 1);
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, &outside.keepers)).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    for keeper in &outside.keepers {
+        keeper.slow_ms.store(60, Ordering::Release);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let before = saver.now();
+    std::thread::sleep(Duration::from_millis(1500));
+    let now = saver.now();
+    let saves = now.taken - before.taken;
+    let each = (now.bytes - before.bytes) / saves.max(1);
+    println!("{saves} saves of {} KB", each >> 10);
+    assert!(saves > 10, "{saves} saves");
+    // What it changes in a millisecond or two, however long its keepers take. Otherwise it would be all of its memory.
+    assert!(each < SIZE / 3, "{each} bytes in each of {saves}");
+    running.stops();
+    nothing_wrong(&outside);
 }
 
 fn sectors(has: &Has) -> BTreeMap<u64, Vec<u8>> {

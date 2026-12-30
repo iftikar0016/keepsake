@@ -14,8 +14,12 @@ use super::map::Map;
 use super::{SECTOR, Written};
 use crate::vm::kept::gate::Write;
 
-/// How much may be written and not yet in a save: past it a write waits for the next one.
-const UNSAVED_MOST: usize = 256 << 20;
+/// How much a disk may change for one save, by what is written to it and by what is read from it into the machine's memory:
+/// past that its requests wait for the save after. So a save stays small however much a program moves, and whoever hears from
+/// another one does not wait long behind it.
+pub const CHANGES_MOST: usize = 2 << 20;
+/// The same while the machine only begins to be protected, and nobody waits for a save.
+const OPEN_MOST: usize = 256 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -43,7 +47,9 @@ struct Told {
     /// For the next save, oldest first. One that a later one covers whole is empty.
     writes: Vec<Write>,
     places: HashMap<(u64, usize), usize>,
+    /// How much was written since the last save, and how much was read.
     bytes: usize,
+    read: usize,
     confirmed: u64,
     back: Option<Back>,
     /// How many ways back were begun.
@@ -145,9 +151,16 @@ impl Store {
         }
     }
 
-    /// Whether another write may go into the next save.
-    pub fn has_room(&self) -> bool {
-        locked(&self.told).bytes < UNSAVED_MOST
+    /// Whether the next save has room for more that the disk changes. With `open` it is one of a machine that only begins to
+    /// be protected.
+    pub fn has_room(&self, open: bool) -> bool {
+        let told = locked(&self.told);
+        told.bytes + told.read < if open { OPEN_MOST } else { CHANGES_MOST }
+    }
+
+    /// So much was read into the machine's memory: the next save has it.
+    pub fn filled(&self, bytes: usize) {
+        locked(&self.told).read += bytes;
     }
 
     /// Waits a moment for a save to be sealed or confirmed.
@@ -211,7 +224,7 @@ impl Store {
     /// Everything told since the save before, for the save `save`.
     pub fn seal(&self, save: u64) -> Vec<Write> {
         let mut told = locked(&self.told);
-        told.bytes = 0;
+        (told.bytes, told.read) = (0, 0);
         if let Some(back) = &mut told.back {
             back.first.get_or_insert(save);
         }

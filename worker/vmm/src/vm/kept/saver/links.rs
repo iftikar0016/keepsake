@@ -23,6 +23,8 @@ use crate::vm::kept::{Device, Part, SUPERSEDED};
 const RECENT: usize = 64 << 20;
 /// While a full copy is under way, saves are taken only as long as no keeper is further behind than this.
 const BEHIND: usize = 8 << 20;
+/// How much may be on its way to two keepers while the machine runs.
+pub const HEAVY: usize = 4 << 20;
 /// A keeper hears something at least this often.
 const BEAT: Duration = Duration::from_millis(20);
 /// Between two attempts to reach a keeper.
@@ -280,6 +282,24 @@ impl Links {
         let mut talk = lock(&self.talk);
         while !over() && !talk.room(last) {
             // Not woken for each frame that is sent: it looks again by itself.
+            talk = self.wait(&self.moved, talk, Duration::from_millis(5));
+        }
+    }
+
+    /// Whether more is on its way to two keepers than may be while the machine runs. Nobody waits for an open save.
+    fn too_much(&self, talk: &Talk) -> bool {
+        let open = self.from == 0 && talk.closing.is_none();
+        !open && talk.waiting.iter().map(|save| save.bytes).sum::<usize>() > HEAVY
+    }
+
+    pub fn is_heavy(&self) -> bool {
+        self.too_much(&lock(&self.talk))
+    }
+
+    /// Waits until two keepers have so much that the machine may run, until `until`, or until `over` says to stop waiting.
+    pub fn lighter(&self, until: Instant, over: impl Fn() -> bool) {
+        let mut talk = lock(&self.talk);
+        while !over() && self.too_much(&talk) && Instant::now() < until {
             talk = self.wait(&self.moved, talk, Duration::from_millis(5));
         }
     }

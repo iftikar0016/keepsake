@@ -25,7 +25,7 @@ use std::thread::JoinHandle;
 use virtax_machine::BlockName;
 use virtio_queue::QueueT;
 
-use super::gate::{Kept, Sealed, Shut};
+use super::gate::{Bell, Kept, Sealed, Shut};
 use crate::storage::Lease;
 use crate::vm::virtio::ring::Stop;
 use crate::vm::virtio::{Activated, Activation, Backend, Ending, Position, Positions};
@@ -69,6 +69,8 @@ struct Worker {
 /// What the disk, its queues' threads and the saver share.
 struct Shared {
     store: Store,
+    /// Rung when the next save has no more room for what the disk changes.
+    bell: Bell,
     volume: Volume,
     through: Through,
     id: [u8; ID_BYTES],
@@ -136,6 +138,7 @@ impl Disk {
         block: BlockName,
         queues: u16,
         written: Written,
+        bell: Bell,
     ) -> anyhow::Result<Self> {
         let mut id = [0; ID_BYTES];
         id.iter_mut()
@@ -164,6 +167,7 @@ impl Disk {
         Ok(Self {
             shared: Arc::new(Shared {
                 store,
+                bell,
                 volume,
                 through,
                 id,

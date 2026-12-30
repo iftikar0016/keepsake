@@ -59,6 +59,10 @@ struct Pace {
 /// What share of the time that a machine's processors have nothing to do may go into saves as well: standing still then costs
 /// it nothing, and what it said is let go the sooner. Not all of it, since a save costs its server something too.
 const IDLE_SHARE: f64 = 0.35;
+/// A save that is larger is taken sooner after the one before.
+const SMALL: usize = links::HEAVY / 2;
+/// So long at most a machine stands still because too much is on its way to its keepers. If they are gone, that helps nobody.
+const BRAKED: Duration = Duration::from_secs(1);
 /// How much the last save counts in how busy the machine is taken to be.
 const NEWEST: f64 = 0.2;
 
@@ -66,7 +70,7 @@ impl Pace {
     fn of(pace: Option<proto::Pace>) -> Self {
         let pace = pace.unwrap_or_default();
         let given = |value: u32, usual: u32| if value > 0 { value } else { usual };
-        let least = given(pace.least_us, 2_000);
+        let least = given(pace.least_us, 1_000);
         Self {
             least: Duration::from_micros(least.into()),
             most: Duration::from_micros(given(pace.most_us, 100_000).max(least).into()),
@@ -80,8 +84,17 @@ impl Pace {
         let share = f64::from(self.still) / 1000.0 + (1.0 - busy.clamp(0.0, 1.0)) * IDLE_SHARE;
         held.div_f64(share).clamp(self.least, self.most)
     }
+
+    /// As that, for a machine whose save of `bytes` is what it changed as it ran for `went`: sooner if the next one would be
+    /// large, since whoever hears from the machine waits as long as a save takes to its keepers.
+    fn sooner(&self, pause: Duration, went: Duration, bytes: usize) -> Duration {
+        let small = went.mul_f64(SMALL as f64 / bytes.max(1) as f64);
+        pause.min(small).max(self.least)
+    }
 }
 
+/// A machine whose processors did nothing for this long has nothing to do.
+const REST: Duration = Duration::from_micros(40);
 /// The helpers are woken this long before a save that has much to compare.
 const AHEAD: Duration = Duration::from_micros(80);
 /// How many pages are much to compare.
@@ -189,6 +202,9 @@ impl Saver {
                 .name("virtax-saver".into())
                 .spawn(move || {
                     let _vital = Vital;
+                    // Usually a thread may be woken 50 µs late, so that several are woken at once.
+                    // SAFETY: only this thread's own timers.
+                    unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1_000) };
                     taker.run(&links, pace, &over);
                     taker
                 })?,
@@ -345,11 +361,13 @@ struct Taker {
     /// What the processors' threads do for a save that has much to copy.
     helping: Errand,
     devices: Arc<Vec<Device>>,
-    stopper: Stopper,
+    stopper: Arc<Stopper>,
     bell: Bell,
     state: State,
     /// The guest began anew since the last save.
     wiped: bool,
+    /// How large the last save was.
+    bytes: usize,
 }
 
 impl Taker {
@@ -374,10 +392,11 @@ impl Taker {
             finder,
             helping: Arc::new(move |_, _| help()),
             devices,
-            stopper: subject.stopper,
+            stopper: Arc::new(subject.stopper),
             bell: subject.bell,
             state: subject.state,
             wiped,
+            bytes: 0,
         };
         Ok((taker, place))
     }
@@ -390,38 +409,42 @@ impl Taker {
         // Since when no save could be taken.
         let mut failing: Option<Instant> = None;
         let (mut busy, mut ran, mut looked) = (1.0, self.stopper.ran(), Instant::now());
-        // While the machine stands still its processors' threads work too, but not for it.
-        let mut stood = Duration::ZERO;
+        // While the machine stands still its processors' threads work too, but not for it. While it is braked they don't.
+        let (mut stood, mut braked) = (Duration::ZERO, Duration::ZERO);
         let processors = self.stopper.processors().max(1) as f64;
         loop {
             links.room(last, over);
-            if self.finder.compared >= MUCH {
-                sleep_until(last + pause - AHEAD.min(pause));
-                if self.bell.rings(Instant::now()) {
-                    self.finder.wake(true);
+            let (next, much) = (last + pause, self.finder.compared >= MUCH);
+            let until = if much { next - AHEAD.min(pause) } else { next };
+            if !self.said_all(last + pace.least, until) {
+                if much {
+                    if self.bell.rings(Instant::now()) {
+                        self.finder.wake(true);
+                    }
+                    while Instant::now() < next {
+                        std::hint::spin_loop();
+                    }
                 }
-                while Instant::now() < last + pause {
-                    std::hint::spin_loop();
-                }
-            } else {
-                sleep_until(last + pause);
+                let _ = self.bell.rings(last + pace.most);
             }
-            let _ = self.bell.rings(last + pace.most);
             if over() {
                 self.finder.wake(false);
                 return;
             }
             self.finder.wake(true);
             last = Instant::now();
+            let began = last;
             let was_open = links.is_open();
             let taken = self.take(links, false);
             self.finder.wake(false);
             pause = match taken {
-                Ok(held) => {
+                Ok(taken) => {
                     failing = None;
-                    let (now, before) = (self.stopper.ran(), std::mem::replace(&mut looked, last));
+                    let (held, still) = taken.unzip();
+                    let (now, before) = (self.stopper.ran(), std::mem::replace(&mut looked, began));
                     let stood = std::mem::replace(&mut stood, held.unwrap_or_default());
-                    let went = last.duration_since(before).saturating_sub(stood);
+                    let idle = stood + std::mem::take(&mut braked);
+                    let went = began.duration_since(before).saturating_sub(idle);
                     if !went.is_zero() {
                         let ran = now.saturating_sub(ran).as_secs_f64() / processors;
                         let share = (ran - stood.as_secs_f64()) / went.as_secs_f64();
@@ -431,7 +454,13 @@ impl Taker {
                     match held {
                         // What was said since is the first that has to wait: not for long.
                         Some(_) if was_open && !links.is_open() => pace.least,
-                        Some(held) => pace.after(held, busy),
+                        Some(held) => {
+                            braked = self.brake(links, still.flatten(), over);
+                            if !braked.is_zero() {
+                                last = Instant::now();
+                            }
+                            pace.sooner(pace.after(held, busy), went, self.bytes)
+                        }
                         None => pace.most,
                     }
                 }
@@ -454,10 +483,43 @@ impl Taker {
         }
     }
 
-    /// Takes a save and hands it to the links, and says how long the machine stood still. `None`: it is no time for one, since
-    /// the keepers are asked to forget the machine, or a processor ended, and only the machine's `last` save is left to take. That one is taken even if its state cannot be read:
-    /// nobody goes on from it, but its disks' writes count.
-    fn take(&mut self, links: &Links, last: bool) -> anyhow::Result<Option<Duration>> {
+    /// A machine that changes more than its keepers take in stands still until they have most of it, and for how long it did.
+    /// If it went on its saves would grow and grow, and whoever hears from it would wait for longer and longer behind them.
+    /// `still` holds it since its last save.
+    fn brake(&self, links: &Links, still: Option<Still>, over: impl Fn() -> bool) -> Duration {
+        if still.is_none() && !links.is_heavy() {
+            return Duration::ZERO;
+        }
+        let still = still.unwrap_or_else(|| Still::new(&self.stopper));
+        if still.all {
+            links.lighter(still.since + BRAKED, over);
+        }
+        still.since.elapsed()
+    }
+
+    /// Waits until `until`, or only until the machine has said something and its processors have nothing more to do, but at
+    /// least until `from`: whether that was so. Standing still costs a machine nothing then, and whoever it answered waits.
+    fn said_all(&self, from: Instant, until: Instant) -> bool {
+        sleep_until(from.min(until));
+        while self.bell.rings(until) && Instant::now() < until {
+            let ran = self.stopper.ran();
+            sleep_until((Instant::now() + REST).min(until));
+            if self.stopper.ran() == ran {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Takes a save and hands it to the links, and says how long the machine stood still for it, and what still holds it.
+    /// `None`: it is no time for one, since the keepers are asked to forget the machine, or a processor ended, and only the
+    /// machine's `last` save is left to take. That one is taken even if its state cannot be read: nobody goes on from it, but
+    /// its disks' writes count.
+    fn take(
+        &mut self,
+        links: &Links,
+        last: bool,
+    ) -> anyhow::Result<Option<(Duration, Option<Still>)>> {
         // Until it is handed over.
         let Some((save, _taking)) = links.begins() else {
             return Ok(None);
@@ -467,8 +529,8 @@ impl Taker {
         let mut turn = memory.take();
         let taken = SystemTime::now();
         let began = Instant::now();
-        let going = Going(&self.stopper);
-        if !self.stopper.stop() && !last {
+        let mut still = Still::new(&self.stopper);
+        if !still.all && !last {
             return Ok(None);
         }
         let mut shuts = shut(&self.devices);
@@ -497,9 +559,12 @@ impl Taker {
         // Before a device goes on: what a full copy reads of a disk from now on may be in no save up to this one.
         *turn = save;
         drop(shuts);
-        drop(going);
+        // The machine goes on. One whose last save was too much does not until this one is on its way: while this one is looked
+        // through it would change as much again, and never get out of that.
+        still.since = Instant::now();
+        let still = (!open && self.bytes > links::HEAVY).then_some(still);
         let held = began.elapsed();
-        // The machine goes on, and full copies wait until what they read is what this save leaves.
+        // Full copies wait until what they read is what this save leaves.
         let changes = self.finder.changes();
         drop(turn);
 
@@ -518,17 +583,35 @@ impl Taker {
         let chunks: Vec<&[u8]> = changes.iter().map(|found| &found.chunks[..]).collect();
         let state = state.encode_to_vec();
         let frame = wire::save(save, &head, &state, &heads, &chunks, &writes, &packets);
+        self.bytes = frame.len();
         links.send(save, frame, began, held);
-        Ok(Some(held))
+        Ok(Some((held, still)))
     }
 }
 
-/// Lets the processors go on when it is dropped.
-struct Going<'a>(&'a Stopper);
+/// The machine's processors stand still, until this is dropped.
+struct Still {
+    stopper: Arc<Stopper>,
+    /// Whether all of them do. One whose thread ended does not count: the machine is ending.
+    all: bool,
+    since: Instant,
+}
 
-impl Drop for Going<'_> {
+impl Still {
+    fn new(stopper: &Arc<Stopper>) -> Self {
+        let mut still = Self {
+            stopper: stopper.clone(),
+            all: false,
+            since: Instant::now(),
+        };
+        still.all = stopper.stop();
+        still
+    }
+}
+
+impl Drop for Still {
     fn drop(&mut self) {
-        self.0.go();
+        self.stopper.go();
     }
 }
 

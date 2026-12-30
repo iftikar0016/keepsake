@@ -34,6 +34,14 @@ there() { # there NAME AT: on a server, in the directory with the programs. Only
   for program in virtax-*; do [ ! -e "/usr/local/bin/$program" ] || sudo install -m 755 "$program" /usr/local/bin/; done
   # Control nodes choose another leader sooner than after the usual second, so that a takeover does not wait for one.
   for program in control worker ingress; do sudo sh -c "f=/etc/virtax/$program.toml; [ ! -f \$f ] || sed -i -e '/^elect_after/d' -e '/^\[common\]/a elect_after = 0.1' \$f"; done
+  # The web console stays the released one, which does not know that setting: it reads a copy without it.
+  if systemctl cat virtax-console > /dev/null 2>&1; then
+    sudo cp -p /etc/virtax/control.toml /etc/virtax/console.toml; sudo sed -i '/^elect_after/d' /etc/virtax/console.toml
+    sudo mkdir -p /etc/systemd/system/virtax-console.service.d
+    printf '[Service]\nExecStart=\n%s\n' "$(systemctl cat virtax-console | grep '^ExecStart=.' | tail -n 1 | sed 's#/control\.toml#/console.toml#')" \
+      | sudo tee /etc/systemd/system/virtax-console.service.d/config.conf > /dev/null
+    sudo systemctl daemon-reload; sudo systemctl restart virtax-console
+  fi
   if [ "$1" != - ]; then
     sudo install -m 755 virtax-keeper /usr/local/bin/; sudo install -m 644 virtax-keeper.service /etc/systemd/system/
     echo "KEEPER_ARGS=--name $1 --listen $2:7410 --node-key-in /etc/virtax/worker.toml" | sudo tee /etc/virtax/keeper.env > /dev/null

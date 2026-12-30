@@ -359,7 +359,7 @@ impl Desk<'_> {
         let mut pieces = pieces.peekable();
         let mut outcome = Status::Done;
         while let Some((sector, size, from)) = pieces.next() {
-            while !store.has_room() && !serving.stop.is_set() {
+            while !self.has_room() {
                 store.wait();
                 self.hear()?;
             }
@@ -486,6 +486,31 @@ impl Desk<'_> {
         place
     }
 
+    /// Whether the disk may change more before the next save. If not that save is asked for. A queue that is to stop goes on.
+    fn has_room(&self) -> bool {
+        let Shared {
+            store,
+            bell,
+            through,
+            ..
+        } = &*self.serving.shared;
+        let room = store.has_room(through.on.load(Ordering::SeqCst)) || self.serving.stop.is_set();
+        if !room {
+            bell.ring();
+        }
+        room
+    }
+
+    /// Waits until the next save has room for so much that is read into the machine's memory.
+    fn fills(&self, bytes: usize) -> Result<(), Gone> {
+        while !self.has_room() {
+            self.serving.shared.store.wait();
+            self.serving.step(|_| ())?;
+        }
+        self.serving.shared.store.filled(bytes);
+        Ok(())
+    }
+
     /// Takes in what the volume answered, and asks it for more, while a request waits for something else.
     fn hear(&mut self) -> Result<(), Gone> {
         while let Some(done) = self.ring.done() {
@@ -547,6 +572,7 @@ impl Desk<'_> {
                 if from == Place::Volume {
                     parts.push((part, offset, length));
                 } else {
+                    self.fills(length)?;
                     self.buffer.resize(length, 0);
                     match store.read(from, part, &mut self.buffer) {
                         Ok(()) => {
@@ -645,6 +671,9 @@ impl Desk<'_> {
             self.ring.give_back(done.part);
             return Ok(());
         };
+        if part.kind == IN {
+            self.fills(part.length)?;
+        }
         let (source, at) = (self.ring.memory().clone(), self.ring.data(done.part));
         let well = |reading: &mut Reading| reading.well &= done.well;
         let told = self.part_done(part.reading, well, |reading, lane| {

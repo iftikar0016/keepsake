@@ -231,6 +231,15 @@ impl Server {
 }
 
 fn disk(storage: &Storage, scratch: &Path, kept: Option<(PathBuf, PathBuf)>) -> Disk {
+    ringing(storage, scratch, kept, Bell::default())
+}
+
+fn ringing(
+    storage: &Storage,
+    scratch: &Path,
+    kept: Option<(PathBuf, PathBuf)>,
+    bell: Bell,
+) -> Disk {
     let lease = storage
         .attach(&VolumeName::from(VOLUME), &BlockName::from("data"))
         .unwrap();
@@ -238,7 +247,7 @@ fn disk(storage: &Storage, scratch: &Path, kept: Option<(PathBuf, PathBuf)>) -> 
         scratch: scratch.to_owned(),
         kept,
     };
-    Disk::new(lease, BlockName::from("data"), QUEUES as u16, written).unwrap()
+    Disk::new(lease, BlockName::from("data"), QUEUES as u16, written, bell).unwrap()
 }
 
 // ---- the machine ----
@@ -822,7 +831,9 @@ fn helper(server: &Server, name: &str) -> Child {
 #[test]
 #[ignore = "run by a_vmm_killed_at_any_time_leaves_exact_saves"]
 fn helper_monitor() {
-    let at = PathBuf::from(std::env::var_os("VIRTAX_TRY_KEPT").unwrap());
+    let Some(at) = std::env::var_os("VIRTAX_TRY_KEPT").map(PathBuf::from) else {
+        return; // Not run by that test.
+    };
     let runtime = runtime();
     let storage = Storage::new(&at.join("blocks.sock"), runtime.handle().clone());
     let state = std::fs::read(at.join("state")).ok();
@@ -924,12 +935,17 @@ fn a_vmm_killed_at_any_time_leaves_exact_saves() {
     // At least so often, and on a busy server until it was cut off in the middle of its writing.
     for wait in (0..60).take_while(|round| *round < 12 || !written()) {
         let mut child = helper(&server, "helper_settle");
-        std::thread::sleep(Duration::from_millis(15 + wait * 6));
+        // From before it can have done anything to long after it is done on a quiet server.
+        std::thread::sleep(Duration::from_millis(2 + wait + wait * wait / 8));
         cut += usize::from(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
     }
-    assert!(written() && cut > 0);
+    assert!(
+        written() && cut > 0,
+        "{} sectors written, cut off {cut} times",
+        server.stand_in.written.load(Ordering::SeqCst)
+    );
     let wanted = view(&server, &copy);
     let before: Vec<_> = (0..DISK / SECTOR).map(&wanted).collect();
     assert!(helper(&server, "helper_settle").wait().unwrap().success());
@@ -948,7 +964,9 @@ fn a_vmm_killed_at_any_time_leaves_exact_saves() {
 #[test]
 #[ignore = "run by a_vmm_killed_at_any_time_leaves_exact_saves"]
 fn helper_settle() {
-    let at = PathBuf::from(std::env::var_os("VIRTAX_TRY_KEPT").unwrap());
+    let Some(at) = std::env::var_os("VIRTAX_TRY_KEPT").map(PathBuf::from) else {
+        return; // Not run by that test.
+    };
     let runtime = runtime();
     settle(
         Storage::new(&at.join("blocks.sock"), runtime.handle().clone()),
@@ -980,7 +998,8 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
         .activate(machine.activation(Activated::ByDriver, &[], &[]))
         .unwrap();
     let users = machine.run();
-    let goes_on = |after: &str, for_ms: u64| {
+    // What is in no save yet has only so much room: `saves` is called while it waits.
+    let goes_on = |after: &str, for_ms: u64, saves: &mut dyn FnMut()| {
         let before = machine.done.load(Ordering::SeqCst);
         let done = || machine.done.load(Ordering::SeqCst) - before;
         std::thread::sleep(Duration::from_millis(for_ms));
@@ -992,12 +1011,13 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
                 "after {after} the machine goes on: {} requests",
                 done()
             );
+            saves();
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(!users.iter().any(JoinHandle::is_finished));
     };
     for round in 0..2 {
-        goes_on("its start", 50);
+        goes_on("its start", 50, &mut || ());
         let mut disk = {
             let _still = machine.still.write().unwrap();
             let positions = plain.quiesce().unwrap();
@@ -1032,7 +1052,7 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
         }
         // As long as saves are open the volume has all that the machine was told is written, and so have the saves.
         for _ in 0..15 {
-            goes_on("an open save", 5);
+            goes_on("an open save", 5, &mut || ());
             number += 1;
             let save = save_that(true, &machine, &*kept, number);
             take(&mut copied, &save.writes);
@@ -1066,7 +1086,7 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
             });
         };
         for _ in 0..5 {
-            goes_on("a save", 10);
+            goes_on("a save", 10, &mut || saved(&mut copied));
             saved(&mut copied);
         }
         // The storage server goes away in the middle of it.
@@ -1081,7 +1101,9 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
             std::thread::sleep(Duration::from_millis(10));
             saved(&mut copied);
         }
-        goes_on("the storage server came back", 20);
+        goes_on("the storage server came back", 20, &mut || {
+            saved(&mut copied);
+        });
         saved(&mut copied);
         assert_eq!(
             server.stand_in.written.load(Ordering::SeqCst),
@@ -1109,7 +1131,7 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
                 ahead.join().unwrap().unwrap();
             });
             assert!(server.stand_in.written.load(Ordering::SeqCst) > written);
-            goes_on("it is settled ahead", 30);
+            goes_on("it is settled ahead", 30, &mut || saved(&mut copied));
             saved(&mut copied);
         }
         plain = {
@@ -1131,7 +1153,7 @@ fn a_running_machine_changes_to_the_kept_disk_and_back() {
             plain
         };
     }
-    goes_on("it is kept no more", 50);
+    goes_on("it is kept no more", 50, &mut || ());
     machine.end(users);
     plain.quiesce().unwrap();
     assert_eq!(
@@ -1369,6 +1391,40 @@ fn a_save_has_each_write_once_and_what_the_disk_writes_into_memory_is_marked() {
     drop(closed);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(alone.status(), 0);
+}
+
+/// However much its machine writes and reads, a disk changes only so much for one save. Then it asks for the save, and goes on
+/// after that.
+#[test]
+fn a_disk_changes_only_so_much_for_one_save() {
+    let server = Server::start(false);
+    let bell = Bell::default();
+    let mut disk = ringing(&server.storage(), &server.at("scratch"), None, bell.clone());
+    let machine = Machine::new(None);
+    disk.activate(machine.activation(Activated::ByDriver, &[], &[]))
+        .unwrap();
+    let users = machine.run();
+    let kept = disk.kept().unwrap();
+    save(&machine, &*kept, 1);
+    let mut before = 0;
+    for number in 2..8 {
+        let _ = bell.answered();
+        assert!(
+            bell.rings(Instant::now() + Duration::from_secs(5)),
+            "it never asked for save {number}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let done = machine.done.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(done, machine.done.load(Ordering::SeqCst), "it went on");
+        assert!(done > before, "it goes on after a save");
+        before = done;
+        let writes = save(&machine, &*kept, number).writes;
+        let bytes: usize = writes.iter().map(|write| write.data.len()).sum();
+        let most = store::CHANGES_MOST + QUEUES * (MOST * SECTOR) as usize;
+        assert!(bytes > 0 && bytes <= most, "{bytes} bytes in a save");
+    }
+    machine.end(users);
 }
 
 /// A reboot: the same disk serves another memory, and what was written before and not sealed is in the next save.

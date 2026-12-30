@@ -387,7 +387,9 @@ message GoesOn {
 }
 
 message Pace {
-  // The least and the most time between two saves, in microseconds.
+  // The least and the most time between two saves, in microseconds. As soon as
+  // the least is over, a machine that said something and has nothing more to do
+  // is saved.
   uint32 least_us = 1;
   uint32 most_us = 2;
   // At most how many thousandths of the time the machine may stand still.

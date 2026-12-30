@@ -277,7 +277,9 @@ mod tests {
     #[ignore = "needs virtax's host module"]
     fn a_memory_that_is_open_is_never_another_of_its_name() {
         const SIZE: u64 = 16 << 20;
-        let control = Control::open().expect("the host module");
+        let Ok(control) = Control::open() else {
+            return crate::lacking::lacks("virtax's host module is not loaded");
+        };
         let named = |what: &str| format!("virtax-try-{what}-{}", std::process::id());
         let region = |what: &str| {
             let own = MemoryLayerName::try_from(named(what)).unwrap();

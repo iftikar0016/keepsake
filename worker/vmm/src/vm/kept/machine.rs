@@ -58,6 +58,7 @@ fn disks(
     storage: &Storage,
     shape: &Shape,
     claim: &Claim,
+    bell: &Bell,
 ) -> anyhow::Result<Vec<(Label, Box<dyn Backend>)>> {
     let open = |number: usize, block: &Block| -> anyhow::Result<(Label, Box<dyn Backend>)> {
         let queues = shape
@@ -74,6 +75,7 @@ fn disks(
                 scratch: scratch(kept, number)?,
                 kept: Some(claim.disk(number)),
             },
+            bell.clone(),
         )
         .with_context(|| format!("cannot go on with the block {}", block.name))?;
         Ok((block_label(block), Box::new(disk)))
@@ -234,12 +236,14 @@ impl Vm {
         fits_here(&state, shape.room.cpus)?;
         let kept = setup.fittings.kept.as_ref();
         let kept = kept.context("nothing says how the machine is protected")?;
-        let mut kit = Kit {
-            devices: disks(setup.machine, kept, setup.storage, &shape, claim)?,
+        let bell = Bell::default();
+        let mut devices = disks(setup.machine, kept, setup.storage, &shape, claim, &bell)?;
+        devices.extend(nets(setup.machine, setup.fittings, &shape, &bell)?);
+        let kit = Kit {
+            bell,
+            devices,
             ..Kit::default()
         };
-        let nets = nets(setup.machine, setup.fittings, &shape, &kit.bell)?;
-        kit.devices.extend(nets);
         let holds = setup.memory.keeps_contents();
         let mut built = Built::make(setup, shape, false, kit)?;
         if holds && claim.after_a_try {
@@ -260,7 +264,8 @@ impl Vm {
         bytes: u64,
     ) -> anyhow::Result<Self> {
         standing.steps = Steps::new();
-        let disks = disks(&standing.machine, kept, storage, &standing.shape, claim)?;
+        let (machine, bell) = (&standing.machine, &standing.bell);
+        let disks = disks(machine, kept, storage, &standing.shape, claim, bell)?;
         for (label, disk) in disks {
             standing.maker.add(label, disk)?;
         }
@@ -406,6 +411,7 @@ impl Vm {
                         scratch: scratch.clone(),
                         kept: None,
                     },
+                    self.bell.clone(),
                 )?))
             })?;
         }
