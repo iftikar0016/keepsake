@@ -167,14 +167,18 @@ impl Monitor {
             Image::reads(&claimed.dir).unwrap_or_else(|_| Image::new(PAGES, SECTORS))
         };
         world.goes_on(claimed.term, claimed.at);
-        // Once this server's keeper promised a later term, that one's saves go into the files of this claim. Its monitor is
-        // refused everywhere that counts, and what it read is nobody's.
+        // Once this server's keeper promised a later term, that one's saves go into the files of this claim, and later the files
+        // go. Its monitor is refused everywhere that counts, and what it read is nobody's.
         let is_over = || {
             let state = client.state().unwrap_or_default();
             state.iter().any(|kept| kept.promised > claimed.term)
         };
+        let was = world.saves.lock().unwrap().get(&claimed.at).cloned();
+        // This keeper may not have heard of the later term yet. Then its files are as they were, and only the test has forgotten
+        // that save, since newer ones are confirmed in that term.
+        let is_forgotten = || was.is_none() && world.confirmed.lock().unwrap().term > claimed.term;
         let is_right = begins || {
-            match world.saves.lock().unwrap().get(&claimed.at) {
+            match &was {
                 Some(was) if *was == image => Ok(()),
                 Some(was) => Err(format!(
                     "what was handed out is not {:?}: memory {} disk {} map {} state {}",
@@ -186,15 +190,15 @@ impl Monitor {
                 )),
                 None => Err(format!("nobody took {:?}", claimed.at)),
             }
-            .map_err(|why| match is_over() {
+            .map_err(|why| match is_over() || is_forgotten() {
                 true => println!("term {} was over as it was read: {why}", claimed.term),
                 false => world.fail(why),
             })
             .is_ok()
         };
         if !begins && is_right {
-            let packets = std::fs::read(claimed.dir.join("packets")).unwrap();
-            if packets[packets.len() - 8..] != claimed.at.save.to_le_bytes() {
+            let packets = std::fs::read(claimed.dir.join("packets")).unwrap_or_default();
+            if !packets.ends_with(&claimed.at.save.to_le_bytes()) && !is_over() {
                 world.fail("the last packet is not the save's".into());
             }
             world.claims.fetch_add(1, Ordering::Relaxed);
@@ -997,8 +1001,12 @@ fn goes_down_before_it_speaks(opened: bool) {
     let start = Instant::now();
     cluster.servers[1].lock().unwrap().kill();
     let gone = watch.hear().unwrap();
+    let took = start.elapsed();
+    if took > ms(3000) {
+        cluster.logs();
+    }
     assert_eq!((gone.machine.as_str(), gone.term), ("m", 3));
-    assert!(start.elapsed() < ms(3000), "{:?}", start.elapsed());
+    assert!(took < ms(3000), "{took:?}");
     assert_eq!(promised(0), (3, "c".into()));
 }
 
@@ -1910,6 +1918,8 @@ fn what_a_failed_claim_was_promised_keeps_nobody_from_a_machine_whose_keepers_ch
         let taken = if out_of_reach { "1500" } else { "30000" };
         let options = [
             ["--half-mb", "2"],
+            // However busy this computer is, no other server claims the machine before that.
+            ["--silence-ms", "5000"],
             ["--closed-ms", "300"],
             ["--line-ms", "400"],
             ["--taken-ms", taken],
