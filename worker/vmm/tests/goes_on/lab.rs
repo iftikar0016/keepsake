@@ -481,6 +481,9 @@ struct Lab {
     three: [usize; 3],
     change: Option<Change>,
     away: Option<usize>,
+    /// Whether the keeper of each server has all of the machine, or could have it again after a cut. Not with a new disk, nor
+    /// before a full copy is whole.
+    has_it: [bool; SERVERS],
     /// The last term that was given while both threes counted.
     both: Option<u64>,
     /// Those that are no keepers any more, or never became one, and are to forget what they have.
@@ -534,6 +537,8 @@ impl Lab {
         let mut trial = Try::new(96 << 20);
         // Nobody waits for a retransmission longer than for the machine.
         std::fs::write("/proc/sys/net/ipv4/tcp_rto_max_ms", "1000").unwrap();
+        // How long the machine may be away is for the lab to say, not for this kernel.
+        std::fs::write("/proc/sys/net/ipv4/tcp_retries2", "100").unwrap();
         assert!(ip(&format!(
             "neigh replace 10.98.0.2 lladdr 02:00:0a:62:00:02 dev {BRIDGE} nud permanent"
         )));
@@ -610,6 +615,7 @@ impl Lab {
             three: [0, 1, 2],
             change: None,
             away: None,
+            has_it: [true, true, true, false],
             both: None,
             leaves: Vec::new(),
             says_gone,
@@ -853,8 +859,10 @@ impl Lab {
             }
             _ if !lock(&self.held[on]).up => self.falls(on),
             &mut Stage::KeeperStarts(since) => {
-                if self.trial.keeper(on).state().is_ok() {
+                if let Ok(kept) = self.trial.keeper(on).state() {
                     self.stages[on] = Stage::Up;
+                    // It says itself what a cut left of it.
+                    self.has_it[on] = kept.iter().any(|it| it.whole);
                     self.says(format_args!(
                         "keeper {on} answers after {:?}",
                         since.elapsed()
@@ -1148,13 +1156,18 @@ impl Lab {
         two(&self.three) || self.change.as_ref().is_some_and(|it| two(&self.next(it)))
     }
 
-    /// Whether the others are enough, whichever of the threes count, once they are back from a cut.
+    /// Whether the others are enough, by both threes once both may count, as soon as they are back from a cut.
     fn can_do_without(&self, on: usize) -> bool {
         let two = |of: [usize; 3]| {
-            let there = |it: &&usize| **it != on && !matches!(self.stages[**it], Stage::Gone(_));
+            let there = |it: &&usize| **it != on && self.has_it[**it];
             of.iter().filter(there).count() >= 2
         };
-        two(self.three) && self.change.as_ref().is_none_or(|it| two(self.next(it)))
+        let both = |it: &Change| matches!(it.step, Some(Event::Both | Event::Alone));
+        two(self.three)
+            && self
+                .change
+                .as_ref()
+                .is_none_or(|it| !both(it) || two(self.next(it)))
     }
 
     /// The three that are to keep the machine.
@@ -1251,6 +1264,7 @@ impl Lab {
 
     /// Everything of one server is cut, and its disk is gone.
     fn loses(&mut self, on: usize) -> JoinHandle<()> {
+        self.has_it[on] = false;
         let strike = Strike {
             at: Event::Any,
             after: Duration::ZERO,
@@ -1285,6 +1299,12 @@ impl Lab {
         let Some(kept) = kept.filter(|it| it.term == term && !it.keepers.is_empty()) else {
             return Ok(());
         };
+        for on in self.numbers(kept.copying.iter().cloned()) {
+            self.has_it[on] = false;
+        }
+        for on in self.numbers(kept.follow.iter().cloned()) {
+            self.has_it[on] = matches!(self.stages[on], Stage::Up) || self.has_it[on];
+        }
         let now = self.numbers(kept.keepers.iter().cloned());
         let next = self.change.as_ref().map(|it| self.next(it));
         if now != BTreeSet::from(self.three) {
@@ -1436,6 +1456,7 @@ impl Lab {
         }
         for on in left {
             self.leaves.retain(|(of, _)| *of != on);
+            self.has_it[on] = false;
             self.says(format_args!("{on} keeps nothing of it any more"));
         }
     }
