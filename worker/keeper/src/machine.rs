@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use crate::disk::{Blocks, Place, is_full};
 use crate::rules::{self, Opens};
 use crate::store::{
-    Bygone, Files, Frame, Free, Journal, Known, Moment, Order, Settling, Shape, Shown, Store,
+    About, Bygone, Files, Frame, Free, Journal, Known, Moment, Order, Settling, Shape, Shown, Store,
 };
 use crate::wire::{Ask, At, HEAD, Head, Kept, Kind, Open, Opened, Piece, Refused, Set, said, says};
 
@@ -329,9 +329,7 @@ pub struct Machine {
     pub claiming: AtomicBool,
     /// Somebody looks whether the server that it was promised to is still there.
     pub looking: AtomicBool,
-    /// No claim for silence before this time: the last one failed.
-    pub not_before: AtomicU64,
-    /// Why it did, or why its monitor is not heard, as it was said last.
+    /// Why the last claim failed, or why its monitor is not heard, as it was said last.
     why_not: Mutex<String>,
     /// When it was given up, or tried again last.
     failed: AtomicU64,
@@ -361,6 +359,14 @@ pub struct Given {
     pub newest: Option<At>,
     pub forgotten: Option<At>,
     pub keepers: Set,
+}
+
+fn given(held: &Held, about: About) -> Given {
+    Given {
+        newest: rules::has_to_go_on_from(held.newest, held.open),
+        forgotten: about.forgotten,
+        keepers: about.keepers,
+    }
 }
 
 /// What a machine is forgotten at when the worker says so: nothing can be newer. The worker speaks for the cluster, and has
@@ -428,7 +434,6 @@ impl Machine {
             claim: Mutex::new(()),
             claiming: AtomicBool::new(false),
             looking: AtomicBool::new(false),
-            not_before: AtomicU64::new(0),
             why_not: Mutex::default(),
             failed: AtomicU64::new(0),
             full: AtomicBool::new(false),
@@ -504,7 +509,7 @@ impl Machine {
         }
     }
 
-    fn change(&self, held: &mut Held, change: impl FnOnce(&mut crate::store::About)) -> Result<()> {
+    fn change(&self, held: &mut Held, change: impl FnOnce(&mut About)) -> Result<()> {
         self.known.change(change).map_err(|error| {
             // On a full disk what was promised before still stands, and is there.
             if is_full(&error) {
@@ -680,8 +685,54 @@ impl Machine {
         knows: (u64, u64),
         wanted: For<'_>,
     ) -> Result<Given, NotPromised> {
-        let no = |why: String| Err(NotPromised::No(why));
         let mut held = lock(&self.held);
+        let about = self.may_promise(&held, term, to, knows, wanted)?;
+        self.change(&mut held, |about| {
+            about.term = term;
+            to.clone_into(&mut about.to);
+            about.ended = false;
+        })
+        .map_err(|error| NotPromised::No(format!("{error:#}")))?;
+        if let Some(mut before) = held.connection.take() {
+            let refused = Refused {
+                why: format!("term {term} was promised to {to}"),
+                term,
+                to: to.to_owned(),
+            };
+            let _ = before.stream.write_all(&says(Kind::Refused, 0, &refused));
+            let _ = before.stream.shutdown(Shutdown::Both);
+        }
+        held.claimed = None;
+        held.is_turn_of(to, &about.to);
+        held.since = Since::Promised(held.turn.from);
+        held.missed = None;
+        // Somebody goes on from what is here, soon.
+        self.pace.hurry(Duration::from_secs(1));
+        Ok(given(&held, about))
+    }
+
+    /// What it would say if it were to promise that. Nothing changes.
+    pub fn would_promise(
+        &self,
+        term: u64,
+        to: &str,
+        knows: (u64, u64),
+        wanted: For<'_>,
+    ) -> Result<Given, NotPromised> {
+        let held = lock(&self.held);
+        let about = self.may_promise(&held, term, to, knows, wanted)?;
+        Ok(given(&held, about))
+    }
+
+    fn may_promise(
+        &self,
+        held: &Held,
+        term: u64,
+        to: &str,
+        knows: (u64, u64),
+        wanted: For<'_>,
+    ) -> Result<About, NotPromised> {
+        let no = |why: String| Err(NotPromised::No(why));
         let lost = held
             .damaged
             .as_ref()
@@ -721,32 +772,7 @@ impl Machine {
         if !rules::may_ask(&about.keepers, to, knows) {
             return no(format!("{to} is no keeper of this machine any more"));
         }
-        self.change(&mut held, |about| {
-            about.term = term;
-            to.clone_into(&mut about.to);
-            about.ended = false;
-        })
-        .map_err(|error| NotPromised::No(format!("{error:#}")))?;
-        if let Some(mut before) = held.connection.take() {
-            let refused = Refused {
-                why: format!("term {term} was promised to {to}"),
-                term,
-                to: to.to_owned(),
-            };
-            let _ = before.stream.write_all(&says(Kind::Refused, 0, &refused));
-            let _ = before.stream.shutdown(Shutdown::Both);
-        }
-        held.claimed = None;
-        held.is_turn_of(to, &about.to);
-        held.since = Since::Promised(held.turn.from);
-        held.missed = None;
-        // Somebody goes on from what is here, soon.
-        self.pace.hurry(Duration::from_secs(1));
-        Ok(Given {
-            newest: rules::has_to_go_on_from(held.newest, held.open),
-            forgotten: about.forgotten,
-            keepers: about.keepers,
-        })
+        Ok(about)
     }
 
     fn may_write(&self, held: &Held, from: From) -> Result<()> {
@@ -1120,7 +1146,7 @@ impl Machine {
         if let Some(gone) = held.gone() {
             until = until.min(after(gone, times.silence));
         }
-        (now() >= until.max(self.not_before.load(Ordering::Acquire))).then_some(about.to)
+        (now() >= until).then_some(about.to)
     }
 
     /// Whether a machine that was given up may be read back now. Its threads are done then, and nothing is made or removed in its
@@ -1203,7 +1229,7 @@ impl Machine {
     }
 
     /// Nothing that is kept counts any more, and that is written down with the `change`.
-    fn empties(&self, change: impl FnOnce(&mut crate::store::About)) -> std::io::Result<()> {
+    fn empties(&self, change: impl FnOnce(&mut About)) -> std::io::Result<()> {
         // The threads may still be writing down how far the files are. That has to be over first.
         self.pace.hurry(Duration::from_hours(1));
         lock(&self.orders).take();

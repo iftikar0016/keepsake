@@ -316,6 +316,9 @@ pub enum Ask {
         /// Of which date the keepers are that the one who asks knows: term and number of its `Set`.
         #[serde(default)]
         knows: (u64, u64),
+        /// Whether it would promise that. It says the same as if it did, and nothing changes.
+        #[serde(default)]
+        only_asks: bool,
     },
     /// From a monitor that ends being protected, on a connection of its own, and between keepers: everything the machine
     /// wrote up to the save `at` is in its volumes, flushed. For a monitor that is its last save, in its own term: a keeper
@@ -1250,6 +1253,7 @@ mod tests {
             begin: false,
             silent: true,
             knows: (3, 1),
+            only_asks: false,
         };
         let bytes = says(Kind::Ask, 0, &ask);
         assert_eq!(said::<Ask>(&bytes[HEAD..]).unwrap(), ask);
