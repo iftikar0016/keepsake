@@ -161,7 +161,8 @@ pub struct Worker {
 pub struct Holding {
     /// The disks it holds and has not let go, but one it said lost, which does not hold its drain.
     pub disks: Vec<crate::ids::DiskId>,
-    /// The machines moved from it that are still on their way.
+    /// The machines moved from it that are still on their way, and the protected ones whose copy it still has while another
+    /// worker gets one in its place.
     pub arriving: Vec<crate::ids::MachineId>,
 }
 

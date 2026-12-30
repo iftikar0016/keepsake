@@ -72,6 +72,20 @@ pub(in crate::apply) fn drains(state: &mut State, worker: &str) {
     }
 }
 
+/// The machines of which `worker`, which is being drained, has a copy that another one gets in its place, now or next. Where no
+/// worker has room for it nobody waits.
+pub(in crate::apply) fn leaving<'s>(
+    state: &'s State,
+    worker: &str,
+) -> impl Iterator<Item = &'s proto::Placed> + use<'s> {
+    let worker = worker.to_owned();
+    state.table::<Machines>().in_order().filter(move |machine| {
+        machine.phase() == Phase::Running
+            && !lacks_another(machine)
+            && to_drain(state, machine).any(|keeper| *keeper == worker)
+    })
+}
+
 /// Those that keep `machine` for another worker, and are being drained.
 fn to_drain<'s>(
     state: &'s State,

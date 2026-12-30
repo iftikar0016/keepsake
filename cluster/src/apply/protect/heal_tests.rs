@@ -75,6 +75,8 @@ fn without_a_worker_that_can_take_its_place_a_keeper_is_exchanged_once_there_is_
     let drain = |node: &str| Change::Drain(proto::DrainNode { node: node.into() });
     let mut drained = state.clone();
     done(&mut drained, drain("w3"));
+    let of = |state: &State| worker_at(state, "w3").unwrap().membership();
+    assert_eq!(of(&drained), proto::Membership::Drained, "in vain");
     done(&mut drained, says("w1", 5, with(1, &[], |_| ())));
     assert_eq!(changing(&drained), (Some("w3".into()), None));
 
@@ -100,7 +102,8 @@ fn without_a_worker_that_can_take_its_place_a_keeper_is_exchanged_once_there_is_
     assert_eq!(changing(&other), some("w3", "w8"));
 }
 
-/// A machine that is handed over leaves its worker as one of its keepers. That one is drained: it is to go too.
+/// A machine that is handed over leaves its worker as one of its keepers. That one is drained: it is to go too, and is needed
+/// until then.
 #[test]
 fn a_machine_that_left_a_drained_worker_gets_another_keeper_in_its_place() {
     let mut state = protected_now();
@@ -110,6 +113,13 @@ fn a_machine_that_left_a_drained_worker_gets_another_keeper_in_its_place() {
     done(&mut state, over("w1", "w2", 2));
     done(&mut state, says("w2", 5, with(2, &[], |_| ())));
     assert_eq!(changing(&state), some("w1", "w4"));
+    assert_eq!(holding(&state, "w1").unwrap().arriving, ["m1"]);
+    let now = with(2, &[], |said| {
+        said.keepers = ["w4", "w2", "w3"].map(String::from).to_vec();
+    });
+    done(&mut state, says("w2", 6, now));
+    let of = worker_at(&state, "w1").unwrap().membership();
+    assert_eq!(of, proto::Membership::Drained);
 }
 
 #[test]

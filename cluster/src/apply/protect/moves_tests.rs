@@ -79,12 +79,19 @@ fn a_protected_machine_moves_to_another_of_its_keepers_and_its_worker_waits_unti
     let mut ran = state.clone();
     done(&mut ran, says("w3", 1, whole(2)));
     assert_eq!(keeping(&ran).handed_from, "");
+    // It has a copy still, until the fourth worker has one in its place.
+    assert_eq!(holding(&ran, "w1").unwrap().arriving, ["m1"]);
+    let Reported::Protected(mut said) = whole(2) else {
+        unreachable!()
+    };
+    said.keepers = ["w4", "w2", "w3"].map(String::from).to_vec();
+    done(&mut ran, says("w3", 2, Reported::Protected(said)));
     assert_eq!(membership(&ran, "w1"), proto::Membership::Drained);
 
     // The worker it went to dies before it runs it: a third one takes it over.
     done(&mut state, over("w3", "w2", 2));
     assert_eq!(m1(&state).on.as_deref(), Some("w2"));
-    assert_eq!(membership(&state, "w1"), proto::Membership::Drained);
+    assert_eq!(membership(&state, "w1"), proto::Membership::Draining);
 }
 
 #[test]
