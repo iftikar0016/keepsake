@@ -16,9 +16,9 @@ This is a fork of [virtax](https://github.com/boxd-sh/virtax) 0.1.26 with one ne
 
 | What happened to three servers with two busy machines on them | Rounds | Callers heard nothing for | Forgotten |
 |---|---|---|---|
-| The monitor of a machine is killed with `kill -9` | TODO | TODO | 0 |
-| The server a machine runs on goes down, without a shutdown | TODO | TODO | 0 |
-| All three servers go down in the same instant | TODO | until they had booted, about 55 s | 0 |
+| The monitor of a machine is killed with `kill -9` | 12 | 0.4 s, at most 0.6 s | 0 |
+| The server a machine runs on goes down, without a shutdown | 36 | 0.45 s, at most 0.8 s | 0 |
+| All three servers go down in the same instant | 18 | until two had booted: 41 s, at most 58 s | 0 |
 
 One of the machines has its state in memory alone, the other is a Postgres with one transaction left open through it all. Two programs outside [hold them to every answer they ever gave](#how-it-was-tested). Without protection a machine survives none of the three. When its monitor is killed it stays stopped. When its server goes down it [waits until that server is back](https://docs.virtax.dev/setup/worker-failure), and starts anew from its disk: what it had in memory is gone, and so are its callers' connections.
 
@@ -63,18 +63,31 @@ The same path is taken whatever failed. The worker finds a machine that should r
 
 ## How it was tested
 
-**On three real servers, crashed for real.** Three cloud servers run virtax, a fourth has the pool and the public addresses, and a fifth, outside, talks to the machines and judges. A crash is `echo b > /proc/sysrq-trigger`: the kernel starts again at once, with no shutdown and nothing written that was not written yet. For "all three" it is done on all of them within the same millisecond. A round counts only if what was to go down did go down. The scripts are in [`proof/`](proof), and every round is a line in [`proof/results/`](proof/results).
+**On three servers, crashed for real.** Three cloud servers, virtual machines themselves, run virtax. A fourth has the pool and the public addresses, and a fifth, outside, talks to the machines and judges. A crash is `echo b > /proc/sysrq-trigger`: the kernel starts again at once, with no shutdown and nothing written that was not written yet. For "all three" it is done on all of them within the same millisecond. A round counts only if what was to go down did go down. The scripts are in [`proof/`](proof), and every round is a line in [`proof/results/`](proof/results).
 
 Two judges keep account of all the machines ever said, and compare:
 
 - [`customer.py`](proof/customer.py) holds 20 connections to [`teller.py`](proof/teller.py), a program whose state is nowhere but in its memory. Each question depends on every answer before it. So a step taken back, a wrong answer, a restart, a closed connection and a silent one are all noticed. Two more connections only listen.
 - [`bank.py`](proof/bank.py) moves money in a Postgres over 8 connections, and in the end looks for every commit it was told of. One transaction is opened before the crash and committed after it.
 
-**With other machines.** The same was done with a Debian that boots by its own firmware and knows nothing of virtax, and with a Postgres on four processors, 3 GB of memory and two disks: TODO rounds of every kind. That found the worst fault of all: a machine that wrote a gigabyte at once, as that Debian's firmware does when it starts, was silent to its keepers for a second and taken for dead, just as its protection began.
+The last build went through 84 rounds in a row, and every one went well:
 
-**On disks that forget.** A cloud server's disk never loses what was written and not flushed, a real one may. So the servers' state was put on a disk that does ([`strict-disk.sh`](proof/strict-disk.sh)): TODO power cuts of all servers, all well. The control: with a disk under the keepers that says it flushed and did not, the judges fail the round, as they have to.
+| | Rounds | Callers heard nothing for: half of the rounds | At most |
+|---|---|---|---|
+| The monitor is killed | 12 | 0.4 s | 0.55 s |
+| The monitor freezes for 4 s and wakes again | 6 | 0.39 s | 0.44 s |
+| Its server is cut off from the other two for 12 s, and lives on | 6 | 0.36 s | 0.52 s |
+| Its server goes down | 36 | 0.45 s | 0.78 s |
+| Its server goes down, and then the next one | 6 | 31 s | 42 s |
+| All three servers go down at once | 18 | 41 s | 58 s |
 
-**Page by page.** After a power cut under load, before any machine goes on, what the three keepers have of it is compared: memory, state and disk ([`compare.sh`](proof/compare.sh)). TODO rounds, not one page different.
+With two servers gone a machine waits until one of them has booted again. In these rounds the judges checked 10.2 million answers and 586,381 commits. None was forgotten, none was wrong, and no connection closed.
+
+**With other machines.** The same was done with a Debian that boots by its own firmware and knows nothing of virtax, and with a Postgres on four processors, 3 GB of memory and two disks: 8 rounds, of every kind but one. That found the worst fault of all: a machine that wrote a gigabyte at once, as that Debian's firmware does when it starts, was silent to its keepers for a second and taken for dead, just as its protection began.
+
+**On disks that forget.** A cloud server's disk never loses what was written and not flushed, a real one may. So the servers' state was put on a disk that does ([`strict-disk.sh`](proof/strict-disk.sh)): 7 power cuts of all three servers, all well. The control: with a disk under the keepers that says it flushed and did not, the judges fail the round, as they have to.
+
+**Page by page.** After a power cut under load, before any machine goes on, what the three keepers have of it is compared: memory, state and disk ([`compare.sh`](proof/compare.sh)). 6 rounds, not one page different.
 
 **Every order of events.** What a keeper does with a message is decided by [a few small functions](worker/keeper/src/rules.rs). [A model](worker/keeper/src/rules/model.rs) runs them through every order in which three keepers, monitors, claims, lost and late messages and crashes can meet: 13.4 million states. Twelve mistakes are put in on purpose, one at a time, and each is found.
 
@@ -108,6 +121,7 @@ Our servers are virtual machines themselves (4 processors each, a network disk),
 - **It needs three servers, and two of them to go on.** With one left, a machine waits until a second is back. If the disks of two are lost for good, so are its saves.
 - **Connections a machine opened itself to the outside are lost** when another server goes on with it: they left under the old server's address. Those that callers opened to it stay.
 - **A connection opened in the last 100 ms before a crash may be unknown to the other servers.** A caller who only listens on it hears nothing until it says something itself.
+- **If the server with the public addresses loses its power as well**, the machines go on, and so does everybody who asks them something. Who only listens hears nothing until it says something itself, since virtax's ingress node forgot the connection.
 - **`vx machine exec` and logs being followed end** when another server goes on, and have to be asked for again.
 - **While it is protected, a machine cannot be paused, hibernated, captured, moved or resized, and no disk can be plugged or copied.** `vx machine unprotect` first. Space its files give up is only returned to the pool afterwards.
 - **A server that dies while a machine is being stopped or unprotected** makes that machine wait until the server is back.
