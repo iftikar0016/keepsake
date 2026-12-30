@@ -48,8 +48,8 @@ pub struct Times {
     pub line: Duration,
     /// The connection was closed without a last word: the machine's own server may start its monitor again.
     pub closed: Duration,
-    /// The machine was promised to a server whose monitor has not spoken yet. If that server cannot be reached any more, it is
-    /// taken for dead after `silence`, as any other.
+    /// The machine was promised to a server whose monitor has not spoken yet, and its [`Turn`] is the first one. If that
+    /// server cannot be reached any more, it is taken for dead after `silence`, as any other.
     pub taken: Duration,
     /// This keeper just started, and the others may have too: a monitor that lives is back with them long before that. If all
     /// servers were down, whichever is back goes on with the machine: its own may take longer.
@@ -198,6 +198,26 @@ pub struct Claimed {
     pub was: Option<String>,
 }
 
+/// How often a turn is doubled at the most.
+const DOUBLED: u32 = 3;
+
+/// The server that the machine was promised to has some time to get a monitor to speak. Then it is another one's turn.
+#[derive(Debug, Clone, Copy, Default)]
+struct Turn {
+    /// Since the first promise to that server. If it claims the machine again and again it cannot start it, and keeps nobody
+    /// who can from it for any longer.
+    from: u64,
+    /// How many there were since a monitor spoke. Each is twice as long as the one before: where servers have much to do, all of
+    /// them may need longer than `taken`, and would take the machine from each other for ever.
+    number: u32,
+}
+
+impl Turn {
+    fn lasts(self, times: &Times) -> Duration {
+        times.taken * (1 << self.number.saturating_sub(1).min(DOUBLED))
+    }
+}
+
 struct Held {
     newest: Option<At>,
     /// That one is open: nobody goes on from it.
@@ -213,6 +233,7 @@ struct Held {
     /// This server's worker was answered with that one.
     given: bool,
     since: Since,
+    turn: Turn,
     /// Since when the server whose monitor has not spoken yet cannot be reached, and how often that was tried.
     missed: Option<(u64, u32)>,
     damaged: Option<String>,
@@ -224,6 +245,16 @@ struct Held {
 }
 
 impl Held {
+    /// The machine, promised to the server `was` before, is promised to `to`, or a monitor opens it from there.
+    fn is_turn_of(&mut self, to: &str, was: &str) {
+        if self.turn.number == 0 || to != was {
+            self.turn = Turn {
+                from: now(),
+                number: self.turn.number + 1,
+            };
+        }
+    }
+
     /// Since when this waits for the first word of a monitor, which was `heard` last as it opened the machine.
     fn waits(&self, heard: u64) -> Option<u64> {
         match self.since {
@@ -385,6 +416,7 @@ impl Machine {
                 claimed: None,
                 given: false,
                 since: Since::Started(now()),
+                turn: Turn::default(),
                 missed: None,
                 damaged,
                 broken: None,
@@ -562,6 +594,7 @@ impl Machine {
             spoke: false,
         });
         held.claimed = None;
+        held.is_turn_of(&open.on, &about.to);
         held.since = Since::Hearing;
         held.missed = None;
         self.works(false);
@@ -577,7 +610,7 @@ impl Machine {
             held.since = if connection.spoke {
                 Since::Closed(now())
             } else {
-                Since::Promised(now())
+                Since::Promised(held.turn.from)
             };
         }
     }
@@ -589,6 +622,7 @@ impl Machine {
             && connection.number == number
         {
             connection.spoke = true;
+            held.turn = Turn::default();
         }
     }
 
@@ -671,7 +705,7 @@ impl Machine {
             // others, and each of them would keep it waiting for having promised before the other did.
             if let Since::Promised(at) = held.since
                 && about.to != to
-                && since(at) < times.taken
+                && since(at) < held.turn.lasts(times)
                 && held.gone().is_none_or(|at| since(at) < times.silence)
             {
                 return no(format!("it was just promised to {}", about.to));
@@ -703,7 +737,8 @@ impl Machine {
             let _ = before.stream.shutdown(Shutdown::Both);
         }
         held.claimed = None;
-        held.since = Since::Promised(now());
+        held.is_turn_of(to, &about.to);
+        held.since = Since::Promised(held.turn.from);
         held.missed = None;
         // Somebody goes on from what is here, soon.
         self.pace.hurry(Duration::from_secs(1));
@@ -1009,7 +1044,7 @@ impl Machine {
             about.term,
             about.to
         );
-        held.since = Since::Promised(now());
+        held.since = Since::Promised(held.turn.from);
         held.claimed = Some(claimed.clone());
         held.given = false;
         lock(&self.why_not).clear();
@@ -1067,12 +1102,15 @@ impl Machine {
             .position(|name| name == me)?;
         let (since, wait) = match held.since {
             Since::Started(at) => (at, times.started),
-            Since::Promised(at) => (at, times.taken),
+            Since::Promised(at) => (at, held.turn.lasts(times)),
             Since::Closed(at) => (at, times.closed),
             Since::Hearing => {
                 // A monitor that opened and has not spoken is still getting ready.
                 let spoke = held.connection.as_ref().is_some_and(|it| it.spoke);
-                let wait = if spoke { times.silence } else { times.taken };
+                let wait = match spoke {
+                    true => times.silence,
+                    false => held.turn.lasts(times),
+                };
                 (self.heard.load(Ordering::Acquire), wait)
             }
         };
@@ -1223,6 +1261,7 @@ impl Machine {
         held.journal = None;
         held.damaged = None;
         held.followers.clear();
+        held.turn = Turn::default();
         held.since = Since::Promised(now());
         Ok(())
     }

@@ -235,6 +235,7 @@ impl Monitor {
             );
             spawn(move || {
                 while !monitor.over() {
+                    monitor.thaws();
                     if monitor.speaks_to(place) {
                         let _ = monitor.speak(&world, place, &claimed, &name);
                     }
@@ -487,6 +488,12 @@ struct Cluster {
     up: Vec<AtomicBool>,
     monitors: Mutex<Vec<Arc<Monitor>>>,
     claiming: [Mutex<()>; 4],
+    /// The server that has the machine now, as far as virtax's control nodes know.
+    placed: AtomicUsize,
+    /// How many milliseconds a monitor needs to start.
+    slow: AtomicU64,
+    /// Whether one can start there at all.
+    broken: [AtomicBool; 4],
 }
 
 impl Cluster {
@@ -498,6 +505,9 @@ impl Cluster {
             up: (0..4).map(|_| AtomicBool::new(true)).collect(),
             monitors: Mutex::default(),
             claiming: Default::default(),
+            placed: AtomicUsize::new(0),
+            slow: AtomicU64::new(0),
+            broken: Default::default(),
         })
     }
 
@@ -582,13 +592,25 @@ impl Cluster {
     fn run(&self, server: usize) {
         // What one claim hands out goes with the next one of the same server.
         let _one = self.claiming[server].lock().unwrap();
-        let claimed = self
-            .client(server)
-            .claim("m", None, Duration::from_secs(10));
-        let Ok(claimed) = claimed else { return };
-        if !self.up[server].load(Ordering::Acquire) {
-            return;
-        }
+        self.placed.store(server, Ordering::Release);
+        let claimed = loop {
+            let claimed = self
+                .client(server)
+                .claim("m", None, Duration::from_secs(10));
+            let Ok(claimed) = claimed else { return };
+            sleep(ms(self.slow.load(Ordering::Acquire)));
+            if !self.up[server].load(Ordering::Acquire) {
+                return;
+            }
+            if !self.broken[server].load(Ordering::Acquire) {
+                break claimed;
+            }
+            // It tries again for as long as the machine is to run here.
+            sleep(ms(50));
+            if self.placed.load(Ordering::Acquire) != server {
+                return;
+            }
+        };
         let mut monitors = self.monitors.lock().unwrap();
         // This server's own one is dead before the next one starts.
         for monitor in monitors.iter().filter(|monitor| monitor.server == server) {
@@ -645,6 +667,48 @@ impl Cluster {
             sleep(ms(2));
         }
     }
+}
+
+/// The machine's server is lost, and `taken` is how long the others wait for the first one that claimed it.
+fn loses_a(taken: &str, before: impl Fn(&Cluster)) -> (Arc<Cluster>, Root, Duration) {
+    let root = Root::default();
+    let options = [
+        ["--half-mb", "2"],
+        ["--closed-ms", "300"],
+        ["--started-ms", "1000"],
+        ["--taken-ms", taken],
+    ];
+    let cluster = Cluster::new(root.path(), &options.concat());
+    (0..3).for_each(|server| cluster.start(server));
+    cluster.works();
+    cluster.begin("one");
+    cluster.goes_on("the beginning");
+    before(&cluster);
+    cluster.up[0].store(false, Ordering::Release);
+    cluster.servers[0].lock().unwrap().kill();
+    cluster.kill_monitors(0);
+    let time = cluster.goes_on("its server was lost");
+    (cluster, root, time)
+}
+
+/// b, which is first in line, claims it again and again and never gets a monitor to run. It has its turn, and then c has.
+#[test]
+fn a_server_that_cannot_start_it_keeps_nobody_else_from_it() {
+    let (cluster, _root, time) = loses_a("1000", |cluster| {
+        cluster.broken[1].store(true, Ordering::Release);
+    });
+    assert_eq!(cluster.running(), Some(2));
+    assert!(time > ms(1000), "b had its turn: {time:?}");
+    println!("it goes on on c after {time:?}");
+}
+
+/// Each server needs longer to start it than the others wait at first. They do not take it from each other for ever.
+#[test]
+fn servers_that_need_long_to_start_it_get_the_time() {
+    let (_cluster, _root, time) = loses_a("400", |cluster| {
+        cluster.slow.store(1000, Ordering::Release);
+    });
+    println!("it goes on after {time:?}");
 }
 
 /// Garbage, and words with a token that is not the machine's.
