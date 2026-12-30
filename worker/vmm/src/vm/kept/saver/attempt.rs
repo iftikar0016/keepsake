@@ -76,8 +76,9 @@ impl Attempt {
     /// Nothing was asked of the machine yet: it goes on being saved.
     pub fn never_began(&mut self) {
         self.tell(false);
-        // What it did meanwhile it did by itself: the next save has it. If it can't be, this ends as any other attempt.
-        self.over = self.links.counts().is_ok();
+        // What it did meanwhile it did by itself, and any save may have it: one that had to have all of it might never be
+        // taken, with two keepers away. If none can be any more, this ends as any other attempt.
+        self.over = self.links.never_tried();
         self.bell.ring();
     }
 
