@@ -249,9 +249,11 @@ impl Held {
     /// The machine, promised to the server `was` before, is promised to `to`, or a monitor opens it from there.
     fn is_turn_of(&mut self, to: &str, was: &str) {
         if self.turn.number == 0 || to != was {
+            // One that is gone, or came to nothing, had no turn: nobody needs longer for that.
+            let another = u32::from(self.gone().is_none());
             self.turn = Turn {
                 from: now(),
-                number: self.turn.number + 1,
+                number: (self.turn.number + another).max(1),
             };
         }
     }

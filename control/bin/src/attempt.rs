@@ -88,6 +88,8 @@ impl Api {
         let until = Instant::now() + BACK;
         let asked = init::JoinRequest {
             exec: name.to_owned(),
+            // It has had nothing: init forgets a command that ended once all it wrote was told, and this may have to ask twice.
+            had: Some(0),
             ..init::JoinRequest::default()
         };
         while Instant::now() < until {

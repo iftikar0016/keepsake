@@ -169,6 +169,8 @@ struct Talk {
     forgetting: bool,
     /// Whether what the machine does now is an attempt.
     trying: Trying,
+    /// The save that the last attempt counts by.
+    closed: u64,
     /// When each unconfirmed save was taken.
     waiting: VecDeque<Waits>,
     /// When a slow save was last told of.
@@ -363,6 +365,7 @@ impl Links {
                 closing: None,
                 forgetting: false,
                 trying: Trying::Not,
+                closed: 0,
                 waiting: VecDeque::new(),
                 told: None,
                 still: VecDeque::new(),
@@ -550,6 +553,7 @@ impl Links {
                 return;
             }
             talk.trying = Trying::Not;
+            talk.closed = save;
         }
         let after = talk.taken;
         talk.taken = At {
@@ -603,10 +607,15 @@ impl Links {
 
     /// From here on the machine attempts something. Returns the save it goes back to, which may not be confirmed yet.
     pub fn tries(&self) -> anyhow::Result<u64> {
+        let let_go = *lock(&self.let_go);
         // No save is under way.
         let _taking = lock(&self.taking);
         let mut talk = lock(&self.talk);
-        anyhow::ensure!(talk.trying == Trying::Not, MEANWHILE);
+        // Whoever attempted something before asks what became of it until its save is out, and would take this one for that.
+        anyhow::ensure!(
+            talk.trying == Trying::Not && let_go >= talk.closed,
+            MEANWHILE
+        );
         anyhow::ensure!(
             talk.over == Over::Not && !talk.forgetting,
             "the machine ends, or is about to be protected no more"
@@ -637,6 +646,18 @@ impl Links {
         drop(talk);
         self.moved.notify_all();
         Ok(save)
+    }
+
+    /// Nothing was attempted: saves are taken again as if nobody had asked, unless none can be any more. Whether they are.
+    pub fn never_tried(&self) -> bool {
+        let mut talk = lock(&self.talk);
+        if talk.trying == Trying::On {
+            talk.trying = Trying::Not;
+        }
+        let goes_on = talk.trying == Trying::Not;
+        drop(talk);
+        self.moved.notify_all();
+        goes_on
     }
 
     /// The attempt can count no more, unless its save is on its way already: whether it can't. The first reason stays.

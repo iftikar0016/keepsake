@@ -1148,17 +1148,22 @@ impl Keeper {
             before.keepers.stays(me),
             "other keepers have the machine now"
         );
-        let mut above = 0;
+        let (mut above, mut asked) = (0, before.term);
         let mut why = anyhow!("nobody answered");
         for attempt in 0..8 {
             if attempt > 0 {
                 std::thread::sleep(some(Duration::from_millis(20 << attempt.min(3))));
             }
             let about = machine.known.now();
-            if silent && about.term != before.term {
+            // A claim may take long, with a whole copy to fetch: whoever got a later term has the machine by now.
+            if about.to != *me && (about.term > asked || silent && about.term != before.term) {
                 bail!("term {} was promised to {} meanwhile", about.term, about.to);
             }
+            if silent && about.term != before.term {
+                return Err(why);
+            }
             let term = above.max(about.term) + 1;
+            asked = term;
             let was = was.map(str::to_owned);
             match self.try_claim(machine, term, begin, silent, was) {
                 Ok(claimed) => {
@@ -1450,8 +1455,14 @@ impl Keeper {
         // The other one may have answered since.
         let others = &others;
         while let Ok((place, reply)) = answers.try_recv() {
-            if let Ok(Reply::Said(Answer::Promised { newest, .. })) = reply {
-                promised.push((place, newest));
+            match reply {
+                Ok(Reply::Said(Answer::Promised { newest, .. })) => promised.push((place, newest)),
+                // It would refuse the monitor too, which ends then.
+                Ok(Reply::Refused(refused)) => {
+                    let why = anyhow!("{}: {}", others[place].name, refused.why);
+                    return Err(NotClaimed::Higher(refused.term, why));
+                }
+                _ => {}
             }
         }
         if let Some(at) = base {
