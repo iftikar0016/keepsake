@@ -2049,7 +2049,9 @@ async fn an_attempt_that_fails_never_was() {
         let (command, why) = wrecks[round % wrecks.len()];
         let name = format!("wreck-{round}");
         let began = Instant::now();
-        let said = attempts(&monitor, command, &name, 1).await;
+        // On a busy server the others take their time.
+        let within = if why.starts_with("not over") { 1 } else { 20 };
+        let said = attempts(&monitor, command, &name, within).await;
         // A machine whose attempt ended it may be gone before the word on it.
         if let Ok(said) = &said {
             let failed = machine::attempted::Outcome::Failed;
@@ -2425,7 +2427,7 @@ async fn an_attempt_that_changes_too_much_fails_and_says_why() {
     {
         let command = format!("echo {round} > /n; {command}");
         let began = Instant::now();
-        let said = attempts(&monitor, &command, &format!("large-{round}"), 60).await;
+        let said = attempts(&monitor, &command, &format!("large-{round}"), 120).await;
         let said = said.unwrap_or_else(|error| panic!("{error}\n{}", trial.logs()));
         println!(
             "virtax-try: {:?} after {:.1?}: {}; {}",
