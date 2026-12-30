@@ -999,11 +999,21 @@ impl Keeper {
                 again = at + self.options.times.silence.as_millis() as u64;
             }
             last = at;
+            let machines: Vec<_> = lock(&self.machines).values().cloned().collect();
+            for machine in &machines {
+                let awaited = machine.awaited(&self.options.name, &self.options.times);
+                if awaited.is_some() && !machine.looking.swap(true, Ordering::AcqRel) {
+                    let (of, machine) = (self.clone(), machine.clone());
+                    std::thread::spawn(move || {
+                        of.look(&machine);
+                        machine.looking.store(false, Ordering::Release);
+                    });
+                }
+            }
             // Without a worker nobody here would go on with a machine: a claim would only keep the other keeper from it.
             if at < again || self.watching.load(Ordering::Acquire) == 0 {
                 continue;
             }
-            let machines: Vec<_> = lock(&self.machines).values().cloned().collect();
             for machine in machines {
                 if let Some(was) = machine.silent(&self.options.name, &self.options.times)
                     && !machine.claiming.swap(true, Ordering::AcqRel)
@@ -1015,6 +1025,19 @@ impl Keeper {
                     });
                 }
             }
+        }
+    }
+
+    /// Tries to reach the server that a machine was promised to, for as long as no monitor speaks from there: it may have gone
+    /// down in just that moment, and nobody else would say so.
+    fn look(&self, machine: &Machine) {
+        let (me, times) = (&self.options.name, &self.options.times);
+        while let Some(server) = machine.awaited(me, times) {
+            let start = now();
+            // Whatever it says to that, it is there.
+            let answer = question(&self.options.key, &server.at, &Ask::State);
+            machine.looked(&server.name, start, answer.is_ok());
+            std::thread::sleep(times.silence / 2);
         }
     }
 
