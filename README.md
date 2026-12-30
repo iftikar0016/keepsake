@@ -24,7 +24,7 @@ One of the machines has its state in memory alone, the other is a Postgres with 
 
 ## How it works
 
-Up to a few hundred times a second the machine stands still, for about 0.3 ms. Everything it is by then goes to a **keeper** on each of three servers: the memory that changed, its processors and devices, what its disks were told to write. What the machine says to the outside waits until two of the three have that save on their disks.
+Up to several hundred times a second the machine stands still, for about 0.3 ms. Everything it is by then goes to a **keeper** on each of three servers: the memory that changed, its processors and devices, what its disks were told to write. What the machine says to the outside waits until two of the three have that save on their disks.
 
 ![One save: a machine works out an answer, which is held back. It stands still for about 0.3 ms, and runs on. Each of three keepers writes the save down and flushes it. When the second one has it, the answer goes out.](proof/pictures/save.svg)
 
@@ -74,9 +74,9 @@ Two judges keep account of all the machines ever said, and compare:
 
 **Page by page.** After a power cut under load, before any machine goes on, what the three keepers have of it is compared: memory, state and disk ([`compare.sh`](proof/compare.sh)). TODO rounds, not one page different.
 
-**Every order of events.** What a keeper does with a message is decided by [a few small functions](worker/keeper/src/rules.rs). [A model](worker/keeper/src/rules/model.rs) runs them through every order in which three keepers, monitors, claims, lost and late messages and crashes can meet, TODO states. TODO mistakes are put in on purpose, one at a time, and each is found.
+**Every order of events.** What a keeper does with a message is decided by [a few small functions](worker/keeper/src/rules.rs). [A model](worker/keeper/src/rules/model.rs) runs them through every order in which three keepers, monitors, claims, lost and late messages and crashes can meet: 13.4 million states. Twelve mistakes are put in on purpose, one at a time, and each is found.
 
-**Power cuts at every step of writing.** The keeper's journal is cut off at every write and flush, with any part of what was not flushed lost: 10,240 cuts, and what is read back is always exactly one whole save.
+**Power cuts in the middle of writing.** The keeper's files are on a simulated disk whose power goes after any number of writes. Each sector written since the last flush is then found as it was after any of those writes, or before all of them. 10,240 cuts, and what is read back is always exactly one whole save, and none that was confirmed is missing.
 
 **A guest that checks itself.** On one server, the monitor is killed again and again while a small guest watches its own memory, its disk, its clocks and one open connection. After 3,000 saves the copy that stands by was compared with the machine, byte for byte.
 
@@ -84,7 +84,21 @@ Two judges keep account of all the machines ever said, and compare:
 
 ## What it costs
 
-TODO
+Every answer waits until two servers have it. On these servers that is 1.2 ms more, of which 0.7 are the flush of a cloud disk. Whoever asks one small question after the other pays it each time, work inside the machine hardly notices. Measured by [`cost.sh`](proof/cost.sh) from outside, through virtax's ingress; each figure is the middle one of three or four runs:
+
+| | Without protection | Protected |
+|---|---|---|
+| One caller asks `teller.py`, again and again | 3,647 answers a second, 0.28 ms each | 653 a second, 1.5 ms each |
+| Twenty callers do | 12,639 a second, 1.5 ms | 5,813 a second, 3.4 ms |
+| One client moves money in Postgres, five questions for each transaction | 662 a second, 1.5 ms | 113 a second, 8.4 ms |
+| Eight clients do | 1,493 a second, 5.2 ms | 318 a second, 24 ms |
+| `pgbench` inside the machine, eight clients | 1,511 a second | 1,337 a second |
+
+While Postgres vacuums its tables under that load, the longest anybody waited was 0.4 s, or 0.8 s with `vacuum full`. Without protection it is less than 0.1 s.
+
+A protected machine also needs its memory a second time on each of the other two servers, where a copy stands by, and on each keeper's disk its memory, what it wrote, and a journal of 256 MB. So protect what has to survive, not everything.
+
+Our servers are virtual machines themselves (4 processors each, a network disk), where every fault and every exit of a guest costs several times what it does on a real computer. There it should cost less. We had none to measure it on.
 
 ## What it does not do
 
