@@ -67,6 +67,9 @@ static AWAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0)
 /// The name of the attempt init still knows.
 static KEPT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// How often init was asked for that one: its first answer is lost.
+static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn tally(count: &std::sync::atomic::AtomicU32) -> u32 {
     count.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -261,6 +264,16 @@ impl Reach for Fake {
                     "virtax.init.NoSuchExec",
                     &init::NoSuchExec { exec: asked.exec },
                 ));
+            }
+            if attempted {
+                // It ended: init forgets it once a join was told all that it wrote.
+                if asked.had.is_none() {
+                    KEPT.lock().expect("nobody panics with it").clear();
+                }
+                if ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    unfinished.0 = true;
+                    return Err(Status::unavailable("the vmm is gone"));
+                }
             }
             let joined = init::Written {
                 written: Some(init::written::Written::Output(
@@ -692,6 +705,11 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             let said = inside.attempt(attempt(command, Some(5))).await.unwrap();
             assert_eq!(said.into_inner().outcome(), outcome, "{command}");
         }
+        assert_eq!(
+            tally(&ASKED),
+            2,
+            "an answer that is lost is asked for again"
+        );
         assert_eq!(
             tally(&AWAY),
             3,

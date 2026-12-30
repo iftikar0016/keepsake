@@ -1173,6 +1173,37 @@ mod tests {
         assert!(packed > 50 && whole > 5, "{packed} packed, {whole} not");
     }
 
+    /// What is found after some was packed is in the save too, whether it is packed next or not.
+    #[test]
+    fn what_is_found_after_the_packing_is_read_back() {
+        for last_is_packed in [false, true] {
+            let (mut changes, mut all) = (Changes::default(), Vec::new());
+            for part in 0..4_u8 {
+                // More than one block in each.
+                for page in 0..100 {
+                    let head = PageHead {
+                        page: u64::from(part) * 100 + page,
+                        chunks: u64::MAX >> part,
+                    };
+                    let data = vec![part * 50 + page as u8 % 50; head.size()];
+                    changes.heads.push(head);
+                    changes.chunks.extend_from_slice(&data);
+                    all.push((head, data));
+                }
+                if part < 3 || last_is_packed {
+                    changes.pack(0);
+                }
+            }
+            let bytes = save(1, &SaveHead::default(), b"", &[changes], &[], &[]);
+            let read = Save::read(&bytes[HEAD..]).unwrap();
+            let blocks: Vec<_> = read.blocks().map(Result::unwrap).collect();
+            let pages = blocks.iter().flat_map(Block::pages);
+            assert!(pages.eq(all.iter().map(|(head, data)| (*head, &data[..]))));
+            let last = blocks.last().unwrap();
+            assert_eq!(matches!(last.chunks, Cow::Owned(_)), last_is_packed);
+        }
+    }
+
     /// A block that says it holds more than any may, or does not unpack to what its pages have, is refused: never followed, and
     /// never given room for.
     #[test]
