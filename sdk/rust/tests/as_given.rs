@@ -53,6 +53,10 @@ async fn a_length_of_time_finer_than_its_field_counts_in_is_refused_before_anyth
             refused(machine.move_().held_still_at_most(span).wait().await),
             ("held_still_at_most".to_owned(), Given::Span(span))
         );
+        assert_eq!(
+            refused(machine.capture().ago(span).await),
+            ("ago".to_owned(), Given::Span(span))
+        );
     }
     assert!(fake.methods().is_empty(), "{:?}", fake.methods());
 }
@@ -70,6 +74,10 @@ async fn more_than_the_field_holds_is_refused_before_anything_is_sent() {
     assert_eq!(
         refused(machine.move_().held_still_at_most(Duration::MAX).await),
         ("held_still_at_most".to_owned(), Given::Span(Duration::MAX))
+    );
+    assert_eq!(
+        refused(machine.capture().ago(Duration::MAX).await),
+        ("ago".to_owned(), Given::Span(Duration::MAX))
     );
     let mut wide = placed("mch_1", model::Phase::Running);
     if let Some(shape) = wide.shape.as_mut() {

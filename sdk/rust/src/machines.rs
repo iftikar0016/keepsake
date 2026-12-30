@@ -1351,7 +1351,14 @@ pub struct Capture {
     client: Client,
     id: MachineId,
     described: Describing,
-    when: Option<api::capture_request::When>,
+    when: Option<When>,
+}
+
+/// The moment a point is of, where it is not now.
+#[derive(Clone, Copy, Debug)]
+enum When {
+    At(std::time::SystemTime),
+    Ago(Duration),
 }
 
 impl Capture {
@@ -1359,14 +1366,14 @@ impl Capture {
     /// [`Protected::past_from`](crate::Protected::past_from) says. The point is of the last save until then, some milliseconds
     /// before: [`Moment::was`](crate::Moment::was). The machine runs on meanwhile.
     pub fn at(mut self, then: std::time::SystemTime) -> Self {
-        self.when = Some(api::capture_request::When::At(then.into()));
+        self.when = Some(When::At(then));
         self
     }
 
-    /// The same, as it was so long ago by the cluster's clock.
+    /// The same, as it was so long ago by the cluster's clock. In whole milliseconds: a span with a part of a millisecond is
+    /// refused, [`Invalid::NotAsGiven`](crate::Invalid::NotAsGiven), before anything is sent.
     pub fn ago(mut self, ago: Duration) -> Self {
-        let ago = u64::try_from(ago.as_millis()).unwrap_or(u64::MAX);
-        self.when = Some(api::capture_request::When::AgoMs(ago));
+        self.when = Some(When::Ago(ago));
         self
     }
 
@@ -1380,10 +1387,18 @@ impl Capture {
 }
 
 sends!(Capture => Point, |this| {
+    let when = match this.when {
+        None => None,
+        Some(When::At(then)) => Some(api::capture_request::When::At(then.into())),
+        Some(When::Ago(ago)) => {
+            let ago = wire::as_given("ago", Carried::Millis(ago))?;
+            Some(api::capture_request::When::AgoMs(ago))
+        }
+    };
     let request = api::CaptureRequest {
         machine: this.id.into(),
         described: this.described.wire(),
-        when: this.when,
+        when,
     };
     let point = this.client.services.machine.clone().capture(request).await?;
     Point::from_wire(point.into_inner())

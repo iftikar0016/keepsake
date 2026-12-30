@@ -1432,7 +1432,7 @@ async fn exec_passes_bytes_and_exits_as_the_command() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_attempt_says_whether_it_counts_and_exits_so() {
-    let api = serve(5).await;
+    let api = serve(102).await;
     for (command, code, word) in [
         ("true", 0, "All it did counts."),
         (
