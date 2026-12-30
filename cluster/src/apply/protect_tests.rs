@@ -216,7 +216,7 @@ fn running_at(rules: u32, workers: usize) -> State {
 }
 
 fn running() -> State {
-    running_at(crate::rules::FIFTEENTH, 4)
+    running_at(crate::rules::SIXTEENTH, 4)
 }
 
 fn asked() -> State {
@@ -273,12 +273,12 @@ fn a_worker_that_takes_no_machine_is_no_keeper() {
 
 #[test]
 fn a_running_machine_is_not_protected_without_two_other_workers() {
-    let state = running_at(crate::rules::FIFTEENTH, 2);
+    let state = running_at(crate::rules::SIXTEENTH, 2);
     refused_as(&state, protect(), "virtax.cluster.TooFewKeepers");
 }
 
 #[test]
-fn below_the_fifteenth_rules_nothing_of_it_is_there() {
+fn below_the_sixteenth_rules_nothing_of_it_is_there() {
     let state = running_at(crate::rules::FOURTEENTH, 4);
     for change in [
         protect(),

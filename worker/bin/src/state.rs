@@ -180,6 +180,11 @@ pub struct Region {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Taken {
+    /// The machine it was taken of, as the cluster's record names it: the
+    /// machine a point carried by another's taking lists the memory of. None
+    /// where the record does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<MachineId>,
     pub on: NodeName,
     pub state: Saved,
     pub memory: Vec<Region>,
@@ -756,7 +761,7 @@ pub enum Change {
         asked: u64,
         memory: u64,
     },
-    /// From the fifteenth rules: the machine is protected in `term`, and its
+    /// From the sixteenth rules: the machine is protected in `term`, and its
     /// volumes end where `volumes` says; with term 0, it is not for now, as
     /// what was kept of its volumes is about to be written to them.
     Protected {
@@ -766,7 +771,7 @@ pub enum Change {
         token: String,
         behind: Vec<NodeName>,
     },
-    /// From the fifteenth rules: the machine is protected no more.
+    /// From the sixteenth rules: the machine is protected no more.
     Unprotected {
         machine: MachineId,
     },
@@ -1587,7 +1592,15 @@ impl State {
                 found.wanted = Phase::Stopped;
                 Ok(())
             }
-            Change::Taken { point, taken, .. } => self.taken(point, taken),
+            Change::Taken {
+                point,
+                taken,
+                machine,
+            } => {
+                let mut taken = taken.clone();
+                taken.of.get_or_insert_with(|| machine.clone());
+                self.taken(point, &taken)
+            }
             Change::Kept { point, .. }
             | Change::Whole {
                 layer: AnyLayer::State(point),
@@ -2799,6 +2812,7 @@ mod tests {
             })
             .unwrap();
         let taken = Taken {
+            of: None,
             on: node(),
             state: Saved(vec![1, 2, 255]),
             memory: vec![Region {
@@ -2959,6 +2973,7 @@ mod tests {
                 point: "m.sleep".into(),
                 machine: "m".into(),
                 taken: Taken {
+                    of: None,
                     on: node(),
                     state: Saved(Vec::new()),
                     memory: Vec::new(),

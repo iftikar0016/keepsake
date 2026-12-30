@@ -1,4 +1,4 @@
-//! A protected machine, from the fifteenth rules. Three keepers have it, one on each of three workers, and nothing is
+//! A protected machine, from the sixteenth rules. Three keepers have it, one on each of three workers, and nothing is
 //! written to its volumes while they do. So the state knows where each volume ends, and when the machine's server dies any
 //! keeper's worker can open them from there and go on with it: [`take_over`]. What would write to a volume, freeze it or
 //! move the machine is refused meanwhile, since those ends would no longer be true.

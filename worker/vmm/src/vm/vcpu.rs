@@ -4,7 +4,7 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kvm_bindings::kvm_run;
 use kvm_ioctls::{VcpuExit, VcpuFd};
@@ -32,9 +32,50 @@ struct GateState {
     held: bool,
     /// How many processors' threads have ended: they never park again.
     ended: usize,
+    /// Whether every processor but the first is held back until the guest
+    /// has taken its new randomness, and since when the machine is wanted
+    /// running: [`ALONE`] after that, they run all the same.
+    alone: Alone,
     /// How often a parked processor was woken.
     #[cfg(test)]
     woken: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Alone {
+    No,
+    Held { since: Option<Instant> },
+}
+
+/// The longest the processors but the first of a machine carried on wait,
+/// once it runs, for its guest to say that it has taken its new randomness.
+pub const ALONE: Duration = Duration::from_millis(20);
+
+impl GateState {
+    /// Whether processor `id` is held back for the first alone, now; and
+    /// lets the others go once [`ALONE`] has passed since it ran.
+    fn held_alone(&mut self, id: usize) -> bool {
+        match self.alone {
+            Alone::Held { since: Some(since) } if since.elapsed() >= ALONE => {
+                self.alone = Alone::No;
+                tracing::warn!(
+                    "the machine's guest did not say within {ALONE:?} that it took its new randomness: its other processors run all the same"
+                );
+                false
+            }
+            Alone::Held { .. } => id != 0,
+            Alone::No => false,
+        }
+    }
+
+    /// How long a processor held back for the first alone waits at most
+    /// before it looks again.
+    fn alone_left(&self) -> Option<Duration> {
+        match self.alone {
+            Alone::Held { since: Some(since) } => Some(ALONE.saturating_sub(since.elapsed())),
+            Alone::Held { since: None } | Alone::No => None,
+        }
+    }
 }
 
 pub struct Gate {
@@ -108,12 +149,37 @@ impl Gate {
                 throttled: false,
                 held: false,
                 ended: 0,
+                alone: Alone::No,
                 #[cfg(test)]
                 woken: 0,
             }),
             changed: Condvar::new(),
             errands: Errands::default(),
         }
+    }
+
+    /// Holds every processor but the first back, once the machine runs,
+    /// until [`Self::all_may_run`] or [`ALONE`] after it first runs: a
+    /// machine carried on takes its new randomness on its first processor
+    /// before any other runs a draw of the old.
+    pub fn first_alone(&self) {
+        let mut state = lock(&self.state);
+        let since = (state.wanted == Wanted::Run).then(Instant::now);
+        state.alone = Alone::Held { since };
+    }
+
+    /// Lets every processor run again, as the guest says it has taken its
+    /// new randomness; says how long the first ran alone, when it did.
+    pub fn all_may_run(&self) -> Option<Duration> {
+        let mut state = lock(&self.state);
+        let alone = match state.alone {
+            Alone::Held { since } => since.map(|since| since.elapsed()),
+            Alone::No => return None,
+        };
+        state.alone = Alone::No;
+        drop(state);
+        self.changed.notify_all();
+        alone
     }
 
     pub fn set_present(&self, id: usize, present: bool) {
@@ -128,7 +194,16 @@ impl Gate {
     }
 
     pub fn set(&self, wanted: Wanted) {
-        lock(&self.state).wanted = wanted;
+        let mut state = lock(&self.state);
+        state.wanted = wanted;
+        if wanted == Wanted::Run
+            && let Alone::Held { since: None } = state.alone
+        {
+            state.alone = Alone::Held {
+                since: Some(Instant::now()),
+            };
+        }
+        drop(state);
         self.changed.notify_all();
     }
 
@@ -147,12 +222,14 @@ impl Gate {
     }
 
     fn wanted_by(&self, id: usize) -> Wanted {
-        let state = lock(&self.state);
-        match state.wanted {
+        let mut state = lock(&self.state);
+        let wanted = state.wanted;
+        match wanted {
             Wanted::Run
                 if state.throttled
                     || state.held
-                    || !state.present.get(id).copied().unwrap_or(false) =>
+                    || !state.present.get(id).copied().unwrap_or(false)
+                    || state.held_alone(id) =>
             {
                 Wanted::Pause
             }
@@ -178,7 +255,8 @@ impl Gate {
             || (state.wanted == Wanted::Run
                 && (state.throttled
                     || state.held
-                    || !state.present.get(id).copied().unwrap_or(false)))
+                    || !state.present.get(id).copied().unwrap_or(false)
+                    || state.held_alone(id)))
         {
             let now = self.errands.turn.load(Ordering::Acquire);
             if now != turn {
@@ -199,10 +277,18 @@ impl Gate {
                 state = lock(&self.state);
                 continue;
             }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = match state.alone_left() {
+                Some(left) => {
+                    self.changed
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            };
             looks_out = true;
             #[cfg(test)]
             {
@@ -769,3 +855,7 @@ mod pause_tests;
 #[cfg(all(test, target_arch = "x86_64"))]
 #[path = "vcpu_settle_tests.rs"]
 mod settle_tests;
+
+#[cfg(test)]
+#[path = "vcpu_alone_tests.rs"]
+mod alone_tests;

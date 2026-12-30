@@ -288,7 +288,7 @@ message Placed {
   // From rules 8: what the machine needs of a worker, fixed when it was
   // made; x86-64 when absent, as for every machine made before rules 8.
   optional virtax.machine.Needs needs = 21;
-  // From rules 15: there while the machine is protected, or is to be.
+  // From rules 16: there while the machine is protected, or is to be.
   optional Protected protected = 22;
 }
 
@@ -693,7 +693,7 @@ message Reported {
     string volume = 1;
     string live = 2;
   }
-  // From rules 15: the machine is protected from now on, in this term. Its
+  // From rules 16: the machine is protected from now on, in this term. Its
   // volumes' live layers are in the pool up to their ends, and nothing more
   // is written to them. With term 0 and no volumes: it is not for now, and
   // what was kept is written to its volumes from here on.
@@ -738,7 +738,7 @@ message Reported {
     Lost lost = 27;
     Found found = 28;
     Kept protected = 29;
-    // From rules 15: a machine, by its id, that is protected no more. What was
+    // From rules 16: a machine, by its id, that is protected no more. What was
     // kept of its volumes is written to them.
     string unprotected = 30;
   }
