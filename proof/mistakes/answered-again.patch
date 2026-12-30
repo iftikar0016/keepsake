@@ -1,0 +1,16 @@
+A claim is answered once more with what it was answered before, as until c97946973 and 230ec62d6.
+
+diff --git a/worker/keeper/src/machine.rs b/worker/keeper/src/machine.rs
+index b909ba1fe..63b50f9bb 100644
+--- a/worker/keeper/src/machine.rs
++++ b/worker/keeper/src/machine.rs
+@@ -984,7 +984,8 @@ impl Machine {
+     pub fn gives_claimed(&self) -> Option<Claimed> {
+         let mut held = lock(&self.held);
+         let given = std::mem::replace(&mut held.given, true);
+-        held.claimed.clone().filter(|_| !given)
++        let _ = given;
++        held.claimed.clone()
+     }
+ 
+     /// Whether this is another reason than the one before it.

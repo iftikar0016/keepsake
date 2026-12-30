@@ -1,0 +1,15 @@
+A page that is written while KVM begins to watch it again is in no save: the next one is not told to compare it.
+
+diff --git a/worker/vmm/src/vm/kept/saver/pages.rs b/worker/vmm/src/vm/kept/saver/pages.rs
+index bd5ca1546..751ac6ea3 100644
+--- a/worker/vmm/src/vm/kept/saver/pages.rs
++++ b/worker/vmm/src/vm/kept/saver/pages.rs
+@@ -832,7 +832,7 @@ impl Finder {
+                 .iter_mut()
+                 .zip(&mut watch.again[first..=last])
+             {
+-                *again |= std::mem::take(rest);
++                let _ = (std::mem::take(rest), again);
+             }
+             done?;
+         }

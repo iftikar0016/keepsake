@@ -8,6 +8,8 @@
 #[path = "../../bin/src/work/wake/callers.rs"]
 #[allow(dead_code)]
 mod callers;
+#[path = "goes_on/lab.rs"]
+mod lab;
 #[path = "goes_on/parts.rs"]
 mod parts;
 
@@ -106,11 +108,11 @@ impl Monitor {
     }
 }
 
-/// Two taps as workers set them up, as if on two servers of one network, gone with the test's last thread and program.
+/// Three taps as workers set them up, as if on three servers of one network, gone with the test's last thread and program.
 struct Net;
 
 const BRIDGE: &str = "vxkept";
-const TAPS: [&str; 2] = ["vxkept0", "vxkept1"];
+const TAPS: [&str; 3] = ["vxkept0", "vxkept1", "vxkept2"];
 
 fn ip(arguments: &str) -> bool {
     let done = Command::new("ip").args(arguments.split(' ')).output();
@@ -240,6 +242,8 @@ struct Try {
     watched: bool,
     /// Only the first keeper keeps a past.
     one_past: bool,
+    /// What the keepers are told besides: what is said last counts.
+    told: Vec<String>,
 }
 
 impl Try {
@@ -260,6 +264,7 @@ impl Try {
             fill: 0,
             watched: false,
             one_past: false,
+            told: Vec::new(),
             dir,
             net: Net::new(),
         };
@@ -326,6 +331,7 @@ impl Try {
         if self.one_past && number > 0 {
             arguments.extend(["--past-mb", "0"].map(str::to_owned));
         }
+        arguments.extend(self.told.iter().cloned());
         Program(start(&keeper, &arguments, &home.join("log")))
     }
 
@@ -393,6 +399,7 @@ impl Try {
             }),
             pace: None,
             node_key: None,
+            looks_at: 0,
         }
     }
 

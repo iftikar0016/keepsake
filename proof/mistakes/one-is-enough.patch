@@ -1,0 +1,16 @@
+The monitor lets go what the machine said once one keeper has the save, not two.
+
+diff --git a/worker/vmm/src/vm/kept/saver/links.rs b/worker/vmm/src/vm/kept/saver/links.rs
+index 7b6d8b2c9..0ff9d9492 100644
+--- a/worker/vmm/src/vm/kept/saver/links.rs
++++ b/worker/vmm/src/vm/kept/saver/links.rs
+@@ -181,7 +181,8 @@ impl Talk {
+ 
+     /// Rule 1: a save is confirmed once two of the three keepers have it.
+     fn two_have(&self) -> u64 {
+-        rules::confirmed(&self.keepers, |name| self.have(name))
++        let have = self.keepers.all().map(|keeper| self.have(&keeper.name));
++        have.max().unwrap_or(0)
+     }
+ 
+     /// Takes the next step to other keepers, if it is time for one, and says whether it did. From then on others count.

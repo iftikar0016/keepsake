@@ -6,6 +6,7 @@
 
 pub mod attempt;
 mod links;
+mod look;
 pub(in crate::vm) mod pages;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod stand_in;
@@ -31,6 +32,7 @@ use crate::proto::saved;
 use crate::vm::memory::GuestMemoryMmap;
 use crate::vm::vcpu::{Stopper, look_again};
 use links::{Links, Place};
+use look::Look;
 use pages::{Finder, Memory};
 
 type State = Box<dyn FnMut(&Shuts<'_>, &Help) -> anyhow::Result<saved::State> + Send>;
@@ -121,6 +123,7 @@ pub struct Saver {
     /// The save the machine goes on from.
     from: u64,
     pace: Pace,
+    look: Look,
     /// No more saves are to be taken.
     over: Arc<AtomicBool>,
     taking: Option<JoinHandle<Taker>>,
@@ -201,6 +204,7 @@ impl Saver {
             links: Links::new(open, key, from, place),
             from: from.save,
             pace: Pace::of(kept.pace),
+            look: Look::new(kept.looks_at),
             over: Arc::default(),
             taking: None,
             rests: None,
@@ -213,6 +217,7 @@ impl Saver {
 
     fn takes(&mut self, mut taker: Taker) -> anyhow::Result<()> {
         let (links, pace, over) = (self.links.clone(), self.pace, self.over.clone());
+        let look = self.look.clone();
         self.taking = Some(
             std::thread::Builder::new()
                 .name("virtax-saver".into())
@@ -221,7 +226,7 @@ impl Saver {
                     // Usually a thread may be woken 50 µs late, so that several are woken at once.
                     // SAFETY: only this thread's own timers.
                     unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1_000) };
-                    taker.run(&links, pace, &over);
+                    taker.run(&links, pace, look, &over);
                     taker
                 })?,
         );
@@ -264,7 +269,10 @@ impl Saver {
     }
 
     pub fn now(&self) -> proto::KeptNow {
-        self.links.now()
+        proto::KeptNow {
+            looked: self.look.looked(),
+            ..self.links.now()
+        }
     }
 
     /// Gives the machine another keeper: see `Links::replace`.
@@ -443,7 +451,7 @@ impl Taker {
     }
 
     /// Takes saves until it is over.
-    fn run(&mut self, links: &Links, pace: Pace, over: &AtomicBool) {
+    fn run(&mut self, links: &Links, pace: Pace, mut look: Look, over: &AtomicBool) {
         let over = || over.load(Ordering::Acquire);
         let mut last = Instant::now();
         let mut pause = Duration::ZERO;
@@ -482,6 +490,13 @@ impl Taker {
                 Ok(taken) => {
                     failing = None;
                     let (held, still) = taken.unzip();
+                    if held.is_some()
+                        && let Err(page) =
+                            look.after(links.taken().save, &self.memory, &self.finder)
+                    {
+                        tracing::error!(machine = %self.machine, page, "a page was written, and the next save did not look at it");
+                        std::process::exit(1);
+                    }
                     let (now, before) = (self.stopper.ran(), std::mem::replace(&mut looked, began));
                     let stood = std::mem::replace(&mut stood, held.unwrap_or_default());
                     let idle = stood + std::mem::take(&mut braked);
@@ -506,6 +521,7 @@ impl Taker {
                     }
                 }
                 Err(error) => {
+                    look.forgets();
                     // Usual for a moment, while a guest that reboots is given its new vm.
                     let since = *failing.get_or_insert_with(|| {
                         tracing::warn!(machine = %self.machine, "the machine cannot be saved now, and nobody hears from it until it can: {error:#}");

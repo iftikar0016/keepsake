@@ -1,0 +1,24 @@
+A keeper takes the last save of its journal for a whole one without looking whether it is.
+
+diff --git a/worker/keeper/src/store/journal.rs b/worker/keeper/src/store/journal.rs
+index b1ecacb75..d6ff9a01c 100644
+--- a/worker/keeper/src/store/journal.rs
++++ b/worker/keeper/src/store/journal.rs
+@@ -56,7 +56,6 @@ impl Frame {
+         if head.kind != Kind::Save || length + SEAL > blocks.len() {
+             return Err(Broken::NoFrame);
+         }
+-        head.holds(&blocks[HEAD..length])?;
+         let save = Save::read(&blocks[HEAD..length])?;
+         let at = At {
+             term: save.head.term,
+@@ -456,9 +455,6 @@ impl Journal {
+         let length = HEAD.checked_add(usize::try_from(head.length).ok()?)?;
+         let blocks = (length + SEAL).next_multiple_of(BLOCK);
+         let bytes = all.get(at..at.checked_add(blocks)?)?;
+-        if bytes[blocks - SEAL..] != self.seal(self.numbers[part], at as u64, &bytes[..HEAD]) {
+-            return None;
+-        }
+         Frame::of(&bytes[..length]).ok()
+     }
+ 
