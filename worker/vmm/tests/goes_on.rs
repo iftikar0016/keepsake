@@ -690,8 +690,8 @@ fn gone_for_hours(trial: Try) {
 }
 
 /// Any save is made a point, and an ordinary machine is started from it, with virtax's own disks: it goes on in the middle of
-/// what it did. `answered`: what its disks had under way at the save is done again.
-fn starts_from_points(answered: bool) -> Result<(), String> {
+/// what it did. `written`: its disks have what it wrote since it is protected.
+fn starts_from_points(written: bool) -> Result<(), String> {
     /// So many at random, and so many as a request is under way.
     const POINTS: [usize; 2] = [12, 8];
     let _alone = ALONE
@@ -709,7 +709,7 @@ fn starts_from_points(answered: bool) -> Result<(), String> {
     // From here on nothing writes to it.
     let volume = read("volume");
     let mut points = Vec::new();
-    let mut left = if answered { POINTS } else { [0, 4] };
+    let mut left = if written { POINTS } else { [4, 0] };
     let mut under_way = 0;
     for number in 0..4000u64 {
         std::thread::sleep(Duration::from_micros(500 + (number * 7919) % 5000));
@@ -726,11 +726,11 @@ fn starts_from_points(answered: bool) -> Result<(), String> {
             left[which] -= 1;
             under_way += has;
             let mut volume = volume.clone();
-            let written = read("keeper/disk-0");
+            let disk = read("keeper/disk-0");
             for sector in 0..volume.len() / 512 {
-                if keeper.map[sector / 64] >> (sector % 64) & 1 != 0 {
+                if written && keeper.map[sector / 64] >> (sector % 64) & 1 != 0 {
                     let at = sector * 512..(sector + 1) * 512;
-                    volume[at.clone()].copy_from_slice(&written[at]);
+                    volume[at.clone()].copy_from_slice(&disk[at]);
                 }
             }
             let workers = trial.heard.workers.lock().unwrap().clone();
@@ -761,10 +761,8 @@ fn starts_from_points(answered: bool) -> Result<(), String> {
         };
         write("volume", &volume);
         let memory = write("memory", &memory);
-        if answered {
-            for (at, bytes) in &point.memory {
-                memory.write_all_at(bytes, *at).unwrap();
-            }
+        for (at, bytes) in &point.memory {
+            memory.write_all_at(bytes, *at).unwrap();
         }
         let state = virtax_vmm::saved::decode(&point.state).unwrap();
         // It begins in the middle of a line.
@@ -804,6 +802,6 @@ fn starts_from_points(answered: bool) -> Result<(), String> {
 #[ignore = "needs /dev/kvm, a C compiler and the guest's kernel (VIRTAX_TRY_KERNEL)"]
 fn an_ordinary_machine_starts_from_any_save() {
     starts_from_points(true).unwrap();
-    let lost = starts_from_points(false).expect_err("a request that is lost goes unnoticed");
-    println!("virtax-try: without what was under way: {lost}");
+    let lost = starts_from_points(false).expect_err("writes that are lost go unnoticed");
+    println!("virtax-try: without what it wrote: {lost}");
 }

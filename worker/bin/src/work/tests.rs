@@ -3479,10 +3479,9 @@ impl Maker for FakeMaker {
                     settled: true,
                 })
             }
-            // As large as it is: there is nothing else to see of it in this record.
+            // The records of the tests that make one have no pool.
             Source::Written { data, map } => {
                 assert!(std::fs::metadata(map)?.len() > 0);
-                hooks.grant(layer)?;
                 hooks.whole(layer);
                 Ok(MadeDisk {
                     size: std::fs::metadata(data)?.len(),
