@@ -1052,6 +1052,8 @@ impl Lab {
             // It is claimed all the same if that failed: nothing rests on it.
             if self.is_up(on) && self.runs().is_some() {
                 self.claims(on);
+            } else if let Some(one) = self.one() {
+                points_at(TAPS[one]);
             }
         }
         let answered = self
@@ -1087,6 +1089,11 @@ impl Lab {
                     self.tally.refused_claims += 1;
                     // Another one's turn: this one may be no keeper any more.
                     self.pauses[on] = Instant::now() + Duration::from_millis(40);
+                    // Its network was made ready for the machine, which may still run where it was.
+                    if let Some(one) = self.one() {
+                        points_at(TAPS[one]);
+                        wakes(TAPS[one]);
+                    }
                 }
             }
         }
