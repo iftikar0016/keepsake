@@ -8,7 +8,7 @@
 #   proof/lab.sh mistake [NAME]      the same with a mistake put back in, in a copy of the tree: proof/mistakes/NAME.patch
 #
 # If the computer itself goes down (a kernel's nbd may crash), the same command goes on from the record of the rounds that ended,
-# target/lab/SEED.record, with other dice. Once a run came to its end, the same command begins anew.
+# target/lab/SEED.record, with other dice. Once a run came to its end, or with other programs, the same command begins anew.
 #
 # SECONDS_LONG=21600: so long instead. FIRST=N: from the N-th round of that seed on. SAYS=1: writes down each step. What came out is in proof/results/lab.jsonl.
 set -Eeuo pipefail; trap 'echo "lab.sh stopped at line $LINENO" >&2' ERR; cd "$(dirname "$0")/.."; tree=$PWD
@@ -36,6 +36,9 @@ keeper=$(cargo build --quiet --profile quick -p virtax-keeper --message-format=j
 kept=$(cargo test --quiet --profile quick -p virtax-vmm --test kept --no-run --message-format=json | grep '"kind":\["test"\]' | program)
 echo "${mistake:+with the mistake $mistake: }$([ -n "${SECONDS_LONG:-}" ] && echo "for $SECONDS_LONG s" || echo "$cuts cuts"), seed $seed"
 keep=$tree/target/lab/$mistake$seed; said=$keep.said; mkdir -p "${keep%/*}"
+# Only cuts of the same programs are counted together.
+programs=$(cat "$keeper" "${keeper%/*}/virtax-vmm" "$kept" | sha256sum)
+[ "$programs" = "$(cat "$keep.programs" 2> /dev/null)" ] || { [ ! -e "$keep.record" ] || sudo mv "$keep.record" "$keep.record.other"; echo "$programs" > "$keep.programs"; }
 came=0; sudo env VIRTAX_TRY_KERNEL="$kernel" VIRTAX_TRY_KEEPER="$keeper" VIRTAX_TRY_KEEP="$keep" VIRTAX_TRY_RECORD="$keep.record" VIRTAX_TRY_SEED="$seed" \
   ${SAYS:+VIRTAX_TRY_SAYS=1} VIRTAX_TRY_CUTS="$cuts" ${SECONDS_LONG:+VIRTAX_TRY_SECONDS="$SECONDS_LONG"} ${FIRST:+VIRTAX_TRY_FIRST="$FIRST"} \
   "$kept" --ignored --nocapture --exact "$test" > "$said" 2>&1 || came=$?

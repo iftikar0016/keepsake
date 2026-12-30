@@ -1,4 +1,4 @@
-A keeper takes the last save of its journal for a whole one without looking whether it is, and what does not unpack for zeros.
+A keeper takes the last save of its journal for a whole one without looking whether it is, and goes on without what is missing.
 
 diff --git a/worker/keeper/src/store/journal.rs b/worker/keeper/src/store/journal.rs
 index 779117d44..08779215c 100644
@@ -23,10 +23,43 @@ index 779117d44..08779215c 100644
      }
  
 diff --git a/worker/keeper/src/wire.rs b/worker/keeper/src/wire.rs
-index 301a02020..77f809f1c 100644
+index 301a02020..23f18e8f7 100644
 --- a/worker/keeper/src/wire.rs
 +++ b/worker/keeper/src/wire.rs
-@@ -860,7 +860,7 @@ impl<'a> Came<'a> {
+@@ -718,6 +718,32 @@ pub struct Save<'a> {
+ 
+ impl<'a> Save<'a> {
+     pub fn read(body: &'a [u8]) -> Result<Self, Broken> {
++        Self::read_whole(body).or_else(|why| {
++            let head = body.get(..SAVE_HEAD).ok_or(why)?;
++            let state = body[SAVE_HEAD..].get(..u32_at(head, 44) as usize);
++            let after = At {
++                term: u64_at(head, 8),
++                save: u64_at(head, 16),
++            };
++            Ok(Self {
++                head: SaveHead {
++                    term: u64_at(head, 0),
++                    after,
++                    confirmed: u64_at(head, 24),
++                    ..SaveHead::default()
++                },
++                state: state.unwrap_or_default(),
++                pages: &[],
++                chunks: &[],
++                writes: &[],
++                written: &[],
++                packets: &[],
++                said: &[],
++            })
++        })
++    }
++
++    fn read_whole(body: &'a [u8]) -> Result<Self, Broken> {
+         let head = body
+             .get(..SAVE_HEAD)
+             .ok_or(Broken::Save("its head is cut off"))?;
+@@ -860,7 +886,7 @@ impl<'a> Came<'a> {
          } else {
              let unpacked = lz4_flex::block::decompress(self.data, self.size).ok();
              let whole = unpacked.filter(|chunks| chunks.len() == self.size);
