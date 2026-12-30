@@ -24,6 +24,7 @@ tonic-prost.workspace = true
 tower.workspace = true
 tracing.workspace = true
 virtax-host-module.workspace = true
+virtax-init-proto.workspace = true
 virtax-keeper.workspace = true
 virtax-machine.workspace = true
 opentelemetry.workspace = true
@@ -54,7 +55,6 @@ testing = []
 virtax-vmm = { path = ".", features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
-virtax-init-proto.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 virtio-queue = { workspace = true, features = ["test-utils"] }
 

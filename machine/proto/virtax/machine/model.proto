@@ -721,3 +721,34 @@ message StoreInUse {
 message AddressBlocks {
   repeated string blocks = 1;
 }
+
+// One command that is run in a protected machine, and whose whole effect
+// counts once it ended with 0, or never was.
+message Attempt {
+  repeated string command = 1;
+  optional string cwd = 2;
+  map<string, string> env = 3;
+  optional string user = 4;
+  // In seconds: a command that is not over by then failed.
+  uint64 within = 5;
+  // What init knows the command by. It does as long as the attempt counts.
+  string name = 6;
+}
+
+message Attempted {
+  enum Outcome {
+    // Nobody can say yet.
+    OUTCOME_UNKNOWN = 0;
+    // All it did is there, and is never lost.
+    OUTCOME_COUNTS = 1;
+    // The machine is as it was before it.
+    OUTCOME_FAILED = 2;
+  }
+  Outcome outcome = 1;
+  string why = 2;
+  // What the command wrote, the newest of it, and how many bytes before that
+  // are missing.
+  bytes output = 3;
+  bytes errors = 4;
+  uint64 missed = 5;
+}

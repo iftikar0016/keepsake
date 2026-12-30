@@ -643,11 +643,26 @@ impl Finder {
         }
     }
 
-    /// Looks what was written and begins to copy it: the helpers go ahead until `copied` helps them. The machine stands still,
-    /// its devices are shut and `Memory::take` is held.
-    pub fn copy(&mut self) -> anyhow::Result<()> {
+    /// How many pages the next save would have to compare, looked for while the machine runs. Takes nothing from it.
+    pub fn written(&mut self) -> anyhow::Result<usize> {
+        self.look()?;
+        let mut pages = 0;
+        let regions = self.work.memory.guest.iter();
+        for (region, watch) in regions.zip(&mut self.watches) {
+            (**region)
+                .bitmap()
+                .take(|word, marked| watch.again[word] |= marked);
+            let words = watch.log.iter().zip(&watch.again);
+            pages += words
+                .map(|(log, again)| (log | again).count_ones() as usize)
+                .sum::<usize>();
+        }
+        Ok(pages)
+    }
+
+    /// Reads KVM's log, for all slots before anything is taken from a bitmap: what fails here loses nothing.
+    fn look(&mut self) -> anyhow::Result<()> {
         let slots = &self.work.memory.slots;
-        // Asked for all slots before anything is taken from a bitmap: what fails here loses nothing.
         for (slot, watch) in slots.iter().zip(&mut self.watches) {
             let asked = DirtyLog {
                 slot: slot.number,
@@ -663,6 +678,13 @@ impl Finder {
                 std::io::Error::last_os_error()
             );
         }
+        Ok(())
+    }
+
+    /// Looks what was written and begins to copy it: the helpers go ahead until `copied` helps them. The machine stands still,
+    /// its devices are shut and `Memory::take` is held.
+    pub fn copy(&mut self) -> anyhow::Result<()> {
+        self.look()?;
         let mut logged = 0;
         {
             let mut list = self

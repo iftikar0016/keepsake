@@ -20,6 +20,9 @@ use crate::vm::kept::gate::Write;
 pub const CHANGES_MOST: usize = 1 << 20;
 /// The same while the machine only begins to be protected, and nobody waits for a save.
 const OPEN_MOST: usize = 256 << 20;
+/// How much may be written while the machine attempts something, which no save has until it is over. What it writes is in its
+/// memory too as a rule, and one save has to have both (`wire::MOST`). What it reads is only in its memory.
+const ATTEMPT_MOST: usize = 512 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -50,6 +53,8 @@ struct Told {
     /// How much was written since the last save, and how much was read.
     bytes: usize,
     read: usize,
+    /// The machine attempts something.
+    attempts: bool,
     confirmed: u64,
     back: Option<Back>,
     /// How many ways back were begun.
@@ -155,7 +160,21 @@ impl Store {
     /// be protected.
     pub fn has_room(&self, open: bool) -> bool {
         let told = locked(&self.told);
+        if told.attempts {
+            return told.bytes < ATTEMPT_MOST;
+        }
         told.bytes + told.read < if open { OPEN_MOST } else { CHANGES_MOST }
+    }
+
+    pub fn attempts(&self, on: bool) {
+        locked(&self.told).attempts = on;
+        self.changed.notify_all();
+    }
+
+    /// Whether an attempt wrote more than it may.
+    pub fn is_full(&self) -> bool {
+        let told = locked(&self.told);
+        told.attempts && told.bytes >= ATTEMPT_MOST
     }
 
     /// So much was read into the machine's memory: the next save has it.

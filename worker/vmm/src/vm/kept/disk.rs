@@ -352,6 +352,14 @@ impl Kept for Shared {
         self.store.confirmed(save);
     }
 
+    fn attempts(&self, on: bool) {
+        self.store.attempts(on);
+    }
+
+    fn is_full(&self) -> bool {
+        self.store.is_full()
+    }
+
     fn still(&self) -> bool {
         let Through {
             on, asked, late, ..

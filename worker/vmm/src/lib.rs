@@ -21,6 +21,7 @@ pub mod proto {
 }
 
 pub mod assets;
+pub mod attempt;
 pub mod call;
 pub mod fitting;
 #[cfg(test)]

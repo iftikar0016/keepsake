@@ -1910,3 +1910,413 @@ async fn a_keeper_that_is_gone_is_exchanged_while_the_machine_runs() {
     println!("virtax-try: {answered} questions answered in all, the longest wait {longest:.0?}");
     drop(monitor.program);
 }
+
+/// One order to init or to the monitor, whose answers are read until they end.
+async fn asks<A: prost::Message + Default>(
+    monitor: &Monitor,
+    method: &str,
+    asked: impl prost::Message,
+) -> Result<Vec<A>, tonic::Status> {
+    let said = CallRequest {
+        method: method.to_owned(),
+        said: Some(Characters {
+            bytes: asked.encode_to_vec(),
+        }),
+    };
+    let mut client = monitor.client.clone();
+    let mut answers = client.call(tokio_stream::once(said)).await?.into_inner();
+    let mut all = Vec::new();
+    while let Some(answer) = answers.message().await? {
+        all.push(A::decode(answer.bytes.as_slice()).unwrap());
+    }
+    Ok(all)
+}
+
+/// Has the machine attempt a command of its shell.
+async fn attempts(
+    monitor: &Monitor,
+    command: &str,
+    name: &str,
+    within: u64,
+) -> Result<machine::Attempted, tonic::Status> {
+    let asked = machine::Attempt {
+        command: ["sh", "-c", command].map(str::to_owned).to_vec(),
+        name: name.to_owned(),
+        within,
+        ..Default::default()
+    };
+    let mut answers = asks(monitor, virtax_vmm::attempt::METHOD, asked).await?;
+    Ok(answers.pop().expect("a word on it"))
+}
+
+/// What a command of its shell writes, run as any other.
+async fn runs(monitor: &Monitor, command: &str) -> Result<String, tonic::Status> {
+    use virtax_init_proto::init::{ExecRequest, Written, written};
+    let asked = ExecRequest {
+        command: ["sh", "-c", command].map(str::to_owned).to_vec(),
+        ..Default::default()
+    };
+    let mut wrote = String::new();
+    for answer in asks::<Written>(monitor, "/virtax.init.Init/Exec", asked).await? {
+        if let Some(written::Written::Output(bytes)) = answer.written {
+            wrote.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    Ok(wrote.trim().to_owned())
+}
+
+/// Whether init knows a command by this name: it does if the attempt it was counts, and never otherwise.
+async fn knows(monitor: &Monitor, name: &str) -> bool {
+    use virtax_init_proto::init::{JoinRequest, Written};
+    let asked = JoinRequest {
+        exec: name.to_owned(),
+        ..Default::default()
+    };
+    match asks::<Written>(monitor, "/virtax.init.Init/Join", asked).await {
+        Ok(_) => true,
+        Err(status) if status.code() == tonic::Code::NotFound => false,
+        Err(status) => panic!("{status}"),
+    }
+}
+
+impl Try {
+    /// A machine with our init in it that is protected.
+    async fn that_attempts(memory: u64) -> (Self, Monitor, Connection) {
+        let mut trial = Self::new(memory);
+        trial.archive = parts::guest_with_init(trial.dir.path());
+        let mut monitor = trial.up(None).await;
+        trial.goes_on("its boot").await;
+        let connection = Connection::open();
+        connection.goes_on("its boot").await;
+        trial.protect(&mut monitor, 0).await;
+        trial.goes_on("it was protected").await;
+        (trial, monitor, connection)
+    }
+
+    /// Its monitor ended by itself: another one goes on, as its worker has it.
+    async fn goes_back(&mut self, monitor: Monitor, on: usize, after: &str) -> Monitor {
+        let mut monitor = monitor;
+        let began = Instant::now();
+        while monitor.program.0.try_wait().unwrap().is_none() {
+            let late = began.elapsed() > Duration::from_secs(3);
+            assert!(!late, "after {after} its monitor still lives");
+            tokio::time::sleep(Duration::from_micros(500)).await;
+        }
+        let claimed = self.keeper(on).claim(NAME, None, WITHIN).unwrap();
+        let kept = self.kept(&claimed, on);
+        self.up(Some(kept)).await
+    }
+}
+
+/// Whatever an attempt that fails did to the machine never was: not for the machine, not for whoever has a connection to it,
+/// and nobody outside heard of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the others, and virtax-init built (VIRTAX_TRY_INIT) and a static busybox"]
+async fn an_attempt_that_fails_never_was() {
+    let rounds = std::env::var("VIRTAX_TRY_ROUNDS").map_or(100, |rounds| rounds.parse().unwrap());
+    let (mut trial, mut monitor, connection) = Try::that_attempts(256 << 20).await;
+    let outside = std::net::TcpListener::bind("10.98.0.1:7100").unwrap();
+    outside.set_nonblocking(true).unwrap();
+    runs(&monitor, "echo before > /n").await.unwrap();
+    let wrecks = [
+        ("rm -rf /bin/[a-r]* /assets /n; exit 1", "ended with 1"),
+        ("echo x > /n; kill -9 -1; exit 1", ""),
+        (
+            "echo x > /n; dd if=/dev/urandom of=/dev/vda bs=64k; sync; exit 2",
+            "ended with 2",
+        ),
+        ("echo x > /n; reboot -f; sleep 9", ""),
+        ("echo x > /n; echo c > /proc/sysrq-trigger; sleep 9", ""),
+        ("echo x > /n; poweroff -f; sleep 9", ""),
+        ("echo x > /n; sleep 60", "not over within 1 s"),
+        (
+            "echo x > /n; echo nobody-may-hear-this > /dev/console; (echo 7 | nc -w 1 10.98.0.1 7100 &); sleep 0.2; exit 3",
+            "ended with 3",
+        ),
+        (
+            "echo x > /n; for i in $(seq 40); do echo $i | nc -w 1 10.98.0.1 7100 & done; dd if=/dev/zero of=/full bs=1M; exit 4",
+            "",
+        ),
+        ("no-such-command", "ended with 127"),
+    ];
+    let mut took = Vec::new();
+    for round in 0..rounds {
+        let (command, why) = wrecks[round % wrecks.len()];
+        let name = format!("wreck-{round}");
+        let began = Instant::now();
+        let said = attempts(&monitor, command, &name, 1).await;
+        // A machine whose attempt ended it may be gone before the word on it.
+        if let Ok(said) = &said {
+            let failed = machine::attempted::Outcome::Failed;
+            assert_eq!(said.outcome(), failed, "{command}: {said:?}");
+            assert!(said.why.contains(why), "{command}: {said:?}");
+        } else {
+            assert!(why.is_empty(), "{command}: {said:?}\n{}", trial.logs());
+        }
+        let ended = Instant::now();
+        monitor = trial.goes_back(monitor, (round + 1) % 3, command).await;
+        trial.goes_on(command).await;
+        connection.goes_on(command).await;
+        took.push((ended - began, ended.elapsed()));
+        assert_eq!(runs(&monitor, "cat /n").await.unwrap(), "before");
+        assert!(!knows(&monitor, &name).await, "init knows of {command}");
+        assert!(outside.accept().is_err(), "somebody heard of {command}");
+        // What it asked for goes on from the save before, too: nothing of it comes later.
+        trial.keep_up(&mut monitor, &[0, 1, 2]).await;
+    }
+    took.sort_by_key(|took| took.1);
+    println!(
+        "virtax-try: {rounds} attempts failed, and none of them ever was; the machine was back {:.0?} after the word on it (half of the times), {:.0?} at most",
+        took[took.len() / 2].1,
+        took[took.len() - 1].1
+    );
+    let (answered, longest) = connection.close();
+    println!(
+        "virtax-try: one connection was open through all of it: {answered} questions answered, the longest wait {longest:.0?}"
+    );
+    drop(monitor.program);
+}
+
+/// What an attempt that works did is there, and never lost from the word on that it worked: its monitor is killed right then.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the one before"]
+async fn an_attempt_that_works_is_there_from_the_word_on() {
+    let rounds = std::env::var("VIRTAX_TRY_ROUNDS").map_or(50, |rounds| rounds.parse().unwrap());
+    let (mut trial, mut monitor, connection) = Try::that_attempts(256 << 20).await;
+    let outside = std::net::TcpListener::bind("10.98.0.1:7100").unwrap();
+    outside.set_nonblocking(true).unwrap();
+    let mut words = Vec::new();
+    for round in 0..rounds {
+        // It asks outside, and nobody hears that before it is over.
+        let command = format!(
+            "echo {round} > /n; dd if=/n of=/dev/vda bs=512 seek=8192 conv=sync; (echo {round} | nc -w 5 10.98.0.1 7100 &) ; sleep 0.{}; cat /n",
+            round % 3
+        );
+        let name = format!("works-{round}");
+        let began = Instant::now();
+        let said = {
+            let asked = attempts(&monitor, &command, &name, 20);
+            tokio::pin!(asked);
+            if round % 3 == 2 {
+                let early = tokio::time::timeout(Duration::from_millis(150), &mut asked).await;
+                assert!(early.is_err(), "the word came too early: {early:?}");
+                assert!(outside.accept().is_err(), "somebody heard of it early");
+            }
+            asked.await
+        };
+        let said = said.unwrap_or_else(|error| panic!("{error}\n{}", trial.logs()));
+        words.push(began.elapsed());
+        let counts = machine::attempted::Outcome::Counts;
+        assert_eq!(said.outcome(), counts, "{said:?}\n{}", trial.logs());
+        assert_eq!(
+            String::from_utf8_lossy(&said.output).trim(),
+            round.to_string()
+        );
+        if round % 2 == 0 {
+            monitor.program.dies();
+            monitor = trial.goes_back(monitor, (round + 1) % 3, "a kill").await;
+        }
+        trial.goes_on("an attempt that worked").await;
+        connection.goes_on("an attempt that worked").await;
+        let began = Instant::now();
+        while outside.accept().is_err() {
+            assert!(began.elapsed() < WITHIN, "what it said is never heard");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let there = "cat /n; dd if=/dev/vda bs=512 skip=8192 count=1 | head -n 1";
+        let there = runs(&monitor, there).await.unwrap();
+        assert_eq!(there, format!("{round}\n{round}"));
+        assert!(knows(&monitor, &name).await);
+        trial.keep_up(&mut monitor, &[0, 1, 2]).await;
+    }
+    words.sort();
+    println!(
+        "virtax-try: {rounds} attempts worked, half of them with the monitor killed right after the word on it: all they did is there; the word came after {:.0?} (half of the times)",
+        words[words.len() / 2]
+    );
+    let (answered, longest) = connection.close();
+    println!(
+        "virtax-try: one connection was open through all of it: {answered} questions answered, the longest wait {longest:.0?}"
+    );
+    drop(monitor.program);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cut {
+    /// Its monitor is killed.
+    Monitor,
+    /// Its server is gone: the monitor and the keeper beside it.
+    Server,
+    /// One of its keepers is killed, and comes back.
+    Keeper,
+    /// Whoever asked for the attempt goes away, as a worker does that dies.
+    Caller,
+    /// It is told to hand the machine over, and another server claims it whatever it says.
+    HandOver,
+    /// It is to be stopped.
+    Stop,
+    /// Somebody wants it protected no more, or with another keeper, and gets a no.
+    Asked,
+}
+
+/// Cut off at any moment, also as its one save is on its way, an attempt is there with all it did or with nothing, and what
+/// whoever asked for it was told is true.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "as the one before"]
+async fn wherever_it_is_cut_off_an_attempt_is_there_whole_or_never_was() {
+    use machine::attempted::Outcome;
+    let rounds = std::env::var("VIRTAX_TRY_ROUNDS").map_or(105, |rounds| rounds.parse().unwrap());
+    let (mut trial, mut monitor, connection) = Try::that_attempts(256 << 20).await;
+    let another = trial.another();
+    let whole = "for i in 1 2 3 4 5 6 7 8; do cat /part$i; done | sort -u; dd if=/dev/vda bs=512 skip=8192 count=1 | head -n 1";
+    let mut dice = 0x9e37_79b9_7f4a_7c15u64;
+    let mut roll = move |most: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % most
+    };
+    let does = |round: usize| {
+        format!(
+            "for i in 1 2 3 4; do echo {round} > /part$i; done; sleep 0.05; echo {round} > /line; dd if=/line of=/dev/vda bs=512 seek=8192 conv=sync; dd if=/dev/urandom of=/some bs=1M count=8; sleep 0.05; for i in 5 6 7 8; do echo {round} > /part$i; done"
+        )
+    };
+    let mut takes = Duration::ZERO;
+    for _ in 0..5 {
+        let began = Instant::now();
+        let said = attempts(&monitor, &does(0), "first", 20).await.unwrap();
+        assert_eq!(said.outcome(), Outcome::Counts, "{said:?}");
+        takes = began.elapsed();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (mut on, mut there, mut told) = (0, 0, [0; 4]);
+    let mut seen: std::collections::BTreeMap<String, u32> = Default::default();
+    for round in 1..=rounds {
+        let cut = [
+            Cut::Monitor,
+            Cut::Server,
+            Cut::Keeper,
+            Cut::Caller,
+            Cut::HandOver,
+            Cut::Stop,
+            Cut::Asked,
+        ][round % 7];
+        // Half of them about when it ends.
+        let at = match round / 7 % 2 {
+            0 => takes.mul_f64(roll(1000) as f64 / 1000.0),
+            _ => takes.mul_f64(0.85 + roll(300) as f64 / 1000.0),
+        };
+        let (name, after) = (format!("cut-{round}"), format!("round {round}, {cut:?} after {at:?}"));
+        let before = runs(&monitor, whole).await.unwrap();
+        let mut asked = Box::pin(attempts(&monitor, &does(round), &name, 20));
+        let mut said = tokio::time::timeout(at, &mut asked).await.ok();
+        let mut client = monitor.client.clone();
+        let pid = i32::try_from(monitor.program.0.id()).unwrap();
+        // SAFETY: a plain system call, on programs of this test that nobody has waited for.
+        let kill = |pid: i32| assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        let mut stopped = false;
+        match cut {
+            Cut::Monitor => kill(pid),
+            Cut::Server => {
+                kill(pid);
+                trial.keepers[on].dies();
+            }
+            Cut::Keeper => {
+                trial.keepers[(on + 1) % 3].dies();
+            }
+            Cut::Caller => {}
+            Cut::HandOver => {
+                let handed = client.hand_over(HandOverRequest {}).await;
+                assert!(said.is_some() || handed.is_err() || cut == Cut::HandOver);
+                let to = (on + 1) % 3;
+                let keeper = trial.keeper(to);
+                let _ = tokio::task::block_in_place(|| keeper.claim(NAME, None, WITHIN)).unwrap();
+            }
+            Cut::Stop => stopped = client.stop(StopRequest { grace: None }).await.is_ok(),
+            Cut::Asked => {
+                let coming = &trial.named[another];
+                let replace = ReplaceRequest {
+                    leaving: trial.named[(on + 1) % 3].name.clone(),
+                    coming: Some(Keeper {
+                        name: coming.name.clone(),
+                        at: coming.at.clone(),
+                    }),
+                    give_up: false,
+                };
+                // Over just before: then neither is refused for it, and both are undone.
+                if said.is_none() {
+                    let refused = client.replace(replace.clone()).await;
+                    let refused = refused.map(drop).and(
+                        client.unprotect(UnprotectRequest {}).await.map(drop),
+                    );
+                    let over = tokio::time::timeout(Duration::ZERO, &mut asked).await;
+                    match refused {
+                        Err(status) => assert!(status.message().contains("attempt"), "{status}"),
+                        Ok(()) => assert!(over.is_ok(), "{after}: it was done meanwhile"),
+                    }
+                    said = over.ok();
+                    // Once it is over it is given.
+                }
+            }
+        }
+        if cut == Cut::Caller {
+            drop(asked);
+        } else if said.is_none() {
+            said = Some(asked.await);
+        } else {
+            drop(asked);
+        }
+        // Whether its monitor lives on.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let lives = monitor.program.0.try_wait().unwrap().is_none() && !stopped;
+        if matches!(cut, Cut::Server) {
+            trial.keepers[on] = trial.start_keeper(on);
+            trial.keeper_is_up(on);
+        }
+        if !lives {
+            on = (on + 1) % 3;
+            if stopped {
+                break;
+            }
+            monitor = trial.goes_back(monitor, on, &after).await;
+        }
+        trial.goes_on(&after).await;
+        connection.goes_on(&after).await;
+        if cut == Cut::Keeper {
+            let gone = (0..3).find(|at| trial.keepers[*at].0.try_wait().unwrap().is_some());
+            let gone = gone.expect("a keeper was killed");
+            trial.keepers[gone] = trial.start_keeper(gone);
+            trial.keeper_is_up(gone);
+        }
+        let now = runs(&monitor, whole).await.unwrap();
+        let counts = knows(&monitor, &name).await;
+        let new = format!("{round}\n{round}");
+        assert_eq!(now, if counts { new } else { before }, "{after}: {said:?}");
+        let word = match &said {
+            None => "nobody asked".to_owned(),
+            Some(Err(_)) => "no word".to_owned(),
+            Some(Ok(said)) => {
+                if said.outcome() != Outcome::Unknown {
+                    let true_word = (said.outcome() == Outcome::Counts) == counts;
+                    assert!(true_word, "{after}: told {said:?}, and it is not so");
+                }
+                format!("{:?}", said.outcome())
+            }
+        };
+        told[usize::from(counts)] += 1;
+        there += u32::from(counts);
+        *seen
+            .entry(format!("{cut:?}: {word}, there: {counts}"))
+            .or_default() += 1;
+        trial.keep_up(&mut monitor, &[0, 1, 2]).await;
+    }
+    for (what, times) in &seen {
+        println!("virtax-try:   {what}: {times} times");
+    }
+    println!(
+        "virtax-try: {rounds} attempts were cut off somewhere: {there} are there whole, the others never were"
+    );
+    assert!(there > 0 && there < rounds as u32, "each is to be seen");
+    connection.close();
+    drop(monitor.program);
+}

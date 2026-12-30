@@ -780,6 +780,57 @@ impl Orders {
         Ok(None)
     }
 
+    /// Runs an attempt, and answers once it is over. Whoever asked and goes away before that has it fail: this is dropped then.
+    async fn attempts(
+        &self,
+        first: proto::CallRequest,
+    ) -> Result<Response<Answers<proto::Characters>>, Status> {
+        let said = first.said.unwrap_or_default().bytes;
+        let asked = <virtax_machine::proto::Attempt as prost::Message>::decode(said.as_slice())
+            .map_err(|error| Status::invalid_argument(format!("no attempt: {error}")))?;
+        let (run, attempt, connector) = self
+            .blocking(|shared| {
+                let holding = lock(&shared.holding);
+                let Holding::Busy(held) = &*holding else {
+                    return Err(unoccupied());
+                };
+                if held.ending {
+                    return Err(ending());
+                }
+                let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
+                    return Err(wrong_phase(held.phase));
+                };
+                let attempt = vm
+                    .attempts()
+                    .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+                // Init's other connections hear nothing meanwhile, and are no worse for it.
+                vm.is_silent(true);
+                Ok((held.run, attempt, vm.connector()))
+            })
+            .await?;
+        let ran = crate::attempt::run(attempt, &connector, asked).await;
+        if !matches!(ran, Ok((_, Some(_)))) {
+            self.blocking(move |shared| {
+                if let Holding::Busy(held) = &*lock(&shared.holding)
+                    && held.run == run
+                    && let Some(vm) = &held.vm
+                {
+                    vm.is_silent(false);
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        let (said, failed) = ran?;
+        let bytes = prost::Message::encode_to_vec(&said);
+        let answer = tokio_stream::once(Ok(proto::Characters { bytes })).map(move |said| {
+            // The machine goes back once this is said and dropped.
+            let _until = &failed;
+            said
+        });
+        Ok(Response::new(Box::pin(answer)))
+    }
+
     pub async fn finish(&self) {
         let _ = self
             .blocking(|shared| {
@@ -1916,6 +1967,9 @@ impl vmm_server::Vmm for Orders {
         let first = said.message().await?.ok_or_else(|| {
             Status::invalid_argument("a call names its method in its first message")
         })?;
+        if first.method == crate::attempt::METHOD {
+            return self.attempts(first).await;
+        }
         let own = crate::call::on_its_own(&first.method);
         let (run, channel) = self
             .blocking(move |shared| {
