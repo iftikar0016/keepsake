@@ -195,6 +195,11 @@ impl Round {
                     _ => Event::Alone,
                 },
                 _ if first => Event::Any,
+                // Whoever goes on after that goes on with the change, too.
+                _ if steps && dice.percent(35) => match dice.below(2) {
+                    0 => Event::Both,
+                    _ => Event::Alone,
+                },
                 0 => Event::KeeperStarts,
                 1 => Event::KeeperIsBack,
                 2 => Event::Claims,
@@ -470,6 +475,8 @@ struct Lab {
     /// The three that keep the machine, and the step to others that is under way.
     three: [usize; 3],
     change: Option<Change>,
+    /// The last term that was given while both threes counted.
+    both: Option<u64>,
     /// Those that are no keepers any more, or never became one, and are to forget what they have.
     leaves: Vec<(usize, Option<JoinHandle<anyhow::Result<()>>>)>,
     /// What the keepers say that they claimed for silence.
@@ -596,6 +603,7 @@ impl Lab {
             pauses: [Instant::now(); SERVERS],
             three: [0, 1, 2],
             change: None,
+            both: None,
             leaves: Vec::new(),
             says_gone,
             hears_gone,
@@ -1143,7 +1151,10 @@ impl Lab {
             true => now == three || Some(&now) == to.as_ref(),
             false => now == three && Some(&next) == to.as_ref(),
         };
-        self.tally.of_both += u64::from(!next.is_empty());
+        if !next.is_empty() {
+            self.tally.of_both += 1;
+            self.both = Some(claimed.term);
+        }
         if !is_right {
             return Err(format!(
                 "term {} is kept by {now:?} and soon {next:?}, and it was {three:?} and to be {to:?}",
@@ -1573,6 +1584,13 @@ impl Lab {
             }
         }
         self.reaches(Event::Goes);
+        // The new monitor knows of the change only if the keepers do. Otherwise it is to be asked for it.
+        if let Some(change) = &mut self.change {
+            change.step = None;
+            if newest.is_some() && newest == self.both {
+                self.steps_to(Event::Both);
+            }
+        }
         while self.terms.len() > 16 {
             let old = self.terms.pop_front().expect("there are more");
             let scratch = format!("scratch-of-{}", old.term);
