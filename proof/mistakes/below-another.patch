@@ -1,0 +1,15 @@
+A claim goes on as soon as enough keepers promised, though another one refused it for a later term.
+
+diff --git a/worker/keeper/src/keeper.rs b/worker/keeper/src/keeper.rs
+index b2e4e906f..0bfef50da 100644
+--- a/worker/keeper/src/keeper.rs
++++ b/worker/keeper/src/keeper.rs
+@@ -1286,7 +1286,7 @@ impl Keeper {
+             )));
+         }
+         let enough = self.are_enough(machine, &keepers, &others, &promised);
+-        if enough && above == 0 {
++        if enough {
+             return Ok(Asked {
+                 keepers,
+                 others,
