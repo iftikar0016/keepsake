@@ -1,4 +1,5 @@
 //! How long a save takes from its last byte to its `Have`, on a real disk: `cargo test --test speed -- --ignored --nocapture`
+//! VIRTAX_TRY_PAST_MB: with so much of a past, 1024 unless said otherwise. VIRTAX_TRY_DISK: a directory on another disk.
 
 #![allow(clippy::unwrap_used)]
 
@@ -20,15 +21,26 @@ fn ticks(pid: u32) -> u64 {
     after[11].parse::<u64>().unwrap() + after[12].parse::<u64>().unwrap()
 }
 
+/// The bytes it had the disks write.
+fn written(pid: u32) -> u64 {
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+    let line = io
+        .lines()
+        .find_map(|line| line.strip_prefix("write_bytes: "));
+    line.unwrap().parse().unwrap()
+}
+
 #[test]
 #[ignore = "a measurement"]
 fn a_save_of_300_kb() {
-    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let on = std::env::var("VIRTAX_TRY_DISK").unwrap_or(env!("CARGO_TARGET_TMPDIR").into());
+    let past = std::env::var("VIRTAX_TRY_PAST_MB").unwrap_or("1024".into());
+    let root = tempfile::tempdir_in(on).unwrap();
     let mut server = Server::new(
         root.path(),
         "a",
         common::free_port(),
-        &["--started-ms", "600000"],
+        &["--started-ms", "600000", "--past-mb", &past],
     );
     server.start();
     server.wait();
@@ -74,7 +86,7 @@ fn a_save_of_300_kb() {
         ("100 a second, anywhere in its memory", 10_000, pages),
         ("as fast as it goes, in 128 MB", 0, 32 << 10),
     ] {
-        let before = ticks(pid);
+        let (before, wrote) = (ticks(pid), written(pid));
         let start = Instant::now();
         let mut took = Vec::new();
         let mut size = 0;
@@ -93,10 +105,11 @@ fn a_save_of_300_kb() {
         }
         let count = took.len();
         let ran = ticks(pid) - before;
+        let wrote = (written(pid) - wrote) as f64 / size as f64;
         let first: Vec<u128> = took.clone();
         took.sort_unstable();
         println!(
-            "{name}: {count} saves of {} KB: half within {} us, 99 in 100 within {} us, the longest {} us; {} us of processor each",
+            "{name}: {count} saves of {} KB: half within {} us, 99 in 100 within {} us, the longest {} us; {} us of processor each, {wrote:.1} bytes written for each",
             size / count / 1000,
             took[count / 2],
             took[count * 99 / 100],

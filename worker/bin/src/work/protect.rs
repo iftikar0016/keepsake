@@ -1324,7 +1324,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     return false;
                 };
                 let whole = |layer| state.layers.get(layer).is_some_and(Layer::is_whole);
-                heard.frozen.get(volume).is_none_or(|live| known.live.as_ref() == Some(live))
+                heard
+                    .frozen
+                    .get(volume)
+                    .is_none_or(|live| known.live.as_ref() == Some(live))
                     && known.frozen.iter().all(whole)
             })
         };

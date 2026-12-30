@@ -121,13 +121,19 @@ mod tests {
             (0x3000 + 4 + 2 * 7, 6),
             (0x3000 + 4, 1),
         ];
-        assert_eq!(ordinary.memory, wants.map(|(at, head)| (at, head.to_le_bytes())));
+        assert_eq!(
+            ordinary.memory,
+            wants.map(|(at, head)| (at, head.to_le_bytes()))
+        );
         let state = crate::saved::decode(&ordinary.state).unwrap();
         let queues = &state.devices[0].transport.as_ref().unwrap().queues;
         let begins = |queue: &saved::Queue| (queue.position.unwrap(), queue.under_way.len());
         for (queue, at) in queues.iter().zip([3, 9, 65534]) {
             let (position, under_way) = begins(queue);
-            assert_eq!((position.next_avail, position.next_used, under_way), (at, at, 0));
+            assert_eq!(
+                (position.next_avail, position.next_used, under_way),
+                (at, at, 0)
+            );
         }
     }
 

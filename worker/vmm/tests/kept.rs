@@ -1518,7 +1518,10 @@ async fn machines_start_from_moments_of_its_past_and_say_what_it_said_then() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let (at, was, files, made) = making.await.unwrap();
-        assert!(was <= asked && asked - was < 1_000_000_000, "{was} for {asked}");
+        assert!(
+            was <= asked && asked - was < 1_000_000_000,
+            "{was} for {asked}"
+        );
         took.push(made);
         moments.push((at, was, files));
     }
@@ -1566,7 +1569,7 @@ async fn machines_start_from_moments_of_its_past_and_say_what_it_said_then() {
             seen: None,
             boot: fitting::Boot::Kernel {
                 kernel: kernel().into(),
-                command_line: String::new().into(),
+                command_line: String::new(),
                 initramfs: None,
             },
             taps: [("eth0".into(), tap)].into_iter().collect(),
@@ -1602,11 +1605,19 @@ async fn machines_start_from_moments_of_its_past_and_say_what_it_said_then() {
                 first = heard.beat.load(Ordering::SeqCst);
             }
             let wrong = heard.wrong.lock().unwrap().clone();
-            assert!(wrong.is_none() && began.elapsed() < WITHIN, "save {at:?}: {wrong:?}, {first}");
+            assert!(
+                wrong.is_none() && began.elapsed() < WITHIN,
+                "save {at:?}: {wrong:?}, {first}"
+            );
             tokio::time::sleep(Duration::from_micros(200)).await;
         }
         // What was heard by then it had said. What it had said and was not heard yet is what was held back for a save or two.
-        let said = beats.iter().take_while(|(at, _)| *at <= was).last().unwrap().1;
+        let said = beats
+            .iter()
+            .take_while(|(at, _)| *at <= was)
+            .last()
+            .unwrap()
+            .1;
         assert!(
             (said + 1..said + 12).contains(&first),
             "save {at:?}: {said} was heard by then, and it goes on with {first}"

@@ -910,7 +910,10 @@ fn fills_up(seed: u64, makes_way: bool) -> Result<(), String> {
         if room < 4 * LEAST {
             // One more may be the journal's own, for a large save.
             let most = *most.get_or_insert(files().0 + 1);
-            assert!(files().0 <= most, "it goes on growing with {room} bytes free");
+            assert!(
+                files().0 <= most,
+                "it goes on growing with {room} bytes free"
+            );
         }
         // From here on a keeper takes in no more.
         if room < LEAST {
