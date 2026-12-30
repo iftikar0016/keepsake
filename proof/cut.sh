@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|everything|monitor|both|split|freeze|move [ROUNDS]
+#   cut.sh one|all|everything|monitor|both|split|freeze|move|heal [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
@@ -14,8 +14,10 @@
 # split    the server "memory" runs on is cut off from the other two for 12 seconds, and lives on: callers still reach it
 # freeze   the monitor of "memory" is stopped for 4 seconds, and then goes on as if nothing had been
 # move     nothing is cut off: "memory" is moved to another of its servers, and then "bank"
+# heal     a server that keeps "memory" is gone for good. Once a fourth one has its copies, the one "memory" runs on goes down
+#          too. It needs four workers, with replace_keeper_after = 20 in [common] of each one's /etc/virtax/worker.toml
 #
-# Runs on a computer outside the cluster (README.md). setup.sh writes ~/proof.env: NODES names the three servers as ssh reaches
+# Runs on a computer outside the cluster (README.md). setup.sh writes ~/proof.env: NODES names the workers as ssh reaches
 # them, EDGE_NODE the one with the pool and the public addresses, CONTROLS the addresses of the control nodes, MACHINE_memory and MACHINE_bank the machines, PORT_memory and PORT_bank their public ports at EDGE. Each round is a
 # line in results.jsonl.
 set -Eeuo pipefail; trap 'echo "cut.sh stopped at line $LINENO" >&2' ERR
@@ -34,15 +36,17 @@ went_down() { local server now; for server in "$@"; do now=
     [ -n "$now" ] && [ "$now" != "${boots[$server]}" ] || return 1; done; }
 # What a judge said last, if it came to an end.
 last() { tail -1 "$1" | jq -ce 'objects' 2> /dev/null || echo null; }
-# Every keeper has both machines whole and hears their monitors, and no server has a monitor too many.
-whole() { local server had have; for _ in $(seq 360); do had=0 have=""
+# The servers whose keeper has all of a machine and hears its monitor.
+keep() { local server; for server in "${!NODES[@]}"; do ! ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null | grep -q "^$1 .*save .*  connected" || echo "$server"; done; }
+# Three keepers have each machine whole and hear its monitor, and no server has a monitor too many.
+whole() { local server had one have; for _ in $(seq 360); do had=0 have=""
     for server in "${!NODES[@]}"; do
-      had=$((had + $(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null | grep -c "save .*  connected" || true)))
+      one=$(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null | grep -c "save .*  connected" || true); had=$((had + one))
       # One monitor has memory for each machine: the one that runs it, or the one that stands by. One more is known to nobody.
-      have+=$(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo sh -c 'pgrep -x virtax-vmm | while read p; do ls -l /proc/\$p/fd 2> /dev/null | grep -q virtax-memory && echo x; done | wc -l'" 2> /dev/null || true)
+      have+=" $one/$(ssh -o ConnectTimeout=2 "${NODES[$server]}" "sudo sh -c 'pgrep -x virtax-vmm | while read p; do ls -l /proc/\$p/fd 2> /dev/null | grep -q virtax-memory && echo x; done | wc -l'" 2> /dev/null || true)"
     done
-    [ $had = $((2 * ${#NODES[@]})) ] && [ "$have" = 222 ] && return; sleep 0.5; done
-  echo "after three minutes keepers have $had of $((2 * ${#NODES[@]})) copies whole, and the servers $have monitors with memory where each should have 2"; return 1; }
+    [ $had = 6 ] && ! grep -qvE '^([0-9]+)/\1$' <<< "$(tr ' ' '\n' <<< "${have# }")" && return; sleep 0.5; done
+  echo "after three minutes keepers have $had of 6 copies whole. Copies and monitors with memory on each server, which should be as many:$have"; return 1; }
 # The monitor that writes what the machine's disk is told: one that only stands by for it does not.
 kill_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && kill -9 \$p && echo hit; done; true'"; }
 freeze_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && { kill -STOP \$p && sleep 4 && kill -CONT \$p && echo hit; }; done; true'"; }
@@ -58,7 +62,7 @@ table ip cut_off {
 RULES
 }
 for round in $(seq "$rounds"); do
-  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30
+  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30; [ "$how" = heal ] && seconds=90; healed=null
   declare -A boots=(); for server in "${!NODES[@]}" ${EDGE_NODE:+edge}; do boots[$server]=$(boot "$server"); [ -n "${boots[$server]}" ]; done; hit=1
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
   python3 bank.py "$EDGE" "$PORT_bank" "$seconds" 8 < /dev/null > said.bank 2>&1 & bank=$!
@@ -73,6 +77,11 @@ for round in $(seq "$rounds"); do
     everything) down "${!NODES[@]}" edge ;;
     both) down "$from"; second=$from; for _ in $(seq 100); do second=$(on "$MACHINE_memory"); [ "$second" != "$from" ] && break; sleep 0.1; done
       if [ "$second" != "$from" ]; then down "$second"; else hit=0; fi ;;
+    heal) # One that runs neither, if there is one. It starts again, but nothing of a keeper or a worker does there.
+      gone=$(keep "$MACHINE_memory" | grep -vx -e "$from" -e "$bank_from" | head -1 || true); [ -n "$gone" ] || gone=$(keep "$MACHINE_memory" | grep -vx "$from" | head -1)
+      ssh "${NODES[$gone]}" "sudo systemctl disable -q virtax-keeper virtax-worker 2> /dev/null; sync"; down "$gone"; lost=$(date +%s.%N)
+      for _ in $(seq 120); do [ "$(keep "$MACHINE_memory" | grep -vxc "$gone")" = 3 ] && [ "$(keep "$MACHINE_bank" | grep -vxc "$gone")" = 3 ] && healed=$(bc <<< "$(date +%s.%N) - $lost") && break; sleep 0.3; done
+      if [ "$healed" = null ]; then hit=0; else down "$from"; fi ;;
   esac
   failed=0; wait $memory || failed=1; wait $bank || failed=1
   # What was to go down did go down: a round in which less happened than its name says is not counted as a good one.
@@ -81,14 +90,17 @@ for round in $(seq "$rounds"); do
     all) went_down "${!NODES[@]}" || hit=0 ;;
     everything) went_down "${!NODES[@]}" edge || hit=0 ;;
     both) [ $hit = 0 ] || went_down "$from" "$second" || hit=0 ;;
+    heal) went_down "$gone" || hit=0; [ $hit = 0 ] || went_down "$from" || hit=0
+      # It comes back: every other time with its old copies, which nobody asks for any more, else as after a new disk.
+      ssh "${NODES[$gone]}" "sudo sh -c '[ $((round % 2)) = 1 ] || rm -rf /var/lib/virtax/keeper/*; systemctl enable -q --now virtax-keeper virtax-worker 2> /dev/null'" ;;
   esac
   said_memory=$(last said.memory) said_bank=$(last said.bank)
   [ "$said_memory" != null ] && [ "$said_bank" != null ] || failed=1 # A judge that broke off found something it was not made for.
   # Nobody noticed anything: then the machine was not hit either.
   if [ $failed = 0 ] && { [ $hit = 0 ] || { [ "$how" != move ] && ! jq -e '([.longest_silence_s, .longest_deaf_s] | max) > 0.09' <<< "$said_memory" > /dev/null; }; }; then echo "$how $round: the machine was not hit; not counted"; continue; fi
   jq -nc --arg how "$how" --argjson round "$round" --argjson failed "$failed" --arg cut "$cut" --arg from "$from" --arg to "$(on "$MACHINE_memory")" --arg bank_from "$bank_from" --arg bank_to "$(on "$MACHINE_bank")" \
-    --argjson memory "$(jq -c 'if . then del(.marks) else . end' <<< "$said_memory")" --argjson bank "$said_bank" \
-    '{how:$how,round:$round,failed:$failed,cut:$cut,from:$from,to:$to,bank_from:$bank_from,bank_to:$bank_to,memory:$memory,bank:$bank}' | tee -a results.jsonl |
+    --argjson memory "$(jq -c 'if . then del(.marks) else . end' <<< "$said_memory")" --argjson bank "$said_bank" --argjson healed "$healed" \
+    '{how:$how,round:$round,failed:$failed,cut:$cut,from:$from,to:$to,bank_from:$bank_from,bank_to:$bank_to,memory:$memory,bank:$bank} + (if $healed then {healed_s:$healed} else {} end)' | tee -a results.jsonl |
     jq -r '"\(.how) \(.round): \(if .failed == 0 then "all well" else "FAILED" end); memory \(.from) to \(.to), silent \(.memory.longest_silence_s) s, listeners \(.memory.longest_deaf_s) s, \(.memory.answers) answers; bank \(.bank_from) to \(.bank_to), silent \(.bank.longest_silence_s) s, \(.bank.commits) commits"'
   [ "$failed" = 0 ] || { mkdir -p failed; cp said.memory "failed/$how.$cut.memory"; cp said.bank "failed/$how.$cut.bank"; grep -hE "WRONG|BROKEN|FORGOTTEN|REBORN|Error" said.memory said.bank | head -5 || true; }
 done
