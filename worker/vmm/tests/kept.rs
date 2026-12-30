@@ -2322,6 +2322,11 @@ async fn nobody_gets_a_save_while_an_attempt_is_under_way() {
             let refused = refused.expect_err("an attempt is under way");
             assert!(refused.message().contains("attempt"), "{refused}");
         }
+        // Another command gets to run, and nobody hears what it says.
+        let other = runs(&monitor, "cat /n; echo seen > /other");
+        tokio::pin!(other);
+        let early = tokio::time::timeout(Duration::from_millis(400), &mut other).await;
+        assert!(early.is_err(), "an attempt was heard of early: {early:?}");
         let now = trial.kept_by(&mut client).await;
         assert_eq!(
             (now.taken, now.confirmed),
@@ -2330,6 +2335,8 @@ async fn nobody_gets_a_save_while_an_attempt_is_under_way() {
         );
         let said = asked.await.unwrap();
         assert_eq!(said.outcome(), Outcome::Counts, "{said:?}");
+        assert_eq!(other.await.unwrap(), "one");
+        assert_eq!(runs(&monitor, "cat /other").await.unwrap(), "seen");
     }
     trial.goes_on("others asked for saves").await;
     connection.goes_on("others asked for saves").await;
