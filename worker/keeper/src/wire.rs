@@ -319,6 +319,9 @@ pub enum Ask {
         /// Whether it would promise that. It says the same as if it did, and nothing changes.
         #[serde(default)]
         only_asks: bool,
+        /// The newest save that the one who asks has itself.
+        #[serde(default)]
+        has: Option<At>,
     },
     /// From a monitor that ends being protected, on a connection of its own, and between keepers: everything the machine
     /// wrote up to the save `at` is in its volumes, flushed. For a monitor that is its last save, in its own term: a keeper
@@ -392,6 +395,10 @@ pub enum Answer {
         memory: Vec<Run>,
         #[serde(default)]
         disks: Vec<Disk>,
+        /// This keeper has a newer save than the one who asks, and the saves in between are not at hand any more: to go on from
+        /// it, that one would need a whole copy.
+        #[serde(default)]
+        far: bool,
     },
     /// The machine may run here, in `term`, with these keepers. `dir` holds what it goes on from; nothing, and `at` 0, for
     /// one that begins to be kept.
@@ -1315,6 +1322,7 @@ mod tests {
             silent: true,
             knows: (3, 1),
             only_asks: false,
+            has: None,
         };
         let bytes = says(Kind::Ask, 0, &ask);
         assert_eq!(said::<Ask>(&bytes[HEAD..]).unwrap(), ask);

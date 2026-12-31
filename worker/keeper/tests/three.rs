@@ -770,6 +770,7 @@ fn a_stranger(at: &str, dice: &mut Dice) {
             silent: false,
             knows: (0, 0),
             only_asks: false,
+            has: None,
         }),
         2 => ask(Ask::Forget {
             machine,
@@ -1032,6 +1033,7 @@ fn promise(term: u64, to: &str) -> Ask {
         silent: false,
         knows: (0, 0),
         only_asks: false,
+        has: None,
     }
 }
 
@@ -1267,6 +1269,70 @@ fn a_refusal_that_comes_after_enough_promised_counts_too() {
     assert!(claimed.term > 40, "claimed in term {}", claimed.term);
     assert_eq!(claimed.at.save, 3);
     opens(&cluster, &image, &b_knows, 2, "b", claimed.term);
+}
+
+/// a is gone, and b, the first in line, came back a moment ago: it has the machine as it was before, and not the saves since.
+/// c has all of it, and goes first, instead of standing by while b gets a whole copy. If no worker listens on c, b does go on,
+/// from all that c has.
+fn b_is_far_behind(c_listens: bool) {
+    let root = Root::default();
+    let options = ["--half-mb", "2", "--started-ms", "0", "--line-ms", "400"];
+    let cluster = Servers::new(root.path(), &options);
+    (0..3).for_each(|server| cluster.start(server));
+    let (mut image, last, mut streams) = by_hand(&cluster, &cluster.keepers(), false);
+    let at = At { save: 3, ..last };
+    for server in [0, 2] {
+        // Whoever gets a copy anew has no save before it at hand.
+        image
+            .pieces(|piece| send(&mut streams[server], &piece))
+            .unwrap();
+    }
+    let save = image.save(at, last, 0, 3, 3, &mut Dice(8));
+    for server in [0, 2] {
+        send(&mut streams[server], &save).unwrap();
+        send(&mut streams[server], &frame_of_whole(at)).unwrap();
+        assert_eq!(receive(&mut streams[server]).unwrap().0.kind, Kind::Have);
+    }
+    // The monitor is heard by all until somebody listens on both.
+    let listen = Arc::new(AtomicBool::new(false));
+    let of = listen.clone();
+    let speaks = spawn(move || {
+        while !of.load(Ordering::Acquire) {
+            for stream in &mut streams {
+                send(stream, &frame(Kind::Beat, at.save, &[])).unwrap();
+            }
+            sleep(ms(20));
+        }
+        streams
+    });
+    let mut on_b = cluster.client(1).watch().unwrap();
+    let mut on_c = c_listens.then(|| cluster.client(2).watch().unwrap());
+    cluster.servers[0].lock().unwrap().kill();
+    listen.store(true, Ordering::Release);
+    let _streams = speaks.join().unwrap();
+    let start = Instant::now();
+
+    let promised = || cluster.client(1).state().unwrap()[0].promised;
+    until("claimed", || promised() > last.term);
+    let gone = on_c.as_mut().unwrap_or(&mut on_b).hear().unwrap();
+    // b lets c go first for 1050 ms, from 250 ms on.
+    assert!(start.elapsed() < ms(4000), "{:?}", start.elapsed());
+    assert_eq!((gone.term, gone.at), (last.term + 1, at));
+    let to = cluster.client(1).state().unwrap()[0].promised_to.clone();
+    assert_eq!(to, if c_listens { "c" } else { "b" });
+    let log = std::fs::read_to_string(root.path().join("b/log")).unwrap();
+    assert_eq!(log.contains("fetched up to"), !c_listens, "{log}");
+    assert!(log.contains("c has all of it, and may go first"), "{log}");
+}
+
+#[test]
+fn whoever_has_all_of_it_goes_first() {
+    b_is_far_behind(true);
+}
+
+#[test]
+fn one_that_lacks_much_goes_on_if_nobody_else_does() {
+    b_is_far_behind(false);
 }
 
 /// A server goes down just as it goes on with a machine, before its monitor says a word: with `opened`, one did open the machine,
@@ -1769,6 +1835,7 @@ fn a_machine_that_was_forgotten_never_comes_back_unless_its_monitor_goes_on() {
         silent: false,
         knows: (0, 0),
         only_asks: false,
+        has: None,
     };
     assert_eq!(ask(&cluster.at(1), &promise).0, Kind::Answer);
     let of_the_claim = At {
@@ -2311,6 +2378,7 @@ fn what_a_failed_claim_was_promised_keeps_nobody_from_a_machine_whose_keepers_ch
             silent: true,
             knows: (1, 1),
             only_asks: false,
+            has: None,
         };
         // c promises, and d is not asked. Unless b was faster.
         let waits = || {

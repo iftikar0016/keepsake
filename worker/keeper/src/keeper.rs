@@ -538,6 +538,7 @@ impl Keeper {
                 silent,
                 knows,
                 only_asks,
+                has,
             } => {
                 if begin {
                     if let Err(why) = self.room() {
@@ -588,6 +589,7 @@ impl Keeper {
                             keepers: given.keepers,
                             memory: made_of.memory,
                             disks: made_of.disks,
+                            far: given.newest > has && found.since(has).is_none(),
                         }
                     }
                     Err(NotPromised::Promised(refused)) => {
@@ -609,6 +611,7 @@ impl Keeper {
                         keepers: Set::default(),
                         memory: Vec::new(),
                         disks: Vec::new(),
+                        far: false,
                     }
                 }
                 None => Answer::No {
@@ -1052,6 +1055,7 @@ impl Keeper {
                 silent: true,
                 knows: about.keepers.date(),
                 only_asks: true,
+                has: None,
             };
             // Whoever has the machine promised that term to itself, last of all.
             let has_it = question(&self.options.key, &server.at, &ask).is_ok_and(
@@ -1209,6 +1213,7 @@ impl Keeper {
         let About {
             token, mut keepers, ..
         } = machine.known.now();
+        let has = machine.newest();
         let mut others: Vec<Name> = Vec::new();
         let (tell, answers) = channel();
         // Those that were not asked yet, and how many that are.
@@ -1228,6 +1233,7 @@ impl Keeper {
                     silent,
                     knows: keepers.date(),
                     only_asks,
+                    has,
                 };
                 let place = others.len();
                 others.push(other.clone());
@@ -1242,6 +1248,7 @@ impl Keeper {
         let mut promised = Vec::new();
         let mut forgotten = Vec::new();
         let mut made_of = None;
+        let mut ahead = None;
         let mut above = 0;
         let mut whys = Vec::new();
         let mut waits = ask_those(&keepers, &mut others);
@@ -1272,7 +1279,11 @@ impl Keeper {
                     keepers: known,
                     memory,
                     disks,
+                    far,
                 })) => {
+                    if far {
+                        ahead = Some(others[place].name.clone());
+                    }
                     if !memory.is_empty() {
                         made_of = Some(Shape { memory, disks });
                     }
@@ -1311,6 +1322,7 @@ impl Keeper {
                 promised,
                 forgotten,
                 made_of,
+                ahead,
                 whys,
                 answers,
             });
@@ -1355,7 +1367,16 @@ impl Keeper {
         // server, and refuses every lower term from then on, which is not for a claim that comes to nothing. So they are asked
         // whether they would, and then to do it.
         if !begin {
-            self.asks(machine, term, begin, silent, true)?;
+            let asked = self.asks(machine, term, begin, silent, true)?;
+            // This server came back just now, say, and is still getting its copy. The machine would stand still until all of that
+            // is fetched, while somebody could go on with it at once, whose turn may only come a little later.
+            if silent
+                && let Some(ahead) = asked.ahead
+                && machine.gives_way(&self.options.times)
+            {
+                let why = anyhow!("{ahead} has all of it, and may go first");
+                return Err(NotClaimed::No(why));
+            }
         }
         let Asked {
             mut keepers,
@@ -1363,6 +1384,7 @@ impl Keeper {
             mut promised,
             mut forgotten,
             made_of,
+            ahead: _,
             whys,
             answers,
         } = self.asks(machine, term, begin, silent, false)?;
@@ -1588,6 +1610,8 @@ struct Asked {
     /// The same, and up to which save it forgot the machine.
     forgotten: Vec<(Option<At>, Option<At>)>,
     made_of: Option<Shape>,
+    /// One that has more of the machine than this keeper could get without a whole copy.
+    ahead: Option<String>,
     /// Why some did not.
     whys: Vec<String>,
     /// Somebody may still say something.

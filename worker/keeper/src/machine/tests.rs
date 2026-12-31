@@ -352,6 +352,29 @@ fn a_server_that_was_gone_makes_no_turn_longer() {
     assert_eq!(turn_of("b", 4), 2 * times.taken, "c had one");
 }
 
+/// Another keeper that has more goes first, but only for a while, however often this one asks. That begins anew once the monitor
+/// was heard again.
+#[test]
+fn another_keeper_goes_first_for_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = a_machine(dir.path(), &Arc::default());
+    let times = Times {
+        silence: Duration::from_millis(30),
+        line: Duration::from_millis(10),
+        ..Times::default()
+    };
+    let start = now();
+    while machine.gives_way(&times) {
+        assert!(now() < start + 10_000);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(now() >= start + 50, "{} ms", now() - start);
+    assert!(!machine.gives_way(&times));
+    machine.hears();
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(machine.gives_way(&times));
+}
+
 /// A save may have a gigabyte. To make room for all of that at once takes longer than a server may be silent, and nothing is
 /// heard meanwhile.
 #[test]

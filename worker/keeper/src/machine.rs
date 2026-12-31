@@ -237,6 +237,9 @@ struct Held {
     /// Since when the server whose monitor has not spoken yet cannot be reached, or does not have the machine, and how often it
     /// was asked.
     missed: Option<(u64, u32)>,
+    /// Since when it lets another keeper claim the machine first. Of a time before the monitor was heard last, it counts for
+    /// nothing.
+    way: Option<u64>,
     damaged: Option<String>,
     /// The disk failed, or the machine is dropped: nothing more is said for it.
     broken: Option<String>,
@@ -428,6 +431,7 @@ impl Machine {
                 since: Since::Started(now()),
                 turn: Turn::default(),
                 missed: None,
+                way: None,
                 damaged,
                 broken: None,
                 flushes: VecDeque::new(),
@@ -1152,6 +1156,16 @@ impl Machine {
             until = until.min(after(gone, times.silence));
         }
         (now() >= until).then_some(about.to)
+    }
+
+    /// Whether another keeper, which has more of the machine, may claim it first. Not for long: it may have no worker that
+    /// listens.
+    pub fn gives_way(&self, times: &Times) -> bool {
+        let mut held = lock(&self.held);
+        let heard = self.heard.load(Ordering::Acquire);
+        let since = held.way.filter(|way| *way > heard).unwrap_or_else(now);
+        held.way = Some(since);
+        now() < since + (times.silence + times.line * 2).as_millis() as u64
     }
 
     /// Whether a machine that was given up may be read back now. Its threads are done then, and nothing is made or removed in its
