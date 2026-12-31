@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|everything|monitor|both|stuck|split|freeze|restart|move|moving|drain|heal|attempt [ROUNDS]
+#   cut.sh one|all|everything|monitor|both|behind|stuck|split|freeze|restart|move|moving|drain|heal|attempt [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
@@ -11,6 +11,8 @@
 # everything  all three do, and the server that has the pool and the public addresses with them
 # monitor  only the monitor of "memory" is killed
 # both     the server "memory" runs on, and the one it runs on then, a moment after it went on there
+# behind   the server that is next in line for "memory" goes down and comes back, and as its new copy is on the way there, the one
+#          "memory" runs on goes down. The third one has everything
 # stuck    the server that is next in line for "memory" cannot start a machine any more: its KVM is away. Then the one "memory"
 #          runs on goes down. The third one gets its turn after ten seconds
 # split    the server "memory" runs on is cut off from the other two for 12 seconds, and lives on: callers still reach it
@@ -35,6 +37,8 @@ cd "$(dirname "$0")"; . ~/virtax/env; . ~/proof.env; how=$1 rounds=${2:-1}
 # Where a machine runs, as the keeper with the highest term says: a control node that was just started may still tell of before.
 state() { local server; for server in "${!NODES[@]}"; do timeout 3 ssh -o ConnectTimeout=1 "${NODES[$server]}" "sudo virtax-keeper state" 2> /dev/null & done; wait; }
 on() { local said; while :; do said=$(state | sed -n "s/^$1  on \([^ ]*\)  term \([0-9]*\) .*/\2 \1/p" | sort -n | tail -1); [ -z "$said" ] || { echo "${said#* }"; return; }; sleep 0.1; done; }
+# The first of the servers that would go on with "memory" if the one it runs on went down.
+next() { vx --json machine get "$MACHINE_memory" | jq -r --arg on "$from" '[.protected.keepers[] | select(. != $on)][0]'; }
 reach() { [ "$1" = edge ] && echo "$EDGE_NODE" || echo "${NODES[$1]}"; }
 # At one moment on all of them: their clocks agree to well under a millisecond (Google's servers take the time from their host).
 down() { local at server; at=$(date -d '+2 seconds' +%s%N); for server in "$@"; do ssh "$(reach "$server")" "sudo sh -c 'echo 1 > /proc/sys/kernel/sysrq; while [ \$(date +%s%N) -lt $at ]; do :; done; echo b > /proc/sysrq-trigger'" > /dev/null 2>&1 & done; sleep 2; }
@@ -74,7 +78,7 @@ table ip cut_off {
 RULES
 }
 for round in $(seq "$rounds"); do
-  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [ "$how" = both ] && seconds=60; [ "$how" = split ] && seconds=30; [[ "$how" = stuck || "$how" = restart ]] && seconds=40; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null tries=() attempts=null
+  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [[ "$how" = both || "$how" = behind ]] && seconds=60; [ "$how" = split ] && seconds=30; [[ "$how" = stuck || "$how" = restart ]] && seconds=40; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null tries=() attempts=null
   declare -A boots=(); for server in "${!NODES[@]}" ${EDGE_NODE:+edge}; do boots[$server]=$(boot "$server"); [ -n "${boots[$server]}" ]; done; hit=1
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
   python3 bank.py "$EDGE" "$PORT_bank" "$seconds" 8 < /dev/null > said.bank 2>&1 & bank=$!
@@ -96,7 +100,14 @@ for round in $(seq "$rounds"); do
     everything) down "${!NODES[@]}" edge ;;
     both) down "$from"; second=$from; for _ in $(seq 100); do second=$(on "$MACHINE_memory"); [ "$second" != "$from" ] && break; sleep 0.1; done
       if [ "$second" != "$from" ]; then down "$second"; else hit=0; fi ;;
-    stuck) next=$(vx --json machine get "$MACHINE_memory" | jq -r --arg on "$from" '[.protected.keepers[] | select(. != $on)][0]')
+    behind) next=$(next) # The monitor there knows first: its connection to that keeper breaks, and comes back.
+      ssh "${NODES[$from]}" "sudo bash -s" > /dev/null 2>&1 <<WATCH &
+echo 1 > /proc/sys/kernel/sysrq; monitor=; for p in \$(pgrep -x virtax-vmm); do ! ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ || monitor=\$p; done
+hears() { ss -Htnp state established dst ${NODES[$next]#*@}:7410 | grep -q "pid=\$monitor,"; }
+while hears; do sleep 0.02; done; until hears; do sleep 0.02; done; sleep 0.$((RANDOM % 10)); echo b > /proc/sysrq-trigger
+WATCH
+      down "$next" ;;
+    stuck) next=$(next)
       [ -n "$(cripple "$next")" ] || hit=0; down "$from" ;;
     drain) begins=$(date +%s.%N); vx node drain "$from" > /dev/null || hit=0
       for _ in $(seq 150); do vx node list | grep -q "^$from .* drained " && healed=$(bc <<< "$(date +%s.%N) - $begins") && break; sleep 0.2; done
@@ -125,6 +136,8 @@ for round in $(seq "$rounds"); do
     all) went_down "${!NODES[@]}" || hit=0 ;;
     everything) went_down "${!NODES[@]}" edge || hit=0 ;;
     both) [ $hit = 0 ] || went_down "$from" "$second" || hit=0 ;;
+    behind) went_down "$next" "$from" || hit=0 # In time: that copy was never whole.
+      ! ssh "${NODES[$next]}" "sudo journalctl -q -b -o cat -u virtax-keeper 2> /dev/null" | grep "^$MACHINE_memory: " | grep -A 1 "a full copy begins" | sed -n 2p | grep -q "is whole" || hit=0 ;;
     stuck) [ "$(on "$MACHINE_memory")" != "$next" ] || hit=0; mend "$next"; went_down "$from" || hit=0
       # Now and then the third one is faster, and nobody ever asked the one that cannot.
       ssh "${NODES[$next]}" "sudo journalctl -q -o cat --since @${cut%.*} -u virtax-keeper | grep -q '^$MACHINE_memory: .* claimed for this server'" || hit=0 ;;
