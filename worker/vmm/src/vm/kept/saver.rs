@@ -65,10 +65,20 @@ struct Pace {
 const IDLE_SHARE: f64 = 0.35;
 /// A save that is larger is taken sooner after the one before.
 const SMALL: usize = links::HEAVY / 2;
-/// While a save larger than this is looked through, a machine that goes on changes as much again: so for some saves after it
-/// the machine stands still until they are on their way.
-const HUGE: usize = 4 * links::HEAVY;
-const SOME: u32 = 20;
+/// Before it may have changed more than this a machine is saved even if nobody waits for it: whoever hears from it next waits
+/// until two keepers have all of that.
+const LARGE: usize = 2 * links::HEAVY;
+/// A machine is taken to change its memory as fast as it did at its fastest, by so much less with each save since.
+const SLOWS: f64 = 0.9;
+/// One that wrote so many pages that it had not written for a while writes as fast as it can, and there are more to come.
+const MANY: usize = if cfg!(test) {
+    1024
+} else {
+    2 * LARGE / wire::PAGE
+};
+/// How often that is looked at while nobody waits for a save, unless to look takes longer than a fiftieth of that, or the
+/// machine's processors hardly run.
+const LOOKS: Duration = Duration::from_millis(10);
 /// So long at most a machine stands still because too much is on its way to its keepers. If they are gone, that helps nobody.
 const BRAKED: Duration = Duration::from_secs(1);
 /// How much the last save counts in how busy the machine is taken to be.
@@ -99,6 +109,19 @@ impl Pace {
         let small = went.mul_f64(SMALL as f64 / bytes.max(1) as f64);
         pause.min(small).max(self.least)
     }
+
+    /// How long after the start of a save the next one is taken even if nobody waits for it, when the machine changes `fast`
+    /// bytes in a second.
+    fn latest(&self, fast: f64) -> Duration {
+        Duration::from_secs_f64(LARGE as f64 / fast.max(1.0)).clamp(self.least, self.most)
+    }
+}
+
+/// Whether a machine's next save would be large if it went on while this one is looked through. This one is already, as far as
+/// is known so far: `found` bytes, and `fresh` pages that it had not written for a while. Or it changes `fast` bytes in a
+/// second, and this one is looked through for as long as the last one `looked`.
+fn grows(found: usize, fresh: usize, fast: f64, looked: Duration) -> bool {
+    fresh > MANY || found as f64 + fast * looked.as_secs_f64() > links::HEAVY as f64
 }
 
 /// A machine whose processors did nothing for this long has nothing to do.
@@ -413,8 +436,10 @@ struct Taker {
     wiped: bool,
     /// How large the last save was.
     bytes: usize,
-    /// For how many more the machine stands still until they are on their way.
-    holds: u32,
+    /// How long it was looked through once the machine might have gone on.
+    looked: Duration,
+    /// How many bytes the machine changes in a second, by its large saves of late.
+    fast: f64,
 }
 
 impl Taker {
@@ -445,7 +470,8 @@ impl Taker {
             state: subject.state,
             wiped,
             bytes: 0,
-            holds: 0,
+            looked: Duration::ZERO,
+            fast: 0.0,
         };
         Ok((taker, place))
     }
@@ -454,7 +480,7 @@ impl Taker {
     fn run(&mut self, links: &Links, pace: Pace, mut look: Look, over: &AtomicBool) {
         let over = || over.load(Ordering::Acquire);
         let mut last = Instant::now();
-        let mut pause = Duration::ZERO;
+        let (mut pause, mut latest) = (Duration::ZERO, pace.most);
         // Since when no save could be taken.
         let mut failing: Option<Instant> = None;
         let (mut busy, mut ran, mut looked) = (1.0, self.stopper.ran(), Instant::now());
@@ -474,7 +500,7 @@ impl Taker {
                         look_again();
                     }
                 }
-                let _ = self.bell.rings(last + pace.most);
+                self.waits(last + latest);
             }
             if over() {
                 self.finder.wake(false);
@@ -507,15 +533,24 @@ impl Taker {
                         busy += (share.clamp(0.0, 1.0) - busy) * NEWEST;
                     }
                     ran = now;
+                    if held.is_some() {
+                        self.fast *= SLOWS;
+                        // A small save says little: what a machine writes over and over is in it once, however long that was.
+                        if self.bytes > links::HEAVY && !went.is_zero() {
+                            self.fast = self.fast.max(self.bytes as f64 / went.as_secs_f64());
+                        }
+                    }
+                    latest = pace.latest(self.fast);
                     match held {
                         // What was said since is the first that has to wait: not for long.
                         Some(_) if was_open && !links.is_open() => pace.least,
                         Some(held) => {
-                            braked = self.brake(links, still.flatten(), over);
+                            braked = self.brake(links, still.flatten(), last, over);
                             if !braked.is_zero() {
                                 last = Instant::now();
                             }
                             pace.sooner(pace.after(held, busy), went, self.bytes)
+                                .min(latest)
                         }
                         None => pace.most,
                     }
@@ -542,14 +577,20 @@ impl Taker {
 
     /// A machine that changes more than its keepers take in stands still until they have most of it, and for how long it did.
     /// If it went on its saves would grow and grow, and whoever hears from it would wait for longer and longer behind them.
-    /// `still` holds it since its last save.
-    fn brake(&self, links: &Links, still: Option<Still>, over: impl Fn() -> bool) -> Duration {
+    /// `still` holds it since its last save, which began at `last`.
+    fn brake(
+        &self,
+        links: &Links,
+        still: Option<Still>,
+        last: Instant,
+        over: impl Fn() -> bool,
+    ) -> Duration {
         if still.is_none() && !links.is_heavy() {
             return Duration::ZERO;
         }
         let still = still.unwrap_or_else(|| Still::new(&self.stopper));
         if still.all {
-            links.lighter(still.since + BRAKED, over);
+            links.lighter(last, still.since + BRAKED, over);
         }
         still.since.elapsed()
     }
@@ -566,6 +607,25 @@ impl Taker {
             }
         }
         false
+    }
+
+    /// Waits until somebody waits for a save, or until `latest`, or until the machine wrote so much that whoever hears from it
+    /// next would wait for long.
+    fn waits(&mut self, latest: Instant) {
+        let (mut pause, mut ran) = (LOOKS, self.stopper.ran());
+        while !self.bell.rings(latest.min(Instant::now() + pause)) && Instant::now() < latest {
+            let now = self.stopper.ran();
+            if now.saturating_sub(ran) < LOOKS / 2 {
+                continue;
+            }
+            ran = now;
+            let began = Instant::now();
+            // If it cannot be asked, the save will say so.
+            if self.finder.fresh().is_ok_and(|pages| pages > MANY) {
+                return;
+            }
+            pause = LOOKS.max(began.elapsed() * 50);
+        }
     }
 
     /// Takes a save and hands it to the links, and says how long the machine stood still for it, and what still holds it.
@@ -617,9 +677,16 @@ impl Taker {
         // Before a device goes on: what a full copy reads of a disk from now on may be in no save up to this one.
         *turn = save;
         drop(shuts);
-        // The machine goes on, but not after a huge save.
-        still.since = Instant::now();
-        let still = (!open && self.holds > 0).then_some(still);
+        // The machine goes on, unless its saves would grow and grow.
+        let went_on = Instant::now();
+        still.since = went_on;
+        let grows = grows(
+            self.finder.found(),
+            self.finder.faulted,
+            self.fast,
+            self.looked,
+        );
+        let still = (!open && grows).then_some(still);
         let held = began.elapsed();
         // Full copies wait until what they read is what this save leaves.
         let changes = self.finder.changes();
@@ -640,10 +707,7 @@ impl Taker {
         let frame = wire::save(save, &head, &state, &changes, &writes, &packets);
         let changed: usize = changes.iter().map(Changes::size).sum();
         self.bytes = frame.len().max(changed / wire::PACKED);
-        self.holds = match self.bytes > HUGE {
-            true => SOME,
-            false => self.holds.saturating_sub(1),
-        };
+        self.looked = went_on.elapsed();
         links.send(save, frame, self.bytes, began, held);
         Ok(Some((held, still)))
     }

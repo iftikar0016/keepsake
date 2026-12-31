@@ -23,7 +23,10 @@ use crate::vm::kept::gate::Bell;
 use crate::vm::kept::{Device, Part, SUPERSEDED};
 
 /// The recent saves kept at hand, for a keeper that lost its connection for a moment or is slow.
-const RECENT: usize = 64 << 20;
+const RECENT: usize = if cfg!(test) { 8 << 20 } else { 64 << 20 };
+/// So many of them however large they are. Two may be unconfirmed, and one more as a full copy ends: without one of those at
+/// hand every keeper might need a full copy, and nothing would be confirmed until two have it.
+const ALWAYS: usize = 3;
 /// While a full copy is under way, saves are taken only as long as no keeper is further behind than this.
 const BEHIND: usize = 8 << 20;
 /// How much may be on its way to two keepers while the machine runs.
@@ -275,16 +278,18 @@ impl Talk {
             .sum()
     }
 
-    /// Whether another save may be taken now. At most two are unconfirmed, so that nothing piles up while keepers are slow
-    /// or missing. A full copy needs one after its end, whatever is unconfirmed. And while one is under way saves go on, now
-    /// and then, so that the one at its end isn't huge.
+    /// Whether another save may be taken now.
     fn room(&self, last: Instant) -> bool {
+        !matches!(self.trying, Trying::On | Trying::Failed(_)) && self.takes_in(last)
+    }
+
+    /// Whether the keepers take in one more than those on their way. At most two are unconfirmed, so that nothing piles up while
+    /// keepers are slow or missing. A full copy needs one after its end, whatever is unconfirmed. And while one is under way
+    /// saves go on, now and then, so that the one at its end isn't huge.
+    fn takes_in(&self, last: Instant) -> bool {
         let closes =
             |link: &Link| matches!(link.stage, Stage::Closing(at) if at >= self.taken.save);
         let copies = |link: &Link| matches!(link.stage, Stage::Copying | Stage::Closing(_));
-        if matches!(self.trying, Trying::On | Trying::Failed(_)) {
-            return false;
-        }
         self.taken.save.saturating_sub(self.confirmed) < 2
             || self.links.iter().any(closes)
             || self.links.iter().filter(|link| !link.left).any(copies)
@@ -518,10 +523,11 @@ impl Links {
         self.too_much(&lock(&self.talk))
     }
 
-    /// Waits until two keepers have so much that the machine may run, until `until`, or until `over` says to stop waiting.
-    pub fn lighter(&self, until: Instant, over: impl Fn() -> bool) {
+    /// Waits until two keepers have so much that the machine may run, and another save may follow the one that began at `last`,
+    /// until `until`, or until `over` says to stop waiting.
+    pub fn lighter(&self, last: Instant, until: Instant, over: impl Fn() -> bool) {
         let mut talk = lock(&self.talk);
-        while !over() && self.too_much(&talk) && Instant::now() < until {
+        while !over() && (self.too_much(&talk) || !talk.takes_in(last)) && Instant::now() < until {
             talk = self.wait(&self.moved, talk, Duration::from_millis(5));
         }
     }
@@ -571,6 +577,7 @@ impl Links {
             bytes,
         });
         keep(&mut talk.still, micros(still));
+        let mut gone = VecDeque::new();
         if (frame.len() - HEAD) as u64 <= wire::MOST {
             talk.held += frame.len();
             talk.recent.push_back(Frame {
@@ -579,15 +586,20 @@ impl Links {
                 bytes: Arc::new(frame),
             });
         } else {
-            talk.recent.clear();
+            gone = std::mem::take(&mut talk.recent);
             talk.held = 0;
         }
-        while talk.held > RECENT && talk.recent.len() > 1 {
-            let gone = talk.recent.pop_front().map_or(0, |gone| gone.bytes.len());
-            talk.held -= gone;
+        while talk.held > RECENT
+            && talk.recent.len() > ALWAYS
+            && let Some(first) = talk.recent.pop_front()
+        {
+            talk.held -= first.bytes.len();
+            gone.push_back(first);
         }
         drop(talk);
         self.news.notify_all();
+        // Not before: the room of a large one takes a while to give back, and every keeper waits for a word meanwhile.
+        drop(gone);
     }
 
     /// A save is about to be taken, of this number, and is handed over before what this returns is dropped. `None`: not now.
@@ -1481,4 +1493,75 @@ fn superseded(keeper: &str, why: &str) -> ! {
     tracing::error!(%keeper, "this machine is no longer run here: {why}");
     // SAFETY: ends the process; nothing of it runs any more.
     unsafe { libc::_exit(SUPERSEDED) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::virtio::mem;
+    use crate::vm::{Backing, memory};
+
+    /// Those of a machine that goes on from its fifth save, with nobody at their other ends.
+    fn links() -> Arc<Links> {
+        let from = At { term: 1, save: 5 };
+        let open = wire::Open {
+            machine: "mch_try".into(),
+            token: String::new(),
+            term: 2,
+            on: "a".into(),
+            keepers: Set::default(),
+            memory: Vec::new(),
+            disks: Vec::new(),
+        };
+        let guest = memory::make(&Backing::Plain, 64 << 20, mem::BLOCK).expect("memory");
+        let place = Place {
+            memory: Arc::new(Memory::new(&guest.guest, from.save).expect("room")),
+            devices: Arc::default(),
+            bell: Bell::default(),
+        };
+        Links::new(open, Key::default(), from, place)
+    }
+
+    fn sends(links: &Links, save: u64, bytes: usize) {
+        let frame = wire::frame(Kind::Save, save, &vec![0; bytes]);
+        links.send(save, frame, bytes, Instant::now(), Duration::ZERO);
+    }
+
+    /// Each is more than is kept at hand otherwise.
+    #[test]
+    fn the_newest_saves_are_at_hand_however_large_they_are() {
+        let links = links();
+        let at_hand = || -> Vec<u64> {
+            let talk = lock(&links.talk);
+            let held: usize = talk.recent.iter().map(|it| it.bytes.len()).sum();
+            assert_eq!(talk.held, held);
+            talk.recent.iter().map(|it| it.number).collect()
+        };
+        (6..=9).for_each(|save| sends(&links, save, RECENT));
+        assert_eq!(at_hand(), [7, 8, 9]);
+        // Small ones make up for it, for as long as there is room.
+        (10..=12).for_each(|save| sends(&links, save, 10));
+        assert_eq!(at_hand(), [10, 11, 12]);
+        (13..=20).for_each(|save| sends(&links, save, 10));
+        assert_eq!(at_hand(), (10..=20).collect::<Vec<_>>());
+    }
+
+    /// Else it would change its memory for as long as nothing could be saved.
+    #[test]
+    fn a_machine_that_is_held_goes_on_once_another_save_may_follow() {
+        let links = links();
+        let waits = || {
+            let began = Instant::now();
+            links.lighter(began, began + Duration::from_millis(100), || false);
+            began.elapsed() >= Duration::from_millis(100)
+        };
+        sends(&links, 6, 10);
+        assert!(!waits());
+        sends(&links, 7, 10);
+        assert!(waits(), "two are on their way");
+        lock(&links.talk).confirmed = 6;
+        assert!(!waits());
+        lock(&links.talk).trying = Trying::On;
+        assert!(!waits(), "no save follows, but the machine is to run");
+    }
 }

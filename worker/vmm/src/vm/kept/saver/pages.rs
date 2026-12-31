@@ -57,6 +57,11 @@ pub const SLICE: usize = 64;
 /// quarter of the time it takes to compare it and to pick out what changed. What there is more is compared at once.
 pub const COPIED: usize = if cfg!(test) { 256 } else { 8192 };
 
+/// So many pages in the log are too many, whatever is done with them: to compare them takes longer than a machine may stand
+/// still, and one that writes them over and over is held up by nothing, and changes all of them until its next save. They are
+/// all watched again.
+pub const CROWD: usize = if cfg!(test) { 8192 } else { 2 * COPIED };
+
 /// So many changed bytes that one thread found are worth packing before they go to the keepers: fewer are written to a disk about
 /// as fast as they are packed.
 const PACKED: usize = 128 << 10;
@@ -691,6 +696,11 @@ impl Finder {
         Ok(pages)
     }
 
+    /// How many of them the last save did not have to compare, or are watched again since.
+    pub fn fresh(&mut self) -> anyhow::Result<usize> {
+        Ok(self.written()?.saturating_sub(self.unwatched))
+    }
+
     /// Reads KVM's log, for all slots before anything is taken from a bitmap: what fails here loses nothing.
     fn look(&mut self) -> anyhow::Result<()> {
         let slots = &self.work.memory.slots;
@@ -780,6 +790,12 @@ impl Finder {
         self.work.copying.wait(self.compared);
     }
 
+    /// How many bytes are known to have changed once everything is copied: those of the pages that were compared at once.
+    pub fn found(&self) -> usize {
+        let found = self.work.found.iter();
+        found.map(|found| lock(found).chunks.len()).sum()
+    }
+
     /// Compares what was copied, and hands over what changed. The machine goes on meanwhile; `Memory::take` is still held.
     pub fn changes(&mut self) -> Vec<Changes> {
         self.work.comparing.open();
@@ -834,6 +850,7 @@ impl Finder {
     /// a page until KVM watches it is in no log, so the next save compares the page in any case.
     pub fn watch(&mut self) -> anyhow::Result<()> {
         self.saves = self.saves.wrapping_add(1).max(1);
+        let crowd = self.unwatched > CROWD;
         let mut rests = vec![None; self.watches.len()];
         {
             let mut list = self
@@ -851,7 +868,7 @@ impl Finder {
                     let again = *since != 0 && self.saves.wrapping_sub(*since) <= SOON;
                     *limit = if again { QUIET_LONG } else { QUIET };
                 }
-                if *quiet >= *limit {
+                if crowd || *quiet >= *limit {
                     (*quiet, *limit, *since) = (0, 0, self.saves);
                     watch.rest[page / 64] |= 1 << (page % 64);
                     self.unwatched = self.unwatched.saturating_sub(1);

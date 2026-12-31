@@ -12,6 +12,7 @@ use virtax_keeper::wire::{Run, SECTOR, Save, SaveHead};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
 
 use super::attempt::Counts;
+use super::pages::CROWD;
 use super::stand_in::{Check, Has, StandIn};
 use super::*;
 use crate::vm::bus::{Bus, lock};
@@ -89,6 +90,21 @@ const FILLS: [u8; 34] = [
     0x72, 0xe2,                         // jb the start
     0x89, 0xf5,                         // mov ebp, esi
     0xeb, 0xde,                         // jmp the start
+];
+
+/// Fills 12 MiB with random words, each processor its own, over and over and as fast as it can.
+#[rustfmt::skip]
+const REWRITES: [u8; 32] = [
+    0x89, 0xee,                         // mov esi, ebp
+    0x8d, 0x9e, 0x00, 0x00, 0xc0, 0x00, // lea ebx, [esi + 0xc00000]
+    0x89, 0xf7,                         // mov edi, esi
+    0x69, 0xc0, 0x0d, 0x66, 0x19, 0x00, // imul eax, eax, 0x19660d
+    0x05, 0x5f, 0xf3, 0x6e, 0x3c,       // add eax, 0x3c6ef35f
+    0x89, 0x07,                         // mov [edi], eax
+    0x83, 0xc7, 0x04,                   // add edi, 4
+    0x39, 0xdf,                         // cmp edi, ebx
+    0x72, 0xec,                         // jb the next word
+    0xeb, 0xe8,                         // jmp to the first
 ];
 
 struct Machine {
@@ -803,6 +819,71 @@ fn a_machine_that_changes_too_much_is_slowed_down() {
     nothing_wrong(&outside);
 }
 
+/// A machine that nobody hears from is saved now and then, but whoever hears from it next waits until two keepers have all it
+/// changed since. So one that begins to write a lot is saved before that is much.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_machine_that_writes_a_lot_is_saved_soon_though_nobody_waits() {
+    let _alone = lock(&ALONE);
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside(directory.path(), &Arc::default());
+    let (mut running, subject) = Running::with(&FILLS, None, None, &outside, 1);
+    running.over.store(true, Ordering::Release);
+    let mut kept = kept(1, None, &outside.keepers);
+    kept.pace = Some(proto::Pace {
+        most_us: 500_000,
+        ..kept.pace.expect("a pace")
+    });
+    let saver = Saver::start(subject, &kept).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    let quiet = saver.now().taken;
+    std::thread::sleep(Duration::from_millis(1000));
+    let before = saver.now().taken;
+    assert!(before <= quiet + 3, "it does nothing yet");
+    running.goes();
+    std::thread::sleep(Duration::from_millis(1000));
+    let saves = saver.now().taken - before;
+    println!("{saves} saves in a second");
+    assert!(saves > 10, "{saves} saves");
+    running.stops();
+    nothing_wrong(&outside);
+}
+
+/// Nothing holds up a program that writes the same memory over and over, once all of it is in every save: a few milliseconds
+/// later it changed everything again. Yet its saves stay small, also while nobody waits for one, and no keeper falls behind.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_machine_that_writes_the_same_over_and_over_is_slowed_down_too() {
+    let _alone = lock(&ALONE);
+    let directory = tempfile::tempdir().expect("a directory");
+    let outside = outside(directory.path(), &Arc::default());
+    let (mut running, subject) = Running::with(&REWRITES, None, None, &outside, 1);
+    running.goes();
+    let saver = Saver::start(subject, &kept(1, None, &outside.keepers)).expect("it starts");
+    saver.protected(SOON).expect("protected");
+    for keeper in &outside.keepers {
+        keeper.slow_ms.store(30, Ordering::Release);
+    }
+    for nobody_waits in [false, true] {
+        running.over.store(nobody_waits, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(500));
+        let before = saver.now();
+        std::thread::sleep(Duration::from_millis(1500));
+        let now = saver.now();
+        let saves = now.taken - before.taken;
+        let each = (now.bytes - before.bytes) / saves.max(1);
+        println!("{saves} saves of {} KB", each >> 10);
+        // All of the 24 MiB otherwise.
+        assert!(
+            saves > 5 && each < 12 << 20,
+            "{each} bytes in each of {saves}"
+        );
+    }
+    assert_eq!(saver.copies(), 3, "one for each keeper, as it began");
+    running.stops();
+    nothing_wrong(&outside);
+}
+
 /// A machine wrote all of its memory, say, and its save takes long. Its links go on speaking, also those with a full copy under
 /// way: a keeper that hears nothing for a quarter of a second takes the machine for dead.
 #[test]
@@ -1507,6 +1588,62 @@ fn what_is_written_as_a_page_is_watched_again_is_found() {
         "only {faulted} pages were watched and written"
     );
     assert!(most > super::pages::COPIED, "at most {most} at once");
+}
+
+/// Once a machine has more pages in KVM's log than are worth comparing each time, all of them are watched again, though it wrote
+/// them just now.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn too_many_pages_are_watched_again_at_once() {
+    let _alone = lock(&ALONE);
+    let machine = machine(&FILLS, None);
+    let memory = Arc::new(Memory::new(&machine.guest, 0).expect("room"));
+    let mut finder = Finder::start(machine.vm.clone(), memory.clone(), 2, true).expect("it starts");
+    let stopper = machine.processors.stopper();
+    assert!(stopper.stop());
+    machine.gate.set(Wanted::Run);
+    // It runs until it wrote so many pages, and stands still from then on.
+    let runs = |finder: &mut Finder, pages: usize| {
+        stopper.go();
+        let since = Instant::now();
+        while finder.written().expect("asked") < pages {
+            assert!(since.elapsed() < SOON);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert!(stopper.stop());
+    };
+    let save = |finder: &mut Finder| {
+        let _turn = memory.take();
+        finder.copy().expect("asked");
+        finder.copied();
+        finder.changes();
+        finder.watch().expect("watched");
+        finder.compared
+    };
+    runs(&mut finder, 100);
+    let few = save(&mut finder);
+    assert!((100..CROWD).contains(&few), "{few} pages");
+    // They stay in the log, for the machine may write them again soon.
+    assert_eq!([save(&mut finder), save(&mut finder)], [few; 2]);
+    runs(&mut finder, CROWD + 1);
+    let many = save(&mut finder);
+    assert!(many > CROWD, "{many} pages");
+    // Whatever was written as they were about to be watched is found, and then there is nothing left to compare.
+    assert_eq!([save(&mut finder), save(&mut finder)], [many, 0]);
+    stopper.go();
+}
+
+#[test]
+fn a_machine_is_held_when_its_next_save_would_be_large() {
+    let (heavy, took) = (links::HEAVY, Duration::from_millis(10));
+    assert!(!grows(0, 0, 0.0, took));
+    assert!(!grows(heavy, MANY, 0.0, took));
+    assert!(grows(heavy + 1, 0, 0.0, took), "this one is");
+    assert!(grows(0, MANY + 1, 0.0, took), "it writes a lot just now");
+    let fast = heavy as f64 / took.as_secs_f64();
+    assert!(!grows(0, 0, fast * 0.9, took));
+    assert!(grows(0, 0, fast * 1.1, took), "it did of late");
+    assert!(!grows(0, 0, fast * 1.1, took / 2), "not for so long");
 }
 
 #[test]
