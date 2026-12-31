@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The short way to see it, on one Linux computer with KVM (x86-64, root through sudo, a C compiler, Rust): no cluster, only the
-# monitor and three keepers, as programs beside each other. Some minutes to build the first time, about one minute after that.
+# monitor and three keepers, as programs beside each other. With four processors it takes nine minutes the first time, with all
+# that has to be fetched and built, and five after that.
 #
 #   proof/here.sh [NAME]     only the tests whose name has NAME in it
 #

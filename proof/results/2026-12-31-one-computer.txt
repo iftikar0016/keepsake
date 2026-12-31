@@ -1,0 +1,49 @@
+A new clone of this repository on a server with four processors (a virtual one of Google's), on 31 December. Before this
+run everything had been built and run there once: that took 524 s, with all that had to be fetched and compiled.
+
+$ proof/here.sh
+building the monitor, the keeper and the tests
+
+its monitor is killed 30 times, and a new one goes on from what the keepers have
+  protected in 492ms
+  30 kills: the machine ran again after 57ms (half of the times), 72ms at most
+  one connection was open through all of it: 1090 questions answered, the longest wait 248ms
+  its guest started again, was protected all the while, and was up after 1.7s
+  protected no more after 86ms, with all it wrote in its volume
+  and the guest found nothing wrong
+
+the same 60 times, with a monitor that stands by
+  60 takeovers: it went on in 7.0ms (half of the times), 16.9ms at most; with the keepers' claim before that 11.3ms and 206.2ms; 6 copies were compared, all exact
+  and the guest found nothing wrong
+
+two keepers that followed it for long are compared with one that lost everything and got a new copy
+  six times all three keepers had the same, page by page
+  and the guest found nothing wrong
+
+one keeper is lost for good, a fourth takes its place while the machine runs, and then the first server is lost too
+  exchanged in 4.7s; 95 answers a second before, the longest wait 28.5ms, still 624/6541 us; 52 a second meanwhile, the longest wait 135.2ms, still 771/6098 us
+  666 questions answered in all, the longest wait 904ms
+  and the guest found nothing wrong
+
+killed 24 times just as its protection begins
+  killed as it began: 15 times it started anew, 9 times it went on
+  and the guest found nothing wrong
+
+the keepers: power cuts at every step of their writing, and their rules in every order of events
+  test result: ok. 35 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 60.58s
+  test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.69s
+  test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 9.53s
+  test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.06s
+  test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.71s
+
+$ proof/lab.sh 200
+200 cuts, seed 958626463
+  seed 958626463
+  147 cuts in 326 s: 60 of one server, 48 of two, 32 of three, 7 of all four; 45 times a monitor alone died, and 18 times an answer to a claim was lost with who asked; when: {"Alone": 15, "Any": 72, "Both": 5, "Claimed": 15, "Claims": 8, "Copies": 7, "Goes": 6, "KeeperIsBack": 8, "KeeperStarts": 7, "Went": 4}
+  171 takeovers, 106 of them by a monitor that stood by; 9 times it was claimed while it ran, 25 times handed over, 1 times two went on at once; 0 times it had to be tried again, 58 claims were in vain
+  7 times another keeper took the place of one that was gone for good, 23 times of one that was alive, and 13 times it was given up; 1 claims were answered while both threes counted; cuts meanwhile: {"Alone: the machine's server": 9, "Alone: the one that comes": 4, "Alone: the one that leaves": 2, "Both: the machine's server": 1, "Both: the one that comes": 1, "Copies: the machine's server": 16, "Copies: the one that comes": 5, "Copies: the one that leaves": 10}
+  52 claims of keepers for silence, 35 times a server stayed away until the others went on, 9 times two of the new three had slow disks; 441 of 1006 saves in the journals were packed
+  the canaries were right each time: 158 disks forgot what was not flushed, 133 kept a part of it or were flushed by others, and 113 times a part of a save that was on its way was there; 2 times all three keepers were compared; 1628928 pages were looked at, whether a save misses one
+  4146 questions answered over one connection, the longest wait 5.4s; a round takes 1073 ms (half of them), 3826 ms (nine of ten)
+  in all, with 0 parts before that were cut off: 203 cuts, [60, 48, 32, 7] of them of one server, two, three and all four; [7, 23, 13] keepers exchanged for one that was gone, one that was alive, and given up; 153 rounds in 325 s
+  and nothing was wrong

@@ -19,7 +19,7 @@
   <!-- the machine -->
   <rect class="runs" x="148" y="48" width="162" height="28" rx="4"/><text class="white" x="162" y="67">runs</text>
   <rect class="still" x="314" y="48" width="26" height="28" rx="4"/>
-  <rect class="runs" x="344" y="48" width="492" height="28" rx="4"/><text class="white" x="358" y="67">runs on, and never waits for its keepers</text>
+  <rect class="runs" x="344" y="48" width="492" height="28" rx="4"/><text class="white" x="358" y="67">runs on, while the save is on its way</text>
   <text class="ink" x="327" y="26" text-anchor="middle">stands still for about 0.3 ms: save 41</text><path class="soft" d="M327 32l4 8h-8z"/>
   <!-- the answer's way out, behind the third keeper -->
   <path class="out" stroke-width="2.5" d="M544 190V304"/><path class="has" d="M544 318l-7-14h14z"/>
