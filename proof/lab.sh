@@ -5,7 +5,8 @@
 # on after the cut before, and at each step to other keepers.
 #
 #   proof/lab.sh [CUTS] [SEED]       200 cuts, and any seed; it stops at the first fault, and keeps all there is to see of it
-#   proof/lab.sh mistake [NAME]      the same with a mistake put back in, in a copy of the tree: proof/mistakes/NAME.patch
+#   proof/lab.sh mistake [NAME]      the same with a mistake put back in, in a copy of the tree: proof/mistakes/NAME.patch, or each
+#                                    of them. It ends with 0 only if every one was noticed
 #
 # If the computer itself goes down (a kernel's nbd may crash), the same command goes on from the record of the rounds that ended,
 # target/lab/SEED.record, with other dice. Once a run came to its end, or with other programs, the same command begins anew.
@@ -17,7 +18,7 @@ test=lab::everything_of_a_server_is_killed_at_any_moment_on_disks_that_forget
 [ -d /sys/module/nbd ] || sudo modprobe nbd nbds_max=64 || { echo "this computer's kernel has no module nbd"; exit 1; }
 mistake=
 if [ "${1:-}" = mistake ]; then
-  shift; [ $# -gt 0 ] || { for it in proof/mistakes/*.patch; do it=${it##*/}; "$0" mistake "${it%.patch}" || exit 1; done; exit; }
+  shift; [ $# -gt 0 ] || { missed=0; for it in proof/mistakes/*.patch; do it=${it##*/}; "$0" mistake "${it%.patch}" || missed=1; done; exit $missed; }
   mistake=$1; shift; copy=$tree/target/mistakes/$mistake; mkdir -p "$copy"
   # What is built already is taken along, so that only what the mistake touches is built again.
   # Whatever differs is newer then than what was built from it.
@@ -49,7 +50,7 @@ line=$(sed -n "s/^virtax-lab: {/{\"date\":\"$(date -u +%FT%TZ)\",\"commit\":\"$c
 grep -q "^seed.*the lab is wrong" "$said" && { echo "  THE LAB ITSELF FAILED, which says nothing of the product: $(grep -m 1 "^seed" "$said")"; exit 1; }
 if [ -n "$mistake" ]; then
   [ "$came" != 0 ] && [ -n "$line" ] && { echo "  NOTICED: $(grep -m 1 "^seed" "$said")"; exit; }
-  echo "  NOT NOTICED (or it did not run: see $said)"; exit
+  echo "  NOT NOTICED (or it did not run: see $said)"; exit 1
 fi
 [ "$came" = 0 ] || { grep -v "^virtax-" "$said" | tail -n 60; echo "FAILED, seed $seed: $said"; exit 1; }
 echo "  and nothing was wrong"
