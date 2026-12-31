@@ -10,7 +10,7 @@ set -Eeuo pipefail; trap 'echo "here.sh stopped at line $LINENO" >&2' ERR; cd "$
 [ -e /dev/kvm ] || { echo "this computer has no /dev/kvm"; exit 1; }
 # The guest's kernel is the one virtax 0.1.27 comes with.
 kernel=$PWD/target/keepsake/bzImage; is_kernel() { echo "3761f715fc7f8e49eb4c821bfccde49d72b8faa4abf1356f13c01c6aab4b539c  $kernel" | sha256sum --check "$@"; }
-is_kernel --status 2> /dev/null || { mkdir -p "${kernel%/*}"
+is_kernel --status > /dev/null 2>&1 || { mkdir -p "${kernel%/*}"
   curl -fsSL https://storage.googleapis.com/virtax-releases/releases/0.1.27/virtax-guest-x86_64.tar.gz | tar xz -C "${kernel%/*}" ./bzImage; is_kernel --quiet; }
 echo "building the monitor, the keeper and the tests"
 program() { sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1; }

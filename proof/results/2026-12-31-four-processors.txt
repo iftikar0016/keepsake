@@ -1,0 +1,12 @@
+07:27:03 4 x 0 MB none, on server-b: {"a_second":233,"commit_ms":{"p50":16.27,"p99":28.68},"longest_silence_s":0.11}; it wrote 0 MB a second; now on server-b
+07:27:19 4 x 25 MB random, on server-b: {"a_second":47,"commit_ms":{"p50":17.24,"p99":660.78},"longest_silence_s":0.889}; it wrote 120 MB a second; now on server-b
+07:27:34 4 x 100 MB random, on server-b: {"a_second":21,"commit_ms":{"p50":42.44,"p99":825.2},"longest_silence_s":0.636}; it wrote 102 MB a second; now on server-b
+07:27:49 4 x 100 MB same, on server-b: {"a_second":35,"commit_ms":{"p50":21.14,"p99":493.75},"longest_silence_s":0.394}; it wrote 271 MB a second; now on server-b
+07:28:12 4 x 400 MB random, on server-b: {"a_second":12,"commit_ms":{"p50":259.32,"p99":1981.61},"longest_silence_s":0.884}; it wrote 111 MB a second; now on server-b
+07:28:31 4 x 400 MB same, on server-b: {"a_second":13,"commit_ms":{"p50":267.39,"p99":853.61},"longest_silence_s":0.588}; it wrote 197 MB a second; now on server-b
+07:28:54 4 x 0 MB none, on server-b: {"a_second":223,"commit_ms":{"p50":16.56,"p99":34.5},"longest_silence_s":0.203}; it wrote 0 MB a second; now on server-b
+07:29:08 4 x 25 MB random, on server-b: {"a_second":74,"commit_ms":{"p50":17.09,"p99":576.51},"longest_silence_s":0.627}; it wrote 107 MB a second; now on server-b
+07:29:23 4 x 100 MB random, on server-b: {"a_second":20,"commit_ms":{"p50":44.54,"p99":1411.96},"longest_silence_s":0.682}; it wrote 89 MB a second; now on server-b
+07:29:38 4 x 100 MB same, on server-b: {"a_second":38,"commit_ms":{"p50":20.57,"p99":735.01},"longest_silence_s":0.784}; it wrote 215 MB a second; now on server-b
+07:29:55 4 x 400 MB random, on server-b: {"a_second":11,"commit_ms":{"p50":301.3,"p99":867.99},"longest_silence_s":0.624}; it wrote 105 MB a second; now on server-b
+07:30:11 4 x 400 MB same, on server-b: {"a_second":12,"commit_ms":{"p50":269.83,"p99":899.28},"longest_silence_s":0.724}; it wrote 203 MB a second; now on server-b

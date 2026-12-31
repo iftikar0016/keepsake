@@ -1,0 +1,23 @@
+# The model of a machine's three keepers (worker/keeper/src/rules/model.rs), run on the final build on 31 December 2026:
+#   cargo test --profile quick -p virtax-keeper --lib -- --include-ignored --nocapture rules::model
+271514 states, in 83793 of them the machine is kept no more
+test rules::model::nothing_goes_on_or_is_lost_once_two_keepers_forgot_the_machine ... ok
+1370080 states, in 175812 of them all three terms have confirmed saves
+test rules::model::nobody_goes_on_from_an_open_save_and_none_that_counts_is_left_behind ... ok
+1213820 states
+test rules::model::a_machine_gets_another_keeper_and_loses_nothing ... ok
+2368778 states, in 284380 of them all three terms have confirmed saves
+test rules::model::no_order_of_events_loses_a_confirmed_save ... ok
+test rules::model::each_broken_rule_is_noticed ... ok
+2857121 states, in 1050470 of them the machine is kept no more
+test rules::model::a_machine_that_gets_another_keeper_can_be_kept_no_more ... ok
+4091679 states
+test rules::model::a_later_monitor_goes_on_with_the_change_and_loses_nothing ... ok
+13668884 states, in 7236450 of them the machine is kept no more
+test rules::model::nothing_goes_on_or_is_lost_with_two_claims_after_it ... ok
+8034957 states
+test rules::model::more_of_the_same_loses_nothing has been running for over 60 seconds
+39181570 states
+8279830 states
+test rules::model::more_of_the_same_loses_nothing ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 130.97s

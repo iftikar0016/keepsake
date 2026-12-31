@@ -1,0 +1,35 @@
+{"what":"asks, 1 at a time","with":"without","a_second":3861,"p50_ms":0.24,"p99_ms":0.44}
+{"what":"asks, 20 at a time","with":"without","a_second":12603,"p50_ms":1.48,"p99_ms":2.14}
+{"what":"bank, 1 clients","with":"without","a_second":614,"p50_ms":1.54,"p99_ms":2.32}
+{"what":"bank, 8 clients","with":"without","a_second":1504,"p50_ms":5.08,"p99_ms":8.8}
+{"what":"inside, 8 clients","with":"without","a_second":777,"p50_ms":10.290,"p99_ms":null}
+{"what":"asks, 1 at a time","with":"with","a_second":884,"p50_ms":1.07,"p99_ms":2.41}
+{"what":"asks, 20 at a time","with":"with","a_second":6518,"p50_ms":2.7,"p99_ms":15.91}
+{"what":"bank, 1 clients","with":"with","a_second":145,"p50_ms":6.53,"p99_ms":10.59}
+{"what":"bank, 8 clients","with":"with","a_second":395,"p50_ms":18.21,"p99_ms":64.91}
+{"what":"inside, 8 clients","with":"with","a_second":1094,"p50_ms":7.313,"p99_ms":null}
+{"what":"asks, 1 at a time","with":"without","a_second":3310,"p50_ms":0.29,"p99_ms":0.47}
+{"what":"asks, 20 at a time","with":"without","a_second":12591,"p50_ms":1.49,"p99_ms":2.1}
+{"what":"bank, 1 clients","with":"without","a_second":603,"p50_ms":1.58,"p99_ms":2.35}
+{"what":"bank, 8 clients","with":"without","a_second":1534,"p50_ms":5.05,"p99_ms":8.67}
+{"what":"inside, 8 clients","with":"without","a_second":1313,"p50_ms":6.093,"p99_ms":null}
+{"what":"asks, 1 at a time","with":"with","a_second":882,"p50_ms":1.07,"p99_ms":2.3}
+{"what":"asks, 20 at a time","with":"with","a_second":6831,"p50_ms":2.67,"p99_ms":12.74}
+{"what":"bank, 1 clients","with":"with","a_second":151,"p50_ms":6.26,"p99_ms":11.47}
+{"what":"bank, 8 clients","with":"with","a_second":343,"p50_ms":20.57,"p99_ms":83.08}
+{"what":"inside, 8 clients","with":"with","a_second":1141,"p50_ms":7.009,"p99_ms":null}
+{"what":"asks, 1 at a time","with":"without","a_second":3441,"p50_ms":0.27,"p99_ms":0.46}
+{"what":"asks, 20 at a time","with":"without","a_second":12496,"p50_ms":1.5,"p99_ms":2.11}
+{"what":"bank, 1 clients","with":"without","a_second":586,"p50_ms":1.64,"p99_ms":2.48}
+{"what":"bank, 8 clients","with":"without","a_second":1519,"p50_ms":5.1,"p99_ms":8.47}
+{"what":"inside, 8 clients","with":"without","a_second":1403,"p50_ms":5.703,"p99_ms":null}
+{"what":"asks, 1 at a time","with":"with","a_second":874,"p50_ms":1.07,"p99_ms":2.39}
+{"what":"asks, 20 at a time","with":"with","a_second":6730,"p50_ms":2.69,"p99_ms":13.3}
+{"what":"bank, 1 clients","with":"with","a_second":140,"p50_ms":6.64,"p99_ms":11.81}
+{"what":"bank, 8 clients","with":"with","a_second":371,"p50_ms":19.76,"p99_ms":56.51}
+{"what":"inside, 8 clients","with":"with","a_second":1383,"p50_ms":5.784,"p99_ms":null}
+{"what":"asks, 1 at a time","with":"without","a_second":3632,"p50_ms":0.26,"p99_ms":0.42}
+{"what":"asks, 20 at a time","with":"without","a_second":12120,"p50_ms":1.54,"p99_ms":2.23}
+{"what":"bank, 1 clients","with":"without","a_second":618,"p50_ms":1.55,"p99_ms":2.35}
+{"what":"bank, 8 clients","with":"without","a_second":1483,"p50_ms":5.16,"p99_ms":9.29}
+{"what":"inside, 8 clients","with":"without","a_second":1539,"p50_ms":5.198,"p99_ms":null}
