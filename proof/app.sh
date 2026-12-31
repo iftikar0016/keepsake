@@ -10,7 +10,8 @@ set -Eeuo pipefail; trap 'echo "app.sh stopped at line $LINENO" >&2' ERR
 cd "$(dirname "$0")"; . ~/virtax/env; . ~/proof.env; seconds=${1:-6} rounds=${2:-2}; rm -f app.jsonl
 app=$MACHINE_app port=$PORT_app at=/api/v1/repos/demo/virtax; export TOKEN
 gitea() { vx machine exec "$app" -- su-exec git gitea admin user "$@" -c /data/gitea/conf/app.ini 2> /dev/null; }
-api() { curl -fsS -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' -d "$2" "http://$EDGE:$port$1" > /dev/null; }
+post() { curl -fsS -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' -d "$2" "http://$EDGE:$port$1"; }
+api() { post "$@" > /dev/null; }
 until curl -fsS -o /dev/null "http://$EDGE:$port/"; do sleep 1; done 2> /dev/null
 # One person, a copy of virtax's own repository, and sixty issues with eight comments each: only the first time.
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://$EDGE:$port/demo/virtax/issues/60")" = 200 ] || made=no
@@ -29,7 +30,7 @@ trap near EXIT
 measure() { # measure without|with
   local from callers what
   for from in near far; do $from; for callers in 1 8; do for what in 'the repository' 'a list of issues' 'one issue' 'a new comment'; do
-    case $what in 'the repository') ask=(/demo/virtax) ;; 'a list of issues') ask=(/demo/virtax/issues) ;; 'one issue') ask=(/demo/virtax/issues/7) ;; *) ask=("$at/issues/60/comments" '{"body":"One more."}') ;; esac
+    case $what in 'the repository') ask=(/demo/virtax) ;; 'a list of issues') ask=(/demo/virtax/issues) ;; 'one issue') ask=(/demo/virtax/issues/7) ;; *) ask=("$at/issues/$(post $at/issues '{"title":"One more question"}' | jq .number)/comments" '{"body":"One more."}') ;; esac # An issue of its own: with each comment there is more to do for the next.
     python3 pages.py "$EDGE" "$port" 1 "$callers" "${ask[@]}" > /dev/null
     python3 pages.py "$EDGE" "$port" "$seconds" "$callers" "${ask[@]}" | jq -c --arg what "$what" --arg from $from --argjson callers "$callers" --arg with "$1" '{what:$what,from:$from,callers:$callers,with:$with} + .'
   done; done; done; near; }

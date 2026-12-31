@@ -12,6 +12,7 @@ set -Eeuo pipefail; trap 'echo "cost.sh stopped at line $LINENO" >&2' ERR
 cd "$(dirname "$0")"; . ~/virtax/env; . ~/proof.env; seconds=${1:-6} rounds=${2:-2}; rm -f cost.jsonl
 inside() { vx machine exec "$MACHINE_bank" -- env PGUSER=postgres bash -c "$1" 2> /dev/null; }
 inside 'psql -Atc "select 1 from pgbench_branches limit 1" 2> /dev/null | grep -q 1 || pgbench -q -i -s 10 > /dev/null 2>&1'
+inside 'pgbench -n -c 8 -T 30' > /dev/null # Until its tables are in memory each run is faster than the one before.
 measure() { # measure with|without
   local c line
   for c in 1 20; do line=$(python3 customer.py "$EDGE" "$PORT_memory" "$seconds" $c 100 0 < /dev/null | tail -1)

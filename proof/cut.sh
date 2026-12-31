@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cuts servers off in the middle of everything, and has two judges outside say what the callers noticed.
 #
-#   cut.sh one|all|everything|monitor|both|behind|stuck|split|freeze|restart|move|moving|drain|heal|attempt [ROUNDS]
+#   cut.sh one|all|everything|pool|monitor|both|behind|stuck|split|freeze|restart|move|moving|drain|heal|attempt [ROUNDS]
 #
 # Two protected machines are talked to all the while: "memory" (teller.py, judged by customer.py: its state is in the machine's
 # memory alone) and "bank" (a Postgres, judged by bank.py: commits, and one transaction that stays open through it all).
@@ -9,6 +9,7 @@
 # one      the server "memory" runs on goes down at once: no shutdown, and nothing is written that was not written yet
 # all      all three do, in the same instant
 # everything  all three do, and the server that has the pool and the public addresses with them
+# pool     only that last one does: both machines run on, and nobody reaches them until it is back
 # monitor  only the monitor of "memory" is killed
 # both     the server "memory" runs on, and the one it runs on then, a moment after it went on there
 # behind   the server that is next in line for "memory" goes down and comes back, and while its new copy is on the way there, within
@@ -80,7 +81,7 @@ table ip cut_off {
 RULES
 }
 for round in $(seq "$rounds"); do
-  whole; answers; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [[ "$how" = both || "$how" = behind ]] && seconds=60; [ "$how" = split ] && seconds=30; [[ "$how" = stuck || "$how" = restart ]] && seconds=40; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null tries=() attempts=null
+  whole; answers; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything || "$how" = pool ]] && seconds=${ALL_SECONDS:-100}; [[ "$how" = both || "$how" = behind ]] && seconds=60; [ "$how" = split ] && seconds=30; [[ "$how" = stuck || "$how" = restart ]] && seconds=40; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null tries=() attempts=null
   declare -A boots=(); for server in "${!NODES[@]}" ${EDGE_NODE:+edge}; do boots[$server]=$(boot "$server"); [ -n "${boots[$server]}" ]; done; hit=1
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
   python3 bank.py "$EDGE" "$PORT_bank" "$seconds" 8 < /dev/null > said.bank 2>&1 & bank=$!
@@ -100,6 +101,7 @@ for round in $(seq "$rounds"); do
       done; sleep "$((RANDOM % 3)).$((RANDOM % 1000))"; down "$from"; wait "${tries[@]}" ;;
     all) down "${!NODES[@]}" ;;
     everything) down "${!NODES[@]}" edge ;;
+    pool) down edge ;;
     both) down "$from"; second=$from; for _ in $(seq 100); do second=$(on "$MACHINE_memory"); [ "$second" != "$from" ] && break; sleep 0.1; done
       if [ "$second" != "$from" ]; then down "$second"; else hit=0; fi ;;
     behind) next=$(next) # The monitor there knows first: its connection to that keeper breaks, and comes back.
@@ -137,6 +139,7 @@ WATCH
     moving) went_down "$second" || hit=0 ;;
     all) went_down "${!NODES[@]}" || hit=0 ;;
     everything) went_down "${!NODES[@]}" edge || hit=0 ;;
+    pool) went_down edge && [ "$(on "$MACHINE_memory") $(on "$MACHINE_bank")" = "$from $bank_from" ] || hit=0 ;;
     both) [ $hit = 0 ] || went_down "$from" "$second" || hit=0 ;;
     behind) went_down "$next" "$from" || hit=0 # In time: that copy was never whole.
       ! ssh "${NODES[$next]}" "sudo journalctl -q -b -o cat -u virtax-keeper 2> /dev/null" | grep "^$MACHINE_memory: " | grep -A 1 "a full copy begins" | sed -n 2p | grep -q "is whole" || hit=0 ;;
