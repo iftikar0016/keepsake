@@ -60,6 +60,8 @@ whole() { local server had one have; for _ in $(seq 360); do had=0 have=""
     done
     [ $had = 6 ] && ! grep -qvE '^([0-9]+)/\1$' <<< "$(tr ' ' '\n' <<< "${have# }")" && return; sleep 0.5; done
   echo "after three minutes keepers have $had of 6 copies whole. Copies and monitors with memory on each server, which should be as many:$have"; return 1; }
+# Somebody can talk to the first machine at all: a system that boots by its own firmware takes a while until its program listens.
+answers() { for _ in $(seq 120); do python3 customer.py "$EDGE" "$PORT_memory" 1 1 < /dev/null 2> /dev/null | tail -1 | grep -q '"answers": [1-9]' && return; sleep 1; done; echo "$MACHINE_memory answers nobody"; return 1; }
 # The monitor that writes what the machine's disk is told: one that only stands by for it does not.
 kill_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && kill -9 \$p && echo hit; done; true'"; }
 freeze_monitor() { ssh "${NODES[$1]}" "sudo sh -c 'for p in \$(pgrep -x virtax-vmm); do ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ && { kill -STOP \$p && sleep 4 && kill -CONT \$p && echo hit; }; done; true'"; }
@@ -78,7 +80,7 @@ table ip cut_off {
 RULES
 }
 for round in $(seq "$rounds"); do
-  whole; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [[ "$how" = both || "$how" = behind ]] && seconds=60; [ "$how" = split ] && seconds=30; [[ "$how" = stuck || "$how" = restart ]] && seconds=40; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null tries=() attempts=null
+  whole; answers; from=$(on "$MACHINE_memory") bank_from=$(on "$MACHINE_bank"); seconds=20; [[ "$how" = all || "$how" = everything ]] && seconds=${ALL_SECONDS:-100}; [[ "$how" = both || "$how" = behind ]] && seconds=60; [ "$how" = split ] && seconds=30; [[ "$how" = stuck || "$how" = restart ]] && seconds=40; [ "$how" = heal ] && seconds=90; [ "$how" = drain ] && seconds=60; healed=null tries=() attempts=null
   declare -A boots=(); for server in "${!NODES[@]}" ${EDGE_NODE:+edge}; do boots[$server]=$(boot "$server"); [ -n "${boots[$server]}" ]; done; hit=1
   python3 customer.py "$EDGE" "$PORT_memory" "$seconds" 20 < /dev/null > said.memory 2>&1 & memory=$!
   python3 bank.py "$EDGE" "$PORT_bank" "$seconds" 8 < /dev/null > said.bank 2>&1 & bank=$!
