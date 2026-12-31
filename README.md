@@ -2,6 +2,19 @@
 
 **Crash every server at once. A protected virtax machine goes on where it was.** The same processes, the same memory, its callers still connected. It is not a restart: nobody outside is ever told anything that is then forgotten.
 
+![Three moments of one recording. A letter is typed into an editor, in a protected machine, and was never saved. All four servers crash in the middle of the word "mid-sentence". When they are back the word is finished, in the same editor.](proof/pictures/film.jpg)
+
+*One recording: a letter typed into a protected machine and never saved. All four servers of the cluster crash in the middle of a word, and 34 seconds later the word is finished.*
+
+This is a fork of [virtax](https://github.com/boxd-sh/virtax) 0.1.27, made for the virtax holiday hackathon. In one minute:
+
+- **What it does.** One command protects a machine while it runs: `vx machine protect`. From then on it goes on through a crash of its monitor, of its server, or of all servers at once. Nothing has to be installed in it.
+- **How.** Each time the machine has said something, it stands still for about 0.3 ms, and what changed goes to three servers. What it said is held back until two of them have that on their disks. So whatever anybody has heard is already kept. [More](#how-it-works)
+- **Is it true?** 198 rounds on real servers, 137 of them with servers crashed or cut off: 24.6 million answers were checked, and none was forgotten. In a lab on one computer, servers were crashed 26,645 more times. [More](#how-it-was-tested)
+- **Try it** on one Linux computer, without a cluster: `proof/here.sh`, 9 minutes. [More](#try-it)
+- **Read it** in twenty minutes: [seven places in the code](#what-is-new-and-where) carry the promise.
+- **Before you use it:** [what it costs](#what-it-costs), and [what it does not do](#what-it-does-not-do).
+
 ```text
 $ vx machine protect mch_5247b9f7c0c55987ce45 --wait
 The machine mch_5247b9f7c0c55987ce45 is protected.
@@ -12,8 +25,6 @@ $ vx machine get mch_5247b9f7c0c55987ce45
    Protected: by server-b (runs it), server-a and server-c
 ```
 
-This is a fork of [virtax](https://github.com/boxd-sh/virtax) 0.1.27, made for the virtax holiday hackathon. What is new in it is `vx machine protect`, and what becomes possible with it.
-
 | What happened to three servers with two busy machines on them | Rounds | Callers heard nothing for | Answers lost |
 |---|---|---|---|
 | The server a machine runs on goes down, without a shutdown | 24 | 0.45 s, at most 0.67 s | 0 |
@@ -22,8 +33,6 @@ This is a fork of [virtax](https://github.com/boxd-sh/virtax) 0.1.27, made for t
 | Its server is cut off from the others for 12 s but not from its callers, or its monitor is frozen for 4 s, and runs on | 8 | 0.42 s, at most 0.60 s | 0 |
 
 One of the machines has its state in memory alone, the other is a Postgres with one transaction left open through it all. Two programs outside [hold them to every answer they ever gave](#how-it-was-tested). Without protection a machine survives none of the first three. When its server goes down it [waits until that server is back](https://docs.virtax.dev/setup/worker-failure), and starts anew from its disk: what it had in memory is gone, and so are its callers' connections. When its monitor is killed it stays stopped.
-
-It has its price: an answer comes about a millisecond later, a whole web application does [between a quarter and a half of the work](#what-it-costs), and up to three times the machine's memory is needed on top of its own. And it has [its limits](#what-it-does-not-do). The first of them: connections that the machine itself opened to the outside are lost in a crash.
 
 A machine that is saved all the time can do more than survive:
 
@@ -121,6 +130,8 @@ Does the lab see anything at all? [Six mistakes](proof/mistakes) were put back i
 
 ## What it costs
 
+In short: an answer comes about a millisecond later, a whole web application does between a quarter and a half of the work, and up to three times the machine's memory is needed on top of its own.
+
 Every answer waits until two servers have the save that knows of it. On these servers that is 0.8 ms more for a single caller, and 1.2 ms with twenty at once. Whoever asks one small question after the other pays it each time. Work inside the machine hardly notices. Measured by [`cost.sh`](proof/cost.sh) from outside, through virtax's ingress; each figure is the middle one of three to six runs. The machines have one processor and 1 GB of memory, and the keepers write to a local NVMe disk in each server:
 
 | | Without protection | Protected |
@@ -168,7 +179,7 @@ Our servers are virtual machines themselves (4 processors each), where every fau
 - **A keeper with less than 1 GB free on its disk takes in no more.** If that happens to two of the three, callers wait until there is room. With less than 2 GB it drops the past, which also begins anew whenever a keeper starts again, so after a power cut too. One whose files of a machine cannot be read takes no part in that machine any more until somebody removes them: it cannot know what it promised.
 - **`vx machine exec` and logs being followed end** when another server goes on, and have to be asked for again. Space that a machine's files give up goes back to the pool only after protection, and memory it does not use to its server too.
 - **The second in which protection ends is the weakest.** If the machine's server dies while its writes go back to its volumes, the machine waits until that server is back. If instead a second keeper is down just then and the third one is cut off, it may stop, and has to be started by hand. Its volumes have everything that was confirmed.
-- **It was tried on x86-64 with Intel processors only.** The code for arm64 compiles, and has never run.
+- **It was tried on x86-64 with Intel processors only.** The code for arm64 compiles, and 625 tests of virtax's other parts passed there in an emulator. Protection itself has never run on it.
 - **What goes to the keepers is not encrypted.** They only talk to whoever proves to have the cluster's node key, but a machine's memory crosses the servers' network in clear, as its disks do on the way to virtax's pool.
 
 ## Try it
