@@ -615,7 +615,11 @@ fn nothing_wrong(outside: &Outside) {
     assert_eq!(*lock(&outside.wrong), Vec::<String>::new());
 }
 
-const SOON: Duration = Duration::from_secs(5);
+/// The most that anything may take here on a computer that is busy with other tests.
+const SOON: Duration = Duration::from_secs(20);
+
+/// Each of these machines writes all the time and has three stand-ins to keep up with it: one at a time, however many tests run.
+static ALONE: Mutex<()> = Mutex::new(());
 
 /// The decisive one. A busy machine of two processors and two devices is saved for some seconds while connections are cut,
 /// keepers forget and are slow; its guest reboots; its vmm dies and another goes on from the newest save; and it is stopped.
@@ -623,6 +627,7 @@ const SOON: Duration = Duration::from_secs(5);
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn the_keepers_have_what_the_machine_has_whatever_happens_to_them() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let checked = Arc::new(AtomicU64::new(0));
     let outside = outside(directory.path(), &checked);
@@ -725,6 +730,7 @@ fn the_keepers_have_what_the_machine_has_whatever_happens_to_them() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_machine_that_rests_is_saved_at_once() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let outside = outside(directory.path(), &Arc::default());
     let (mut running, subject) = Running::new(None, None, &outside, 1);
@@ -770,6 +776,7 @@ fn a_machine_that_rests_is_saved_at_once() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_machine_that_changes_too_much_is_slowed_down() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let outside = outside(directory.path(), &Arc::default());
     let (mut running, subject) = Running::with(&FILLS, None, None, &outside, 1);
@@ -801,6 +808,7 @@ fn a_machine_that_changes_too_much_is_slowed_down() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn while_a_save_takes_long_every_keeper_hears_that_the_machine_lives() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let outside = outside(directory.path(), &Arc::default());
     let (mut running, mut subject) = Running::new(None, None, &outside, 1);
@@ -834,6 +842,7 @@ fn sectors(has: &Has) -> BTreeMap<u64, Vec<u8>> {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn nothing_is_let_go_while_only_one_keeper_answers() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let outside = outside(directory.path(), &Arc::default());
     let (mut running, subject) = Running::new(None, None, &outside, 31);
@@ -898,6 +907,7 @@ fn wait_until(saver: &Saver, what: impl Fn() -> bool) {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn an_attempt_that_never_began_leaves_nothing_behind() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let outside = outside(directory.path(), &Arc::default());
     let (mut running, subject) = Running::with(&FILLS, None, None, &outside, 101);
@@ -926,6 +936,7 @@ fn an_attempt_that_never_began_leaves_nothing_behind() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn an_attempt_waits_until_the_one_before_is_out() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let outside = outside(directory.path(), &Arc::default());
     let (mut running, subject) = Running::new(None, None, &outside, 111);
@@ -939,7 +950,7 @@ fn an_attempt_waits_until_the_one_before_is_out() {
     let before = saver.now().taken;
     away(&outside, true);
     let (word, second) = std::thread::scope(|scope| {
-        let word = scope.spawn(|| first.counts(SOON));
+        let word = scope.spawn(|| first.counts(Duration::from_secs(5)));
         wait_until(&saver, || saver.now().taken > before);
         let second = saver.tries().map(std::mem::ManuallyDrop::new);
         (word.join().expect("a word"), second)
@@ -968,6 +979,7 @@ fn an_attempt_waits_until_the_one_before_is_out() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn one_that_comes_becomes_a_keeper_of_a_machine_that_writes_much() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let outside = outside_with(4, directory.path(), &Arc::default());
     let keepers = &outside.keepers;
@@ -1009,6 +1021,7 @@ fn one_that_comes_becomes_a_keeper_of_a_machine_that_writes_much() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn one_that_only_listens_does_not_follow_and_never_becomes_a_keeper() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let outside = outside_with(4, directory.path(), &Arc::default());
     let keepers = &outside.keepers;
@@ -1071,6 +1084,7 @@ fn one_that_only_listens_does_not_follow_and_never_becomes_a_keeper() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn one_that_only_comes_forgets_the_machine_too_as_its_protection_ends() {
+    let _alone = lock(&ALONE);
     for stops in [false, true] {
         let directory = tempfile::tempdir().expect("a directory");
         let outside = outside_with(4, directory.path(), &Arc::default());
@@ -1125,6 +1139,7 @@ fn one_that_only_comes_forgets_the_machine_too_as_its_protection_ends() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn who_refuses_while_two_forget_ends_nothing() {
+    let _alone = lock(&ALONE);
     for first in [false, true] {
         let directory = tempfile::tempdir().expect("a directory");
         let outside = outside(directory.path(), &Arc::default());
@@ -1173,6 +1188,7 @@ fn out_of_reach() -> (String, impl Sized) {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn as_it_ends_nobody_waits_for_a_keeper_out_of_reach() {
+    let _alone = lock(&ALONE);
     let (at, _others) = out_of_reach();
     let took: Vec<_> = (0..6)
         .map(|round| {
@@ -1208,6 +1224,7 @@ fn as_it_ends_nobody_waits_for_a_keeper_out_of_reach() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_machine_is_protected_until_two_keepers_forgot_it() {
+    let _alone = lock(&ALONE);
     let directory = tempfile::tempdir().expect("a directory");
     let checked = Arc::new(AtomicU64::new(0));
     let outside = outside(directory.path(), &checked);
@@ -1275,6 +1292,7 @@ fn a_machine_is_protected_until_two_keepers_forgot_it() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn the_real_keepers_hand_over_what_the_machine_was() {
+    let _alone = lock(&ALONE);
     use virtax_keeper::client::{Client, Dropped};
     use virtax_keeper::keeper::{Options, serve};
     use virtax_keeper::wire::{Begin, Keeper};
@@ -1399,6 +1417,7 @@ fn the_real_keepers_hand_over_what_the_machine_was() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_vmm_that_is_not_the_one_ends_at_once() {
+    let _alone = lock(&ALONE);
     const INSIDE: &str = "VIRTAX_TRY_REFUSED";
     if let Ok(how) = std::env::var(INSIDE) {
         // The one outside made it, and removes it: this one is to end without a chance to.
@@ -1447,6 +1466,7 @@ fn a_vmm_that_is_not_the_one_ends_at_once() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn what_is_written_as_a_page_is_watched_again_is_found() {
+    let _alone = lock(&ALONE);
     const LOOKED_AT: usize = 5 << 20;
     let machine = machine(&SELDOM, None);
     let memory = Arc::new(Memory::new(&machine.guest, 0).expect("room"));
@@ -1502,6 +1522,7 @@ fn the_runs_are_the_ones_of_the_memory() {
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_vmm_that_can_save_no_more_ends() {
+    let _alone = lock(&ALONE);
     const INSIDE: &str = "VIRTAX_TRY_PANIC";
     if std::env::var_os(INSIDE).is_some() {
         let directory = std::env::current_dir().expect("a directory");

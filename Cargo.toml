@@ -196,6 +196,18 @@ opt-level = 3
 [profile.test.package.virtax-cluster]
 opt-level = 2
 
+# The tests of a protected machine run a guest that writes all the time, find
+# what it changed hundreds of times a second, pack that and unpack it again;
+# unoptimised they never catch up with it. Optimised as the cluster's are.
+[profile.test.package.virtax-vmm]
+opt-level = 2
+
+[profile.test.package.virtax-keeper]
+opt-level = 2
+
+[profile.test.package.lz4_flex]
+opt-level = 3
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
