@@ -60,7 +60,7 @@ pub const COPIED: usize = if cfg!(test) { 256 } else { 8192 };
 /// So many pages in the log are too many, whatever is done with them: to compare them takes longer than a machine may stand
 /// still, and one that writes them over and over is held up by nothing, and changes all of them until its next save. They are
 /// all watched again.
-pub const CROWD: usize = if cfg!(test) { 8192 } else { 2 * COPIED };
+pub const CROWD: usize = if cfg!(test) { 4096 } else { 2 * COPIED };
 
 /// So many changed bytes that one thread found are worth packing before they go to the keepers: fewer are written to a disk about
 /// as fast as they are packed.

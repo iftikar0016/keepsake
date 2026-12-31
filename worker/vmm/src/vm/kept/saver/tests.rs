@@ -880,8 +880,14 @@ fn a_machine_that_writes_the_same_over_and_over_is_slowed_down_too() {
         );
     }
     assert_eq!(saver.copies(), 3, "one for each keeper, as it began");
+    // All of its pages were watched again now and then, for there are more than a crowd of them. None was missed.
     running.stops();
+    saver.end().expect("it ends");
     nothing_wrong(&outside);
+    for (index, keeper) in outside.keepers.iter().enumerate() {
+        let missed = running.differing(&keeper.has());
+        assert_eq!(missed, Vec::<u64>::new(), "keeper {index}");
+    }
 }
 
 /// A machine wrote all of its memory, say, and its save takes long. Its links go on speaking, also those with a full copy under
