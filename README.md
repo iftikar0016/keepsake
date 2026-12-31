@@ -6,7 +6,7 @@
 
 *A real recording. A payment is open, a text was never saved, and 20 connections are open, all in one protected machine. All four servers of the cluster crash in the middle of a word, and 36 seconds later the word is finished. Only the wait is shortened.*
 
-**[Watch the film](https://youtu.be/NVeyjAcLwls)** (2:17, with sound): the crash of all servers, how it works, and a deleted machine that comes back.
+**[Watch the film](https://youtu.be/NVeyjAcLwls)** (2:17, with sound): the crash of all servers, how it works, and every file deleted and taken back.
 
 This is a fork of [virtax](https://github.com/boxd-sh/virtax) 0.1.27, made for the virtax holiday hackathon. In one minute:
 
