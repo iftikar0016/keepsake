@@ -23,7 +23,7 @@ Two machines are judged. In "memory" runs [`teller.py`](teller.py), a small bank
 | [`rewriter.sh`](rewriter.sh) | Failures while a program in the machine, [`rewriter.py`](rewriter.py), writes the same memory over and over and looks at every byte |
 | [`many.sh`](many.sh) | A server with twelve protected machines goes down |
 | [`strict-disk.sh`](strict-disk.sh) | Puts what the servers keep on disks that forget what was not flushed, or on one that lies about it |
-| [`compare.sh`](compare.sh) | What three keepers have after a power cut, page by page |
+| [`compare.sh`](compare.sh) | What three keepers have after all servers crashed, page by page |
 | [`meanwhile.sh`](meanwhile.sh) | All that can be done to a machine, done to a protected one: moved, paused, resized, its disks copied |
 | [`past.sh`](past.sh) | Machines started from moments that have passed, and whether they know what was known then ([`past.py`](past.py)) |
 
@@ -40,7 +40,7 @@ Each round is a line in [`results/`](results), those of builds on the way too. T
 | **All else that is done to a machine**: its server drained, a lost server replaced (after 20 seconds here and not after five minutes), a pause, a hibernation, a resize, disks plugged and copied, protection ended while a keeper is out of reach ([`meanwhile.sh`](meanwhile.sh)) | 26 | callers heard nothing for 0.03 to 0.7 s, and for 1 s while the machine was paused or hibernated |
 | **A dozen at once**: a server that runs up to twelve protected machines goes down, or all three do ([`many.sh`](many.sh)) | 6 | 72 of 72 were well. With one server down the first is heard again after 0.5 s, the last after 1 s |
 | **Disks that forget**: a cloud's disk never loses what was written and not flushed, a real one may ([`strict-disk.sh`](strict-disk.sh)) | 12 | in 7 all three servers went down. As a control: with a disk that says it flushed and did not, the judges fail the round |
-| **Page by page**: what the three keepers have of the newest save after a power cut under load, of memory, state and disk ([`compare.sh`](compare.sh)) | 3 | not one page differed |
+| **Page by page**: what the three keepers have of the newest save after a crash of all servers under load, of memory, state and disk ([`compare.sh`](compare.sh)) | 3 | not one page differed |
 | **The past**: 20 moments that were asked for after they had passed ([`past.sh`](past.sh)) | 1 | all 20 were as the machine had been then |
 | **A second server goes down while the first one still gets its copies back** | 5 | 1.5 to 6.8 s, until virtax's control nodes had a majority again |
 | **Callers who come by name**, through virtax's own TLS on the ingress node, and pages of a whole web application over HTTPS | 8 | [0.3 to 1.1 s](results/2026-12-31-measured.md#callers-who-come-by-name) when a server went down, 53 to 55 s when all three did |

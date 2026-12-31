@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cuts the power of all three servers while both machines are busy, has nobody go on with them, and compares what the three
+# Crashes all three servers while both machines are busy, has nobody go on with them, and compares what the three
 # keepers have: memory page by page, the machine's state, and what is kept of its disks. Then the machines go on.
 #
 #   compare.sh PAGES [ROUNDS]        PAGES: worker/keeper/examples/pages.rs, built (cargo build --example pages -p virtax-keeper)

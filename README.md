@@ -1,6 +1,6 @@
 # Keepsake
 
-**Cut the power of every server at once. A protected virtax machine goes on where it was.** The same processes, the same memory, its callers still connected. It is not a restart: nobody outside is ever told anything that is then forgotten.
+**Crash every server at once. A protected virtax machine goes on where it was.** The same processes, the same memory, its callers still connected. It is not a restart: nobody outside is ever told anything that is then forgotten.
 
 ```text
 $ vx machine protect mch_5247b9f7c0c55987ce45 --wait
@@ -52,7 +52,7 @@ Why no confirmed save is ever lost: two of the three have it, and a new term nee
 
 **No clock is trusted, and no guess.** A server that says nothing for 250 ms is taken for dead. It may only be slow, or cut off, and nothing depends on that: the monitor on it gets no save confirmed any more, so nothing it says gets out, even to callers who still reach it. Once it reaches a keeper again it is refused, and ends. There is no lease that has to run out and nothing that has to be switched off first. A wrong guess costs a takeover, never an answer.
 
-**One path, whatever failed.** If only the monitor died, the worker asks its own keeper for the machine. If the server died, a keeper on another one hears nothing any more and claims it. From there on it is the same: two promises, the newest save, and the machine goes on. A power cut of all servers and an attempt that failed are no other case.
+**One path, whatever failed.** If only the monitor died, the worker asks its own keeper for the machine. If the server died, a keeper on another one hears nothing any more and claims it. From there on it is the same: two promises, the newest save, and the machine goes on. A crash of all servers and an attempt that failed are no other case.
 
 Of the 0.45 s after a server went down, [0.3 pass](proof/results/2026-12-31-measured.md) until a keeper has taken its silence for a failure and has its promises, 0.01 until virtax's control nodes agreed (up to 0.2 if the one that led them went down too), 0.03 until the machine runs on the other server, and the rest until its callers hear it again.
 
@@ -107,7 +107,7 @@ With the final build, by [`cut.sh`](proof/cut.sh), which can do each of them aga
 
 That is until the first caller hears something again. The others followed within a quarter of a second, except in one round: there the last one waited 53 s instead of 31, until its own TCP tried again. With two servers gone a machine waits until one of them has booted, and most of those seconds are Ubuntu's own: it starts the first program of virtax [21 s after its kernel](proof/results/2026-12-31-measured.md#where-the-time-goes-when-a-server-goes-down).
 
-**More of it on the same servers** is [in `proof/`](proof/README.md#what-came-of-it): other machines, a Debian that boots by its own firmware and a Postgres on four processors; a program that writes as fast as it can, and looks at every byte before it writes it again; twelve protected machines on the server that goes down; disks that forget what was not flushed; what the three keepers have after a power cut, page by page; a whole web application behind virtax's own HTTPS; the server with the pool alone.
+**More of it on the same servers** is [in `proof/`](proof/README.md#what-came-of-it): other machines, a Debian that boots by its own firmware and a Postgres on four processors; a program that writes as fast as it can, and looks at every byte before it writes it again; twelve protected machines on the server that goes down; disks that forget what was not flushed; what the three keepers have after all servers crashed, page by page; a whole web application behind virtax's own HTTPS; the server with the pool alone.
 
 In all these rounds, 198 of them, the judges checked 24.6 million answers and 1.4 million commits. None was forgotten, none was wrong, and no connection to a machine closed.
 
@@ -161,13 +161,14 @@ Our servers are virtual machines themselves (4 processors each), where every fau
   - Only the monitor of a machine with much memory dies. No copy stands by where a machine runs, so the next monitor there reads its memory first, about 0.6 s for each GB in use.
   - A machine is being moved, and in the few milliseconds of the takeover one of the two servers goes down: up to 3 s. If the one that takes it freezes there, up to 5 s.
   - The next server cannot start the machine: ten seconds, then it is the third one's turn.
-- **Callers who come by name, through virtax's own HTTPS,** [wait longer after a power cut](proof/results/2026-12-31-measured.md#callers-who-come-by-name). When the machine's server went down, pages of a web application took 1.1 s at most. When all three did, they came after 55 s and not after 37, as only callers of a public port are woken, and who opened a new connection meanwhile could get an error from virtax's proxy after 10 s. If the server with that proxy goes down, the connections that end there are closed.
+- **Callers who come by name, through virtax's own HTTPS,** [wait longer after all servers crashed](proof/results/2026-12-31-measured.md#callers-who-come-by-name). When the machine's server went down, pages of a web application took 1.1 s at most. When all three did, they came after 55 s and not after 37, as only callers of a public port are woken, and who opened a new connection meanwhile could get an error from virtax's proxy after 10 s. If the server with that proxy goes down, the connections that end there are closed.
 - **A connection opened in the last 100 ms before a crash may be unknown to the other servers.** A caller who only listens on it hears nothing until it says something itself.
 - **An attempt reaches nobody outside while it runs**, so what it needs is fetched before. Its callers wait for as long as it takes: 30 s unless told otherwise, 120 s at most. It may change 1 GB in all, and write 512 MB to each disk. If a server dies just as the command ends, `vx` may not learn which of the two it was, and says so (exit code 125): the machine has all of it or nothing. It needs virtax's init in the machine, so one that boots by its own firmware has no attempts.
 - **For a pause, a hibernation, a resize, and while a disk is plugged or copied, a machine is not protected.** Protection steps aside before, and ten seconds after it begins again, with a full copy. A crash in between is one as without it.
 - **A keeper with less than 1 GB free on its disk takes in no more.** If that happens to two of the three, callers wait until there is room. With less than 2 GB it drops the past, which also begins anew whenever a keeper starts again, so after a power cut too. One whose files of a machine cannot be read takes no part in that machine any more until somebody removes them: it cannot know what it promised.
 - **`vx machine exec` and logs being followed end** when another server goes on, and have to be asked for again. Space that a machine's files give up goes back to the pool only after protection, and memory it does not use to its server too.
 - **The second in which protection ends is the weakest.** If the machine's server dies while its writes go back to its volumes, the machine waits until that server is back. If instead a second keeper is down just then and the third one is cut off, it may stop, and has to be started by hand. Its volumes have everything that was confirmed.
+- **The servers were crashed, not unplugged.** They started again at once, and their disks kept their power. What a disk may lose with its power was tried [with disks that forget by software](proof/strict-disk.sh), and never by cutting the power of a real server.
 - **It was tried on x86-64 with Intel processors only.** The code for arm64 compiles, and has never run.
 - **What goes to the keepers is not encrypted.** They only talk to whoever proves to have the cluster's node key, but a machine's memory crosses the servers' network in clear, as its disks do on the way to virtax's pool.
 
@@ -177,7 +178,7 @@ Our servers are virtual machines themselves (4 processors each), where every fau
 
 ```sh
 proof/here.sh            # kills the monitors of two machines 30 and 60 times while a connection to each stays open: 9 minutes
-proof/lab.sh 200         # four servers on this computer, and 200 power cuts: 6 minutes (needs the kernel's module nbd)
+proof/lab.sh 200         # four servers on this computer, and 200 crashes: 6 minutes (needs the kernel's module nbd)
 proof/lab.sh mistake     # the same with each of the mistakes put back in, one after the other
 ```
 

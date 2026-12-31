@@ -9,7 +9,7 @@ What the scripts in [`proof/`](..) wrote, one line for each round. Those of `cut
 | `2026-12-31-apart.jsonl` | The final build: protection ends while a keeper is out of reach (`meanwhile.sh apart`) | 6 | 0 |
 | `2026-12-31-meanwhile.jsonl` | The final build: all that is done to a protected machine (`meanwhile.sh`) | 12 | 0 |
 | `2026-12-31-past.jsonl` | The final build: machines started from moments that had passed (`past.sh`) | 1 | 0 |
-| `2026-12-31-compared.txt` | The final build: what three keepers have after a power cut, page by page (`compare.sh`): three rounds of two machines | 6 | 0 |
+| `2026-12-31-compared.txt` | The final build: what three keepers have after all servers crashed, page by page (`compare.sh`): three rounds of two machines | 6 | 0 |
 | `2026-12-31-many.jsonl` | The final build: twelve protected machines on one server (`many.sh`) | 6 | 0 |
 | `2026-12-31-strict-disks.jsonl` | The final build, on disks that forget what was not flushed (`strict-disk.sh`) | 12 | 0 |
 | `2026-12-31-larger-machines.jsonl` | The final build, with a Debian that boots by its own firmware and a Postgres with four processors. The first line, the only one that failed, is no round: Debian was still starting, and nobody could talk to it before the cut either (`cut.sh` waits for that since) | 20 | 0 |
