@@ -138,7 +138,21 @@ struct Block([u8; BLOCK]);
 impl Blocks {
     #[must_use]
     pub fn new(bytes: usize) -> Self {
-        Self(vec![Block([0; BLOCK]); bytes.div_ceil(BLOCK)])
+        let mut blocks = Self::with_room(bytes);
+        blocks.reaches(bytes);
+        blocks
+    }
+
+    /// None yet, but the room for so many bytes.
+    #[must_use]
+    pub fn with_room(bytes: usize) -> Self {
+        Self(Vec::with_capacity(bytes.div_ceil(BLOCK)))
+    }
+
+    /// From now on it has at least so many bytes, the new ones zeros.
+    pub fn reaches(&mut self, bytes: usize) {
+        let blocks = bytes.div_ceil(BLOCK).max(self.0.len());
+        self.0.resize(blocks, Block([0; BLOCK]));
     }
 }
 

@@ -34,10 +34,10 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// The memory for a frame of `length` bytes, to be filled and given to [`Frame::new`].
+    /// How much memory a frame of `length` bytes takes, filled and given to [`Frame::new`].
     #[must_use]
-    pub fn room(length: usize) -> Blocks {
-        Blocks::new(length + SEAL)
+    pub const fn room(length: usize) -> usize {
+        length + SEAL
     }
 
     /// What `blocks` begins with, if it is a whole save.
@@ -77,7 +77,7 @@ impl Frame {
     }
 
     pub fn of(bytes: &[u8]) -> Result<Self, Broken> {
-        let mut blocks = Self::room(bytes.len());
+        let mut blocks = Blocks::new(Self::room(bytes.len()));
         blocks[..bytes.len()].copy_from_slice(bytes);
         Self::new(blocks)
     }

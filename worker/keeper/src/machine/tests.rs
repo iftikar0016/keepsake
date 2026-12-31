@@ -9,7 +9,7 @@ use std::path::Path;
 use super::*;
 use crate::disk::{Dir, File};
 use crate::store::About;
-use crate::wire::{Changes, PAGE, PageHead, Run, SaveHead, frame, save};
+use crate::wire::{Changes, MOST, PAGE, PageHead, Run, SaveHead, frame, save};
 
 /// Once it is told to, writes to the memory of the first copy take a while, and fail in this way.
 struct Failing(Dir, Arc<AtomicBool>, io::ErrorKind);
@@ -350,4 +350,28 @@ fn a_server_that_was_gone_makes_no_turn_longer() {
     }
     assert_eq!(turn_of("c", 3), times.taken, "b had no turn");
     assert_eq!(turn_of("b", 4), 2 * times.taken, "c had one");
+}
+
+/// A save may have a gigabyte. To make room for all of that at once takes longer than a server may be silent, and nothing is
+/// heard meanwhile.
+#[test]
+fn room_for_a_large_save_is_made_as_it_comes() {
+    struct Comes<'a>(&'a [u8], usize);
+    impl Read for Comes<'_> {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            self.1 = self.1.max(into.len());
+            self.0.read(into)
+        }
+    }
+    let body: Vec<u8> = (0..5 << 20).map(|at: u32| (at >> 7) as u8).collect();
+    for length in [0, 1, crate::disk::BLOCK - HEAD, AT_ONCE, body.len()] {
+        let sent = frame(Kind::Save, 7, &body[..length]);
+        let (mut comes, mut heard) = (Comes(&sent, 0), 0);
+        let (head, blocks) = read(&mut comes, MOST, || heard += 1).unwrap();
+        assert_eq!((head.number, head.length), (7, length as u64));
+        assert!(blocks[..sent.len()] == sent, "{length} bytes");
+        assert!(blocks.len() >= Frame::room(sent.len()));
+        assert!(comes.1 <= AT_ONCE, "{} bytes at once", comes.1);
+        assert!(heard > length / AT_ONCE, "heard {heard} times");
+    }
 }

@@ -1338,6 +1338,9 @@ impl Machine {
     }
 }
 
+/// Room for so many bytes of a frame is made at once. All of it takes longer for a very large save than a server may be silent.
+const AT_ONCE: usize = 1 << 20;
+
 /// Reads a frame, its head and body in one piece. `heard` is called for every part that arrives: a large save on a slow link
 /// is not silence.
 pub fn read(from: &mut impl Read, most: u64, mut heard: impl FnMut()) -> Result<(Head, Blocks)> {
@@ -1351,11 +1354,16 @@ pub fn read(from: &mut impl Read, most: u64, mut heard: impl FnMut()) -> Result<
         said.length
     );
     let length = HEAD + said.length as usize;
-    let mut blocks = Frame::room(length);
+    let mut blocks = Blocks::with_room(Frame::room(length));
+    blocks.reaches(length.min(AT_ONCE));
     blocks[..HEAD].copy_from_slice(&head);
     let mut at = HEAD;
     while at < length {
-        match from.read(&mut blocks[at..length]) {
+        if at == blocks.len() {
+            blocks.reaches(length.min(at + AT_ONCE));
+        }
+        let end = length.min(blocks.len());
+        match from.read(&mut blocks[at..end]) {
             Ok(0) => bail!("the connection ended in the middle of a frame"),
             Ok(read) => at += read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1363,6 +1371,7 @@ pub fn read(from: &mut impl Read, most: u64, mut heard: impl FnMut()) -> Result<
         }
         heard();
     }
+    blocks.reaches(Frame::room(length));
     Ok((said, blocks))
 }
 
