@@ -11,8 +11,8 @@
 # everything  all three do, and the server that has the pool and the public addresses with them
 # monitor  only the monitor of "memory" is killed
 # both     the server "memory" runs on, and the one it runs on then, a moment after it went on there
-# behind   the server that is next in line for "memory" goes down and comes back, and as its new copy is on the way there, the one
-#          "memory" runs on goes down. The third one has everything
+# behind   the server that is next in line for "memory" goes down and comes back, and while its new copy is on the way there, within
+#          WITHIN seconds (3) of its beginning, the one "memory" runs on goes down. The third one has everything
 # stuck    the server that is next in line for "memory" cannot start a machine any more: its KVM is away. Then the one "memory"
 #          runs on goes down. The third one gets its turn after ten seconds
 # split    the server "memory" runs on is cut off from the other two for 12 seconds, and lives on: callers still reach it
@@ -104,7 +104,7 @@ for round in $(seq "$rounds"); do
       ssh "${NODES[$from]}" "sudo bash -s" > /dev/null 2>&1 <<WATCH &
 echo 1 > /proc/sys/kernel/sysrq; monitor=; for p in \$(pgrep -x virtax-vmm); do ! ls -l /proc/\$p/fd 2> /dev/null | grep -q /kept/$MACHINE_memory/ || monitor=\$p; done
 hears() { ss -Htnp state established dst ${NODES[$next]#*@}:7410 | grep -q "pid=\$monitor,"; }
-while hears; do sleep 0.02; done; until hears; do sleep 0.02; done; sleep 0.$((RANDOM % 10)); echo b > /proc/sysrq-trigger
+while hears; do sleep 0.02; done; until hears; do sleep 0.02; done; sleep $(bc <<< "scale=1; $((RANDOM % (${WITHIN:-3} * 10))) / 10"); echo b > /proc/sysrq-trigger
 WATCH
       down "$next" ;;
     stuck) next=$(next)
