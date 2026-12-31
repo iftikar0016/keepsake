@@ -2,9 +2,11 @@
 
 **Crash every server at once. A protected virtax machine goes on where it was.** The same processes, the same memory, its callers still connected. It is not a restart: nobody outside is ever told anything that is then forgotten.
 
-![A real recording that plays by itself. In one protected machine a payment is open in Postgres, a text is typed into an editor and never saved, and 20 connections are open. All four servers crash in the middle of the word "crash". The picture is dark and a clock runs. Then the word is finished, the payment is committed, and the connections go on.](proof/pictures/crash.gif)
+[![A real recording that plays by itself. In one protected machine a payment is open in Postgres, a text is typed into an editor and never saved, and 20 connections are open. All four servers crash in the middle of the word "crash". The picture is dark and a clock runs. Then the word is finished, the payment is committed, and the connections go on.](proof/pictures/crash.gif)](https://youtu.be/NVeyjAcLwls)
 
 *A real recording. A payment is open, a text was never saved, and 20 connections are open, all in one protected machine. All four servers of the cluster crash in the middle of a word, and 36 seconds later the word is finished. Only the wait is shortened.*
+
+**[Watch the film](https://youtu.be/NVeyjAcLwls)** (2:17, with sound): the crash of all servers, how it works, and a deleted machine that comes back.
 
 This is a fork of [virtax](https://github.com/boxd-sh/virtax) 0.1.27, made for the virtax holiday hackathon. In one minute:
 
